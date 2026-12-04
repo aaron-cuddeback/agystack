@@ -45,7 +45,17 @@ _NORMALIZATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 _PR_REF_RE = re.compile(r"#(\d+)")
 _SUBJECT_PR_RE = re.compile(r"\(#(\d+)\)\s*$")
 _TRAILER_COMMIT_RE = re.compile(r"^\s*Upstream-Pstack-Commit:\s*([0-9a-fA-F]{7,40})\b", re.IGNORECASE | re.MULTILINE)
-_TRAILER_PR_RE = re.compile(r"^\s*Upstream-Pstack-PR:\s*(?:[^\n]*?(?:#|pull/))?(\d+)\b", re.IGNORECASE | re.MULTILINE)
+_TRAILER_PR_LINE_RE = re.compile(r"^\s*Upstream-Pstack-PR:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_PULL_URL_PR_RE = re.compile(r"\bpull/(\d+)\b", re.IGNORECASE)
+_BARE_INT_RE = re.compile(r"^\s*(\d+)\b")
+_UPSTREAM_CONTEXT_PR_GROUP_RE = re.compile(
+    r"\b(?:pstack|cursor/plugins)\b"
+    r"(?:\s+PRs?\s*:?\s*#?|\s*:\s*#|\s*#)"
+    r"\d+\b"
+    r"(?:\s*(?:,|/|&|\band\b)\s*#\d+\b)*",
+    re.IGNORECASE,
+)
+_CURSOR_PLUGINS_PULL_RE = re.compile(r"\bcursor/plugins/pull/(\d+)\b", re.IGNORECASE)
 _HEX_TOKEN_RE = re.compile(r"\b([0-9a-fA-F]{7,40})\b")
 
 
@@ -179,6 +189,10 @@ def _normalize_pr_number(value: Any) -> int | None:
     return None
 
 
+def _is_revert_commit(subject: str) -> bool:
+    return subject.lstrip().lower().startswith("revert ")
+
+
 def _extract_pr_numbers(text: str) -> list[int]:
     seen: set[int] = set()
     ordered: list[int] = []
@@ -191,6 +205,8 @@ def _extract_pr_numbers(text: str) -> list[int]:
 
 
 def _extract_primary_pr(subject: str, body: str) -> int | None:
+    if _is_revert_commit(subject):
+        return None
     subject_end = _SUBJECT_PR_RE.search(subject)
     if subject_end:
         return int(subject_end.group(1))
@@ -228,13 +244,41 @@ def _extract_trailers(message: str) -> dict[str, Any]:
 
     prs: list[int] = []
     seen_prs: set[int] = set()
-    for match in _TRAILER_PR_RE.findall(message):
-        num = int(match)
-        if num not in seen_prs:
-            seen_prs.add(num)
-            prs.append(num)
+    for line_val in _TRAILER_PR_LINE_RE.findall(message):
+        matched_line: list[int] = []
+        for match in _PR_REF_RE.findall(line_val):
+            matched_line.append(int(match))
+        for match in _PULL_URL_PR_RE.findall(line_val):
+            matched_line.append(int(match))
+        if not matched_line:
+            bare = _BARE_INT_RE.match(line_val)
+            if bare:
+                matched_line.append(int(bare.group(1)))
+        for num in matched_line:
+            if num not in seen_prs:
+                seen_prs.add(num)
+                prs.append(num)
 
     return {"commits": commits, "prs": prs}
+
+
+def _extract_upstream_pstack_prs(text: str) -> list[int]:
+    seen: set[int] = set()
+    ordered: list[int] = []
+
+    def _add(num: int) -> None:
+        if num not in seen:
+            seen.add(num)
+            ordered.append(num)
+
+    for num in _extract_trailers(text)["prs"]:
+        _add(num)
+    for raw in _CURSOR_PLUGINS_PULL_RE.findall(text):
+        _add(int(raw))
+    for group_match in _UPSTREAM_CONTEXT_PR_GROUP_RE.finditer(text):
+        for raw in re.findall(r"\d+", group_match.group(0)):
+            _add(int(raw))
+    return ordered
 
 
 def _shas_match(sha_a: str, sha_b: str) -> bool:
@@ -396,8 +440,9 @@ def detect_drift(
     upstream_mentioned_shas: list[str] = []
     new_agystack_commits: list[dict[str, Any]] = []
     for commit in upstream_commits:
-        prs = _extract_pr_numbers(commit["message"])
-        shas = _extract_sha_tokens(commit["message"])
+        is_revert = _is_revert_commit(commit["subject"])
+        prs = [] if is_revert else _extract_upstream_pstack_prs(commit["message"])
+        shas = [] if is_revert else _extract_sha_tokens(commit["message"])
         upstream_mentioned_prs.update(prs)
         upstream_mentioned_shas.extend(shas)
         new_agystack_commits.append(
@@ -561,9 +606,22 @@ def _find_manifest_entry(
             continue
         entry_pr = _normalize_pr_number(entry.get("pr"))
         entry_sha = entry.get("sha") or entry.get("pstack_sha") or entry.get("commit")
+        has_entry_sha = isinstance(entry_sha, str) and bool(entry_sha.strip())
+        if sha and has_entry_sha and _shas_match(sha, str(entry_sha)):
+            if pr is None or entry_pr is None or entry_pr == pr:
+                return entry
         if pr is not None and entry_pr == pr:
+            if not sha or not has_entry_sha:
+                return entry
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        entry_pr = _normalize_pr_number(entry.get("pr"))
+        entry_sha = entry.get("sha") or entry.get("pstack_sha") or entry.get("commit")
+        has_entry_sha = isinstance(entry_sha, str) and bool(entry_sha.strip())
+        if sha and has_entry_sha and _shas_match(sha, str(entry_sha)):
             return entry
-        if sha and isinstance(entry_sha, str) and _shas_match(sha, entry_sha):
+        if pr is not None and entry_pr == pr and (not sha or not has_entry_sha):
             return entry
     return None
 
@@ -576,6 +634,120 @@ def _normalize_manifest_entries(entries: list[Any]) -> list[dict[str, Any]]:
         elif isinstance(entry, dict):
             normalized.append(copy.deepcopy(entry))
     return normalized
+
+
+def _pair_trailers(
+    shas: Sequence[str],
+    prs: Sequence[int],
+    manifest_entries: Sequence[dict[str, Any]],
+) -> list[tuple[str | None, int | None]]:
+    if not shas and not prs:
+        return []
+    if len(shas) == len(prs):
+        return [(shas[i], prs[i]) for i in range(len(shas))]
+    if shas and not prs:
+        return [(sha, None) for sha in shas]
+    if prs and not shas:
+        return [(None, pr) for pr in prs]
+    if len(shas) > 1 and len(prs) == 1:
+        return [(sha, prs[0]) for sha in shas]
+
+    remaining_shas = list(shas)
+    remaining_prs = list(prs)
+    paired: list[tuple[str | None, int | None]] = []
+
+    for sha in list(remaining_shas):
+        for entry in manifest_entries:
+            entry_sha = entry.get("sha") or entry.get("pstack_sha") or entry.get("commit")
+            entry_pr = _normalize_pr_number(entry.get("pr"))
+            if (
+                isinstance(entry_sha, str)
+                and _shas_match(sha, entry_sha)
+                and entry_pr is not None
+                and entry_pr in remaining_prs
+            ):
+                paired.append((sha, entry_pr))
+                remaining_shas.remove(sha)
+                remaining_prs.remove(entry_pr)
+                break
+
+    if len(remaining_shas) == 1 and len(remaining_prs) > 1:
+        paired.append((remaining_shas[0], remaining_prs[0]))
+        for pr in remaining_prs[1:]:
+            paired.append((None, pr))
+        return paired
+
+    if len(remaining_shas) == len(remaining_prs) and remaining_shas:
+        for sha, pr in zip(remaining_shas, remaining_prs, strict=True):
+            paired.append((sha, pr))
+        return paired
+
+    if len(remaining_shas) > 1 and len(remaining_prs) == 1:
+        for sha in remaining_shas:
+            paired.append((sha, remaining_prs[0]))
+        return paired
+
+    pair_count = min(len(remaining_shas), len(remaining_prs))
+    for i in range(pair_count):
+        paired.append((remaining_shas[i], remaining_prs[i]))
+    for sha in remaining_shas[pair_count:]:
+        paired.append((sha, None))
+    for pr in remaining_prs[pair_count:]:
+        paired.append((None, pr))
+    return paired
+
+
+def _resolve_item_absorber(
+    psha: str | None,
+    pr: int | None,
+    absorbed_pr_to_upstream: dict[int, str],
+    absorbed_sha_to_upstream: Sequence[tuple[str, str]],
+    manifest_entries: Sequence[dict[str, Any]],
+) -> str | None:
+    if pr is not None and pr in absorbed_pr_to_upstream:
+        return absorbed_pr_to_upstream[pr]
+    if psha:
+        for u_tok, u_sha in absorbed_sha_to_upstream:
+            if _shas_match(psha, u_tok):
+                return u_sha
+    existing = _find_manifest_entry(list(manifest_entries), pr=pr, sha=psha)
+    if existing is not None and existing.get("status") == "absorbed":
+        absorbed_by = existing.get("absorbed_by")
+        return str(absorbed_by) if absorbed_by else "upstream"
+    return None
+
+
+def _upsert_manifest_entry(
+    entries: list[dict[str, Any]],
+    *,
+    psha: str | None,
+    pr: int | None,
+    status: str,
+    absorbed_by: str | None = None,
+) -> None:
+    if psha is None and pr is None:
+        return
+    existing = _find_manifest_entry(entries, pr=pr, sha=psha)
+    if existing is not None:
+        if psha and not existing.get("sha"):
+            existing["sha"] = psha
+        if pr is not None and existing.get("pr") is None:
+            existing["pr"] = pr
+        if status == "absorbed":
+            was_absorbed = existing.get("status") == "absorbed"
+            existing["status"] = "absorbed"
+            if absorbed_by and (not was_absorbed or not existing.get("absorbed_by")):
+                existing["absorbed_by"] = absorbed_by
+    else:
+        new_entry: dict[str, Any] = {}
+        if psha:
+            new_entry["sha"] = psha
+        if pr is not None:
+            new_entry["pr"] = pr
+        new_entry["status"] = status
+        if status == "absorbed" and absorbed_by:
+            new_entry["absorbed_by"] = absorbed_by
+        entries.append(new_entry)
 
 
 def _cherry_pick_commit(repo: Path, commit_sha: str, git_cfg: Sequence[str]) -> None:
@@ -609,6 +781,11 @@ def reconcile(
     manifest = _load_manifest(manifest_path)
     current_agystack_sha = _rev_parse(repo_root, manifest["agystack_sha"])
     target_agystack_sha = _rev_parse(repo_root, agystack_ref)
+    if not _is_ancestor(repo_root, current_agystack_sha, target_agystack_sha):
+        raise SyncError(
+            f"Target agystack ref {agystack_ref!r} ({target_agystack_sha[:7]}) is not a descendant of "
+            f"manifest agystack_sha ({current_agystack_sha[:7]})."
+        )
     current_pstack_sha = manifest["pstack_sha"]
     target_pstack_sha = pstack_sha.strip() if pstack_sha else current_pstack_sha
     head_sha = _rev_parse(repo_root, "HEAD")
@@ -622,63 +799,12 @@ def reconcile(
     absorbed_pr_to_upstream: dict[int, str] = {}
     absorbed_sha_to_upstream: list[tuple[str, str]] = []
     for u_commit in upstream_commits:
-        for pr in _extract_pr_numbers(u_commit["message"]):
+        if _is_revert_commit(u_commit["subject"]):
+            continue
+        for pr in _extract_upstream_pstack_prs(u_commit["message"]):
             absorbed_pr_to_upstream.setdefault(pr, u_commit["sha"])
         for tok in _extract_sha_tokens(u_commit["message"]):
             absorbed_sha_to_upstream.append((tok, u_commit["sha"]))
-
-    local_commits = _git_log_commits(
-        repo_root,
-        f"{current_agystack_sha}..HEAD",
-        no_merges=True,
-        not_refs=(target_agystack_sha,),
-    )
-
-    kept_commits: list[dict[str, Any]] = []
-    dropped_commits: list[dict[str, Any]] = []
-    superseded_manifest_commits: list[dict[str, Any]] = []
-
-    rel_manifest = manifest_path.resolve().relative_to(repo_root.resolve()).as_posix()
-
-    for commit in local_commits:
-        changed_files = _git_commit_changed_files(repo_root, commit["sha"])
-        is_fork_only = any(is_fork_only_path(f) for f in changed_files)
-        is_sync_manifest_commit = (
-            commit["subject"].startswith(SYNC_COMMIT_PREFIX) and changed_files == [rel_manifest]
-        )
-        trailers = _extract_trailers(commit["message"])
-
-        absorbed_by: str | None = None
-        if not is_fork_only:
-            for pr in trailers["prs"]:
-                if pr in absorbed_pr_to_upstream:
-                    absorbed_by = absorbed_pr_to_upstream[pr]
-                    break
-            if absorbed_by is None:
-                for psha in trailers["commits"]:
-                    for u_tok, u_sha in absorbed_sha_to_upstream:
-                        if _shas_match(psha, u_tok):
-                            absorbed_by = u_sha
-                            break
-                    if absorbed_by is not None:
-                        break
-
-        record = {
-            "sha": commit["sha"],
-            "short_sha": commit["short_sha"],
-            "subject": commit["subject"],
-            "trailers": trailers,
-            "changed_files": changed_files,
-            "is_fork_only": is_fork_only,
-        }
-
-        if absorbed_by is not None:
-            record["absorbed_by"] = absorbed_by
-            dropped_commits.append(record)
-        elif is_sync_manifest_commit:
-            superseded_manifest_commits.append(record)
-        else:
-            kept_commits.append(record)
 
     new_ported = _normalize_manifest_entries(manifest.get("ported_pstack_commits", []))
 
@@ -697,65 +823,109 @@ def reconcile(
                     entry["absorbed_by"] = u_sha
                     break
 
-    for dropped in dropped_commits:
-        prs = dropped["trailers"]["prs"]
-        shas = dropped["trailers"]["commits"]
-        pr = prs[0] if prs else None
-        psha = shas[0] if shas else None
-        existing = _find_manifest_entry(new_ported, pr=pr, sha=psha)
-        if existing is not None:
-            existing["status"] = "absorbed"
-            existing["absorbed_by"] = dropped["absorbed_by"]
-            if psha and not existing.get("sha"):
-                existing["sha"] = psha
-            if pr is not None and existing.get("pr") is None:
-                existing["pr"] = pr
+    local_commits = _git_log_commits(
+        repo_root,
+        f"{current_agystack_sha}..HEAD",
+        no_merges=True,
+        not_refs=(target_agystack_sha,),
+    )
+
+    kept_commits: list[dict[str, Any]] = []
+    dropped_commits: list[dict[str, Any]] = []
+    superseded_manifest_commits: list[dict[str, Any]] = []
+    commit_item_results: dict[str, list[tuple[str | None, int | None, str | None]]] = {}
+
+    rel_manifest = manifest_path.resolve().relative_to(repo_root.resolve()).as_posix()
+
+    for commit in local_commits:
+        changed_files = _git_commit_changed_files(repo_root, commit["sha"])
+        is_fork_only = bool(changed_files) and all(is_fork_only_path(f) for f in changed_files)
+        is_manifest_only = changed_files == [rel_manifest]
+        trailers = _extract_trailers(commit["message"])
+
+        absorbed_by: str | None = None
+        item_results: list[tuple[str | None, int | None, str | None]] = []
+        if not is_fork_only:
+            items = _pair_trailers(trailers["commits"], trailers["prs"], new_ported)
+            if items:
+                item_results = [
+                    (
+                        psha,
+                        pr,
+                        _resolve_item_absorber(
+                            psha,
+                            pr,
+                            absorbed_pr_to_upstream,
+                            absorbed_sha_to_upstream,
+                            new_ported,
+                        ),
+                    )
+                    for psha, pr in items
+                ]
+                if all(absorber is not None for _, _, absorber in item_results):
+                    absorbed_by = item_results[0][2]
+
+        record = {
+            "sha": commit["sha"],
+            "short_sha": commit["short_sha"],
+            "subject": commit["subject"],
+            "trailers": trailers,
+            "changed_files": changed_files,
+            "is_fork_only": is_fork_only,
+        }
+        if item_results:
+            commit_item_results[commit["sha"]] = item_results
+
+        if absorbed_by is not None:
+            record["absorbed_by"] = absorbed_by
+            dropped_commits.append(record)
+        elif is_manifest_only:
+            superseded_manifest_commits.append(record)
         else:
-            new_entry: dict[str, Any] = {}
-            if psha:
-                new_entry["sha"] = psha
-            if pr is not None:
-                new_entry["pr"] = pr
-            new_entry["status"] = "absorbed"
-            new_entry["absorbed_by"] = dropped["absorbed_by"]
-            new_ported.append(new_entry)
+            kept_commits.append(record)
+
+    for dropped in dropped_commits:
+        for psha, pr, absorber in commit_item_results.get(dropped["sha"], []):
+            _upsert_manifest_entry(
+                new_ported,
+                psha=psha,
+                pr=pr,
+                status="absorbed",
+                absorbed_by=absorber or dropped["absorbed_by"],
+            )
 
     for kept in kept_commits:
-        prs = kept["trailers"]["prs"]
-        shas = kept["trailers"]["commits"]
-        if not prs and not shas:
-            continue
-        pr = prs[0] if prs else None
-        psha = shas[0] if shas else None
-        existing = _find_manifest_entry(new_ported, pr=pr, sha=psha)
-        if existing is None:
-            new_entry = {}
-            if psha:
-                new_entry["sha"] = psha
-            if pr is not None:
-                new_entry["pr"] = pr
-            new_entry["status"] = "ported"
-            new_ported.append(new_entry)
+        for psha, pr, absorber in commit_item_results.get(kept["sha"], []):
+            if absorber is not None:
+                _upsert_manifest_entry(
+                    new_ported,
+                    psha=psha,
+                    pr=pr,
+                    status="absorbed",
+                    absorbed_by=absorber,
+                )
+            else:
+                _upsert_manifest_entry(
+                    new_ported,
+                    psha=psha,
+                    pr=pr,
+                    status="ported",
+                )
 
     for u_commit in upstream_commits:
-        u_trailers = _extract_trailers(u_commit["message"])
-        if not u_trailers["prs"] and not u_trailers["commits"]:
+        if _is_revert_commit(u_commit["subject"]):
             continue
-        u_pr = u_trailers["prs"][0] if u_trailers["prs"] else None
-        u_psha = u_trailers["commits"][0] if u_trailers["commits"] else None
-        existing = _find_manifest_entry(new_ported, pr=u_pr, sha=u_psha)
-        if existing is not None:
-            existing["status"] = "absorbed"
-            existing["absorbed_by"] = u_commit["sha"]
-        else:
-            new_entry = {}
-            if u_psha:
-                new_entry["sha"] = u_psha
-            if u_pr is not None:
-                new_entry["pr"] = u_pr
-            new_entry["status"] = "absorbed"
-            new_entry["absorbed_by"] = u_commit["sha"]
-            new_ported.append(new_entry)
+        u_trailers = _extract_trailers(u_commit["message"])
+        u_prs = _extract_upstream_pstack_prs(u_commit["message"])
+        u_items = _pair_trailers(u_trailers["commits"], u_prs, new_ported)
+        for u_psha, u_pr in u_items:
+            _upsert_manifest_entry(
+                new_ported,
+                psha=u_psha,
+                pr=u_pr,
+                status="absorbed",
+                absorbed_by=u_commit["sha"],
+            )
 
     new_manifest = copy.deepcopy(manifest)
     new_manifest["agystack_sha"] = target_agystack_sha

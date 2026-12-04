@@ -5,6 +5,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "tests"))
@@ -247,7 +249,7 @@ def test_synthetic_diamond_merge_divergent_absorption_and_idempotency():
         upstream_1389_sha = _commit_files(
             upstream_work,
             {"skills/statechart/SKILL.md": divergent_prose},
-            "docs(statechart): tighten prose for Antigravity surfaces (#1389)",
+            "docs(statechart): tighten prose for Antigravity surfaces (pstack #1389) (#45)",
         )
         _git(upstream_work, "push", str(upstream_bare), "main:main")
         _git(fork_repo, "fetch", "upstream", "main")
@@ -391,7 +393,7 @@ def test_detect_drift_cooldown_and_filtering():
         agy_u1 = _commit_files(
             agy_repo,
             {"skills/statechart/SKILL.md": "lean\n"},
-            "feat(statechart): land Lean 4 proof compilation (#1366)",
+            "feat(statechart): land Lean 4 proof compilation (pstack #1366) (#44)",
         )
         _git(agy_repo, "branch", "-f", "upstream-main", agy_u1)
         _git(agy_repo, "reset", "--hard", agy_base)
@@ -523,3 +525,460 @@ def test_branch_hygiene_rejects_fork_only_files_and_accepts_clean_port():
         )
         clean_proc = _run_cli("verify-branch-hygiene", "--upstream-ref", "upstream-main", cwd=repo)
         assert clean_proc.returncode == 0, clean_proc.stderr
+
+
+def test_unscoped_pr_and_revert_do_not_falsely_absorb_while_contextual_pstack_records_manifest():
+    assert upstream_sync._extract_primary_pr('Revert "feat(pstack): add /no-prose (#1422)"', "") is None
+    assert upstream_sync._extract_primary_pr('revert "docs(pstack): tighten prose (#1389)"', "This reverts commit deadbeef.") is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        agy_repo = root / "agystack"
+        pstack_repo = root / "cursor-plugins"
+
+        _init_repo(agy_repo)
+        _init_repo(pstack_repo)
+
+        agy_base = _commit_files(agy_repo, {"README.md": "base\n"}, "chore: base")
+        _git(agy_repo, "branch", "upstream-main", agy_base)
+
+        pstack_base = _commit_files(
+            pstack_repo,
+            {"pstack/README.md": "base\n"},
+            "chore(pstack): base (#10)",
+            commit_date="2026-11-01T00:00:00Z",
+        )
+        pstack_31_sha = _commit_files(
+            pstack_repo,
+            {"pstack/skills/old31/SKILL.md": "old 31\n"},
+            "feat(pstack): add old feature (#31)",
+            commit_date="2026-11-10T00:00:00Z",
+        )
+        pstack_1389_sha = _commit_files(
+            pstack_repo,
+            {"pstack/skills/statechart/SKILL.md": "tighten\n"},
+            "docs(pstack): tighten prose (#1389)",
+            commit_date="2026-11-12T00:00:00Z",
+        )
+        pstack_1400_sha = _commit_files(
+            pstack_repo,
+            {"pstack/skills/ctx1/SKILL.md": "ctx1\n"},
+            "feat(pstack): contextual 1 (#1400)",
+            commit_date="2026-11-14T00:00:00Z",
+        )
+        pstack_1401_sha = _commit_files(
+            pstack_repo,
+            {"pstack/skills/ctx2/SKILL.md": "ctx2\n"},
+            "feat(pstack): contextual 2 (#1401)",
+            commit_date="2026-11-15T00:00:00Z",
+        )
+        pstack_1402_sha = _commit_files(
+            pstack_repo,
+            {"pstack/skills/ctx3/SKILL.md": "ctx3\n"},
+            "feat(pstack): contextual 3 (#1402)",
+            commit_date="2026-11-16T00:00:00Z",
+        )
+        pstack_revert_sha = _commit_files(
+            pstack_repo,
+            {"pstack/skills/statechart/SKILL.md": "reverted\n"},
+            'Revert "docs(pstack): tighten prose (#1389)"',
+            commit_date="2026-11-17T00:00:00Z",
+        )
+
+        # Upstream agystack lands unscoped (#31) (including `from pstack 0.15.48 (#31)`),
+        # a Revert of #1389, plus contextual pstack #1400, pstack PR #1401, and cursor/plugins#1402.
+        _commit_files(
+            agy_repo,
+            {"skills/reframe/SKILL.md": "reframe\n"},
+            "feat(skills): port /reframe from pstack 0.15.48 (#31)",
+        )
+        _commit_files(
+            agy_repo,
+            {"skills/other/SKILL.md": "revert\n"},
+            'Revert "docs(statechart): port pstack #1389 (#45)"\n\n'
+            f"Upstream-Pstack-Commit: {pstack_1389_sha}\n"
+            "Upstream-Pstack-PR: #1389\n",
+        )
+        agy_u1400 = _commit_files(
+            agy_repo,
+            {"skills/ctx1/SKILL.md": "ctx1 upstream\n"},
+            "feat(skills): port thing from pstack #1400 (#46)",
+        )
+        agy_u1401 = _commit_files(
+            agy_repo,
+            {"skills/ctx2/SKILL.md": "ctx2 upstream\n"},
+            "feat(skills): port thing from pstack PR #1401 (#47)",
+        )
+        agy_u1402 = _commit_files(
+            agy_repo,
+            {"skills/ctx3/SKILL.md": "ctx3 upstream\n"},
+            "feat(skills): port cursor/plugins#1402 (#48)",
+        )
+        _git(agy_repo, "branch", "-f", "upstream-main", agy_u1402)
+        _git(agy_repo, "reset", "--hard", agy_base)
+
+        manifest_path = agy_repo / ".agystack-sync" / "manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema_version": 1,
+            "agystack_upstream": "https://github.com/jtaroreh/agystack.git",
+            "agystack_sha": agy_base,
+            "pstack_upstream": str(pstack_repo),
+            "pstack_subdir": "pstack",
+            "pstack_sha": pstack_base,
+            "cooldown_days": 0,
+            "ported_pstack_commits": [
+                {"sha": pstack_1389_sha, "pr": 1389, "status": "ported"},
+            ],
+        }
+        _commit_files(
+            agy_repo,
+            {".agystack-sync/manifest.json": json.dumps(manifest, indent=2) + "\n"},
+            "chore(fork): init sync manifest",
+        )
+        local_31_sha = _commit_files(
+            agy_repo,
+            {"skills/old31/SKILL.md": "local port 31\n"},
+            f"feat(skills): port pstack #31\n\nUpstream-Pstack-Commit: {pstack_31_sha}\nUpstream-Pstack-PR: #31\n",
+        )
+        local_1389_sha = _commit_files(
+            agy_repo,
+            {"skills/statechart/SKILL.md": "local port 1389\n"},
+            f"docs(statechart): port pstack #1389\n\nUpstream-Pstack-Commit: {pstack_1389_sha}\nUpstream-Pstack-PR: #1389\n",
+        )
+
+        # detect-drift: #31 and pstack_revert_sha must remain pending (not falsely filtered),
+        # while #1400, #1401, #1402 are filtered as upstream_agystack.
+        drift_proc = _run_cli(
+            "detect-drift",
+            "--manifest",
+            str(manifest_path),
+            "--agystack-ref",
+            "upstream-main",
+            "--pstack-repo",
+            str(pstack_repo),
+            "--pstack-ref",
+            "HEAD",
+            "--json",
+            cwd=agy_repo,
+        )
+        assert drift_proc.returncode == 0, drift_proc.stderr
+        drift_report = json.loads(drift_proc.stdout)
+        pending_shas = [c["sha"] for c in drift_report["pending_pstack_commits"]]
+        assert pstack_31_sha in pending_shas
+        assert pstack_revert_sha in pending_shas
+        filtered_by_sha = {c["sha"]: c["filtered_reason"] for c in drift_report["filtered_pstack_commits"]}
+        assert filtered_by_sha[pstack_1389_sha] == "manifest"
+        assert filtered_by_sha[pstack_1400_sha] == "upstream_agystack"
+        assert filtered_by_sha[pstack_1401_sha] == "upstream_agystack"
+        assert filtered_by_sha[pstack_1402_sha] == "upstream_agystack"
+
+        # reconcile: must keep both local #31 and local #1389, and persist #1400/#1401/#1402 as absorbed.
+        rec_result = upstream_sync.reconcile(
+            manifest_path=manifest_path,
+            repo_root=agy_repo,
+            agystack_ref="upstream-main",
+        )
+        assert rec_result["dropped_commits"] == []
+        kept_shas = [c["sha"] for c in rec_result["kept_commits"]]
+        assert local_31_sha in kept_shas
+        assert local_1389_sha in kept_shas
+
+        updated_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        by_pr = {entry["pr"]: entry for entry in updated_manifest["ported_pstack_commits"] if "pr" in entry}
+        assert by_pr[31]["status"] == "ported"
+        assert by_pr[1389]["status"] == "ported"
+        assert by_pr[1400] == {"pr": 1400, "status": "absorbed", "absorbed_by": agy_u1400}
+        assert by_pr[1401] == {"pr": 1401, "status": "absorbed", "absorbed_by": agy_u1401}
+        assert by_pr[1402] == {"pr": 1402, "status": "absorbed", "absorbed_by": agy_u1402}
+
+        # Subsequent detect-drift after agystack_sha caught up must NOT resurface #1400/#1401/#1402.
+        drift_after = upstream_sync.detect_drift(
+            manifest_path=manifest_path,
+            repo_root=agy_repo,
+            agystack_ref="upstream-main",
+            pstack_repo=str(pstack_repo),
+            pstack_ref="HEAD",
+        )
+        after_pending_shas = [c["sha"] for c in drift_after["pending_pstack_commits"]]
+        assert pstack_1400_sha not in after_pending_shas
+        assert pstack_1401_sha not in after_pending_shas
+        assert pstack_1402_sha not in after_pending_shas
+        after_filtered = {c["sha"]: c["filtered_reason"] for c in drift_after["filtered_pstack_commits"]}
+        assert after_filtered[pstack_1400_sha] == "manifest"
+        assert after_filtered[pstack_1401_sha] == "manifest"
+        assert after_filtered[pstack_1402_sha] == "manifest"
+
+
+def test_multiple_manifest_commits_and_mixed_fork_port_commit_reconcile():
+    pstack_1389_sha = "eb55343ae3a4756eb49fee9367d1e870992414b4"
+    pstack_1422_sha = "aa9d1dfec8a1e0a24e6cd71fb4f85d8ce66e75cb"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _init_repo(repo)
+        base_sha = _commit_files(
+            repo,
+            {"README.md": "base\n", "skills/statechart/SKILL.md": "orig\n"},
+            "chore: base",
+        )
+
+        # Advance upstream-main with a commit absorbing pstack #1389.
+        _git(repo, "checkout", "-b", "upstream-main", base_sha)
+        up_1389 = _commit_files(
+            repo,
+            {"skills/statechart/SKILL.md": "upstream 1389\n"},
+            "docs(statechart): tighten prose (pstack #1389) (#50)",
+        )
+
+        # Fork main diverges from base_sha with fork infra + multiple conflicting manifest-only
+        # commits using different subject prefixes + a mixed commit touching manifest and a skill.
+        _git(repo, "checkout", "main")
+        manifest_v1 = {
+            "schema_version": 1,
+            "agystack_upstream": "https://github.com/jtaroreh/agystack.git",
+            "agystack_sha": base_sha,
+            "pstack_upstream": "https://github.com/cursor/plugins.git",
+            "pstack_subdir": "pstack",
+            "pstack_sha": "9e278fe4d4ecd8bfe98b1b79bf4be662efb338cc",
+            "cooldown_days": 0,
+            "ported_pstack_commits": [],
+        }
+        _commit_files(
+            repo,
+            {
+                "scripts/upstream_sync.py": "# sync script\n",
+                ".agystack-sync/manifest.json": json.dumps(manifest_v1, indent=2) + "\n",
+            },
+            "chore(fork): add sync infra",
+        )
+
+        manifest_v2 = dict(manifest_v1)
+        manifest_v2["cooldown_days"] = 2
+        manifest_v2["ported_pstack_commits"] = [{"sha": pstack_1422_sha, "pr": 1422, "status": "ported"}]
+        _commit_files(
+            repo,
+            {".agystack-sync/manifest.json": json.dumps(manifest_v2, indent=2) + "\n"},
+            "chore(fork): record pstack #1422 in sync manifest",
+        )
+
+        _commit_files(
+            repo,
+            {"skills/no-prose/SKILL.md": "# No prose\n"},
+            f"feat(skills): port #1422\n\nUpstream-Pstack-Commit: {pstack_1422_sha}\nUpstream-Pstack-PR: #1422\n",
+        )
+
+        # Mixed commit: touches both manifest.json AND skills/statechart/SKILL.md for #1389.
+        manifest_v3 = dict(manifest_v2)
+        manifest_v3["cooldown_days"] = 3
+        manifest_v3["ported_pstack_commits"] = [
+            {"sha": pstack_1422_sha, "pr": 1422, "status": "ported"},
+            {"sha": pstack_1389_sha, "pr": 1389, "status": "ported"},
+        ]
+        mixed_1389_sha = _commit_files(
+            repo,
+            {
+                ".agystack-sync/manifest.json": json.dumps(manifest_v3, indent=2) + "\n",
+                "skills/statechart/SKILL.md": "local 1389\n",
+            },
+            f"docs(statechart): mixed manifest and #1389 port\n\nUpstream-Pstack-Commit: {pstack_1389_sha}\nUpstream-Pstack-PR: #1389\n",
+        )
+
+        # Another manifest-only commit with a non-sync prefix modifying the same lines.
+        manifest_v4 = dict(manifest_v3)
+        manifest_v4["cooldown_days"] = 5
+        _commit_files(
+            repo,
+            {".agystack-sync/manifest.json": json.dumps(manifest_v4, indent=2) + "\n"},
+            "docs(sync): increase cooldown to 5 days",
+        )
+
+        manifest_v5 = dict(manifest_v4)
+        manifest_v5["cooldown_days"] = 7
+        _commit_files(
+            repo,
+            {".agystack-sync/manifest.json": json.dumps(manifest_v5, indent=2) + "\n"},
+            f"{upstream_sync.SYNC_COMMIT_PREFIX} to deadbeef",
+        )
+
+        result = upstream_sync.reconcile(
+            manifest_path=repo / ".agystack-sync" / "manifest.json",
+            repo_root=repo,
+            agystack_ref="upstream-main",
+        )
+        assert result["changed"] is True
+        assert [c["sha"] for c in result["dropped_commits"]] == [mixed_1389_sha]
+        assert (repo / "skills" / "statechart" / "SKILL.md").read_text(encoding="utf-8") == "upstream 1389\n"
+        assert (repo / "skills" / "no-prose" / "SKILL.md").read_text(encoding="utf-8") == "# No prose\n"
+
+        final_manifest = json.loads((repo / ".agystack-sync" / "manifest.json").read_text(encoding="utf-8"))
+        assert final_manifest["agystack_sha"] == up_1389
+        assert final_manifest["cooldown_days"] == 7
+        by_pr = {e["pr"]: e for e in final_manifest["ported_pstack_commits"]}
+        assert by_pr[1389]["status"] == "absorbed"
+        assert by_pr[1389]["absorbed_by"] == up_1389
+        assert by_pr[1422]["status"] == "ported"
+
+
+def test_reconcile_rejects_non_ancestor_target_agystack_sha():
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _init_repo(repo)
+        older_sha = _commit_files(repo, {"README.md": "v1\n"}, "chore: v1")
+        current_sha = _commit_files(repo, {"README.md": "v2\n"}, "chore: v2")
+
+        # Create a diverged branch from older_sha (not a descendant of current_sha).
+        _git(repo, "checkout", "-b", "diverged-upstream", older_sha)
+        _commit_files(repo, {"README.md": "rewritten\n"}, "chore: rewritten upstream")
+
+        _git(repo, "checkout", "main")
+        _git(repo, "branch", "older-upstream", older_sha)
+
+        manifest_path = repo / ".agystack-sync" / "manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema_version": 1,
+            "agystack_upstream": "https://github.com/jtaroreh/agystack.git",
+            "agystack_sha": current_sha,
+            "pstack_upstream": "https://github.com/cursor/plugins.git",
+            "pstack_subdir": "pstack",
+            "pstack_sha": older_sha,
+            "cooldown_days": 0,
+            "ported_pstack_commits": [],
+        }
+        _commit_files(
+            repo,
+            {".agystack-sync/manifest.json": json.dumps(manifest, indent=2) + "\n"},
+            "chore(fork): init manifest",
+        )
+
+        for bad_ref in ("diverged-upstream", "older-upstream"):
+            with pytest.raises(RuntimeError, match="not a descendant"):
+                upstream_sync.reconcile(
+                    manifest_path=manifest_path,
+                    repo_root=repo,
+                    agystack_ref=bad_ref,
+                )
+            cli_proc = _run_cli(
+                "reconcile",
+                "--manifest",
+                str(manifest_path),
+                "--agystack-ref",
+                bad_ref,
+                cwd=repo,
+            )
+            assert cli_proc.returncode == 1
+            assert "not a descendant" in cli_proc.stderr
+
+
+def test_multi_trailer_commit_partial_and_full_absorption():
+    pstack_1366_sha = "4d5593ed7f5d978ab643800443aad3d8c131d289"
+    pstack_1389_sha = "eb55343ae3a4756eb49fee9367d1e870992414b4"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _init_repo(repo)
+        base_sha = _commit_files(repo, {"README.md": "base\n"}, "chore: base")
+
+        _git(repo, "checkout", "-b", "upstream-main", base_sha)
+        up_1366 = _commit_files(
+            repo,
+            {"skills/statechart/lean.md": "lean upstream\n"},
+            "feat(statechart): land Lean 4 from pstack #1366 (#60)",
+        )
+
+        _git(repo, "checkout", "main")
+        manifest_path = repo / ".agystack-sync" / "manifest.json"
+        manifest = {
+            "schema_version": 1,
+            "agystack_upstream": "https://github.com/jtaroreh/agystack.git",
+            "agystack_sha": base_sha,
+            "pstack_upstream": "https://github.com/cursor/plugins.git",
+            "pstack_subdir": "pstack",
+            "pstack_sha": base_sha,
+            "cooldown_days": 0,
+            "ported_pstack_commits": [],
+        }
+        _commit_files(
+            repo,
+            {".agystack-sync/manifest.json": json.dumps(manifest, indent=2) + "\n"},
+            "chore(fork): init manifest",
+        )
+        multi_commit_sha = _commit_files(
+            repo,
+            {"skills/statechart/SKILL.md": "combined 1366+1389\n"},
+            f"feat(statechart): port #1366 and #1389\n\n"
+            f"Upstream-Pstack-Commit: {pstack_1366_sha}\n"
+            f"Upstream-Pstack-PR: #1366\n"
+            f"Upstream-Pstack-Commit: {pstack_1389_sha}\n"
+            f"Upstream-Pstack-PR: #1389\n",
+        )
+
+        # Phase 1: Only #1366 is absorbed upstream -> commit must be KEPT, #1366 marked absorbed, #1389 marked ported.
+        res1 = upstream_sync.reconcile(
+            manifest_path=manifest_path,
+            repo_root=repo,
+            agystack_ref="upstream-main",
+        )
+        assert res1["dropped_commits"] == []
+        assert [c["sha"] for c in res1["kept_commits"]] == [multi_commit_sha]
+
+        m1 = json.loads(manifest_path.read_text(encoding="utf-8"))
+        by_pr_1 = {e["pr"]: e for e in m1["ported_pstack_commits"]}
+        assert by_pr_1[1366] == {"sha": pstack_1366_sha, "pr": 1366, "status": "absorbed", "absorbed_by": up_1366}
+        assert by_pr_1[1389] == {"sha": pstack_1389_sha, "pr": 1389, "status": "ported"}
+
+        # Phase 2: Upstream now absorbs #1389 -> commit has ALL trailers absorbed and must be DROPPED.
+        _git(repo, "checkout", "upstream-main")
+        up_1389 = _commit_files(
+            repo,
+            {"skills/statechart/SKILL.md": "upstream 1389\n"},
+            "docs(statechart): tighten prose from pstack #1389 (#61)",
+        )
+        _git(repo, "checkout", "main")
+
+        res2 = upstream_sync.reconcile(
+            manifest_path=manifest_path,
+            repo_root=repo,
+            agystack_ref="upstream-main",
+        )
+        assert len(res2["dropped_commits"]) == 1
+        assert res2["kept_commits"] == []
+
+        m2 = json.loads(manifest_path.read_text(encoding="utf-8"))
+        by_pr_2 = {e["pr"]: e for e in m2["ported_pstack_commits"]}
+        assert by_pr_2[1366] == {"sha": pstack_1366_sha, "pr": 1366, "status": "absorbed", "absorbed_by": up_1366}
+        assert by_pr_2[1389] == {"sha": pstack_1389_sha, "pr": 1389, "status": "absorbed", "absorbed_by": up_1389}
+
+        # Phase 3: Upstream commit carrying multiple trailers updates ALL entries in manifest.
+        _git(repo, "checkout", "upstream-main")
+        up_multi = _commit_files(
+            repo,
+            {"skills/extra/SKILL.md": "upstream multi\n"},
+            "feat(skills): port #1410 and #1411 (#62)\n\n"
+            "Upstream-Pstack-Commit: 1111111111111111111111111111111111111410\n"
+            "Upstream-Pstack-PR: #1410\n"
+            "Upstream-Pstack-Commit: 2222222222222222222222222222222222221411\n"
+            "Upstream-Pstack-PR: #1411\n",
+        )
+        _git(repo, "checkout", "main")
+
+        upstream_sync.reconcile(
+            manifest_path=manifest_path,
+            repo_root=repo,
+            agystack_ref="upstream-main",
+        )
+        m3 = json.loads(manifest_path.read_text(encoding="utf-8"))
+        by_pr_3 = {e["pr"]: e for e in m3["ported_pstack_commits"]}
+        assert by_pr_3[1410] == {
+            "sha": "1111111111111111111111111111111111111410",
+            "pr": 1410,
+            "status": "absorbed",
+            "absorbed_by": up_multi,
+        }
+        assert by_pr_3[1411] == {
+            "sha": "2222222222222222222222222222222222221411",
+            "pr": 1411,
+            "status": "absorbed",
+            "absorbed_by": up_multi,
+        }
