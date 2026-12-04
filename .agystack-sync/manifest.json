@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "agystack_upstream": "https://github.com/jtaroreh/agystack.git",
+  "agystack_sha": "18b02c7da477d58b26517abb29c9d220c590158f",
+  "pstack_upstream": "https://github.com/cursor/plugins.git",
+  "pstack_subdir": "pstack",
+  "pstack_sha": "9e278fe4d4ecd8bfe98b1b79bf4be662efb338cc",
+  "cooldown_days": 0,
+  "ported_pstack_commits": []
+}

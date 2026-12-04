@@ -40,6 +40,11 @@ jobs:
         with:
           bun-version: "1.3.14"
 
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
       - name: Install Python dependencies
         run: |
           uv sync --python "${{ matrix.python-version }}" --frozen --extra test
@@ -75,6 +80,11 @@ jobs:
         working-directory: skills/poteto-mode/scripts
         run: |
           bun test
+
+      - name: Run statechart tests without Lean
+        run: |
+          ! command -v lean
+          make test-statechart
 
       - name: Verify plugin packaging archive
         run: |
