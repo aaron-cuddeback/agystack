@@ -5,7 +5,20 @@ test:
 	cd skills/poteto-mode/scripts && bun test
 
 test-statechart:
-	node --test skills/statechart/scripts/test/pipeline.test.ts skills/statechart/scripts/test/messages.test.ts skills/statechart/scripts/test/chart.test.ts skills/statechart/scripts/test/cli.test.ts
+	node --test \
+		skills/statechart/scripts/test/pipeline.test.ts \
+		skills/statechart/scripts/test/messages.test.ts \
+		skills/statechart/scripts/test/chart.test.ts \
+		skills/statechart/scripts/test/cli.test.ts \
+		skills/statechart/scripts/test/config-fuzz.test.ts \
+		skills/statechart/scripts/test/corpus.test.ts \
+		skills/statechart/scripts/test/plain-tlc.test.ts \
+		skills/statechart/scripts/test/tlc-out.test.ts \
+		skills/statechart/scripts/test/lean-deps.test.ts \
+		skills/statechart/scripts/test/lean-steps.test.ts \
+		skills/statechart/scripts/test/lean-view.test.ts \
+		skills/statechart/scripts/test/lean-cli.test.ts \
+		skills/statechart/scripts/test/lean-live.test.ts
 
 lint:
 	uv run ruff check .
