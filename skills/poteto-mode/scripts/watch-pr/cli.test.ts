@@ -83,9 +83,30 @@ describe("parseArgs", () => {
     expect(parsed.pretty).toBe(true);
   });
 
+  it("accepts an optional positional PR matching --pr", () => {
+    expect(parseArgs(["42"], silentIo)).toMatchObject({
+      pr: parsePrNumber(42),
+      mode: "single",
+    });
+    expect(parseArgs(["#42", "--stack", "--pretty"], silentIo)).toMatchObject({
+      pr: parsePrNumber(42),
+      mode: "stack",
+      pretty: true,
+    });
+    expect(parseArgs(["--pr", "42"], silentIo)).toEqual(
+      parseArgs(["42"], silentIo)
+    );
+  });
+
   it("rejects every invalid mode and numeric shape as usage", async () => {
     const invalid = [
       ["--unknown"],
+      ["0"],
+      ["abc"],
+      ["42", "43"],
+      ["42", "--pr", "42"],
+      ["42", "--pr", "99"],
+      ["--pr", "42", "99"],
       ["--interval", "0"],
       ["--sweep-interval", "-1"],
       ["--timeout", "-1"],
@@ -211,6 +232,25 @@ describe("main", () => {
         kind: "failing-checks",
         ci: { kind: "ci-github-rejected" },
       },
+    });
+  });
+
+  it("watches a positional PR argument identically to --pr", async () => {
+    const reader = fakeReader({
+      facts: { mergeStateStatus: "CLEAN", reviewDecision: "APPROVED" },
+      fastPath: { kind: "checks", checks: [passingCheck()] },
+    });
+    const harness = testRuntime(reader);
+    const code = await main(
+      ["--owner", "owner", "--repo", "repo", "17"],
+      harness.runtime
+    );
+    expect(code).toBe(0);
+    expect(harness.stdout).toHaveLength(1);
+    expect(JSON.parse(harness.stdout[0])).toMatchObject({
+      kind: "READY",
+      exitCode: 0,
+      scope: { kind: "single", pr: { context: { number: 17 } } },
     });
   });
 
