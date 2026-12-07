@@ -22,14 +22,21 @@ def run_cmd(cmd, check=True, capture_output=True):
             sys.exit(1)
         return e
 
+HEADLESS_AUTH_COMMAND = "gcloud auth login --no-browser --update-adc"
+
+
 def check_gcloud():
     res = run_cmd(["gcloud", "--version"], check=False)
     if res.returncode != 0:
-        return {"installed": False, "account": None}
+        return {"installed": False, "account": None, "auth_command": HEADLESS_AUTH_COMMAND}
 
     res = run_cmd(["gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"], check=False)
     account = res.stdout.strip()
-    return {"installed": True, "account": account if account else None}
+    return {
+        "installed": True,
+        "account": account if account else None,
+        "auth_command": HEADLESS_AUTH_COMMAND,
+    }
 
 def _parse_version(stdout):
     if not stdout:
@@ -437,8 +444,11 @@ def check_hook_contract(hook_path=None, run_cmd_fn=None):
         paths = [
             Path("skills/poteto-mode/scripts/hooks/pre_tool_safety.py"),
             Path(__file__).resolve().parents[3] / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py",
+            Path(__file__).resolve().parents[2] / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py",
             Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py",
+            Path.home() / ".gemini" / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py",
             Path(".agents/plugins/agystack/skills/poteto-mode/scripts/hooks/pre_tool_safety.py"),
+            Path(".agents/skills/poteto-mode/scripts/hooks/pre_tool_safety.py"),
         ]
 
     target = None
@@ -823,6 +833,47 @@ def ensure_secret_manager(project_id, secret_name="agystack-gh-token", secret_va
         ], check=False)
     return secret_name
 
+def _is_plugin_root(candidate_root: Path) -> bool:
+    if candidate_root.name in (".gemini", ".agents"):
+        return False
+    gemini_home = (Path.home() / ".gemini").resolve()
+    resolved = candidate_root.resolve()
+    if resolved == gemini_home or resolved == gemini_home / "config":
+        return False
+    if any((candidate_root / marker).is_file() for marker in ("plugin.json", "agystack-models.md", "pyproject.toml")):
+        return True
+    return (candidate_root / "rules").is_dir() or (candidate_root / "agents").is_dir()
+
+
+def _resolve_plugin_root(scripts_path: Path):
+    if (
+        len(scripts_path.parents) >= 3
+        and scripts_path.parents[0].name == "cloud-swarm"
+        and scripts_path.parents[1].name == "skills"
+    ):
+        candidate_root = scripts_path.parents[2]
+        if _is_plugin_root(candidate_root):
+            return candidate_root
+    return None
+
+
+def resolve_worker_scripts_dir(scripts_dir=None):
+    if scripts_dir and (Path(scripts_dir) / "Dockerfile").is_file():
+        return str(scripts_dir)
+    candidates = [
+        Path(__file__).resolve().parents[2] / "cloud-swarm" / "scripts",
+        Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "cloud-swarm" / "scripts",
+        Path.home() / ".gemini" / "skills" / "cloud-swarm" / "scripts",
+        Path(".agents/plugins/agystack/skills/cloud-swarm/scripts"),
+        Path(".agents/skills/cloud-swarm/scripts"),
+        Path("skills/cloud-swarm/scripts"),
+    ]
+    for candidate in candidates:
+        if (candidate / "Dockerfile").is_file():
+            return str(candidate)
+    return scripts_dir
+
+
 def build_and_deploy_worker(project_id, region, image_tag, scripts_dir, job_name="agystack-swarm-worker", service_account=None):
     print(f"Creating Artifact Registry repository in {region}...")
     res = run_cmd([
@@ -841,7 +892,7 @@ def build_and_deploy_worker(project_id, region, image_tag, scripts_dir, job_name
 
     staged_dirs = []
     scripts_path = Path(scripts_dir).resolve()
-    repo_root = scripts_path.parents[2] if len(scripts_path.parents) >= 3 else scripts_path
+    plugin_root = _resolve_plugin_root(scripts_path)
     ignored_patterns = {
         ".git",
         "__pycache__",
@@ -853,11 +904,14 @@ def build_and_deploy_worker(project_id, region, image_tag, scripts_dir, job_name
     }
     try:
         for folder in ("skills", "rules", "agents"):
-            src = repo_root / folder
             dst = scripts_path / folder
-            if dst.exists():
-                shutil.rmtree(dst, ignore_errors=True)
-            if src.is_dir():
+            if dst.exists() or dst.is_symlink():
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst, ignore_errors=True)
+                else:
+                    dst.unlink(missing_ok=True)
+            src = (plugin_root / folder) if plugin_root is not None else None
+            if src is not None and src.is_dir():
                 dst_resolved = dst.resolve()
 
                 def _ignore_copy(directory, contents, dst_resolved=dst_resolved):
@@ -868,12 +922,19 @@ def build_and_deploy_worker(project_id, region, image_tag, scripts_dir, job_name
                             ignored.add(item)
                             continue
                         resolved_item = (dir_p / item).resolve()
-                        if resolved_item == dst_resolved or resolved_item == scripts_path or scripts_path in resolved_item.parents or resolved_item in scripts_path.parents:
+                        if (
+                            resolved_item == dst_resolved
+                            or resolved_item == scripts_path
+                            or scripts_path in resolved_item.parents
+                            or resolved_item in scripts_path.parents
+                        ):
                             ignored.add(item)
                     return ignored
 
                 shutil.copytree(src, dst, ignore=_ignore_copy)
-                staged_dirs.append(dst)
+            else:
+                dst.mkdir(parents=True, exist_ok=True)
+            staged_dirs.append(dst)
 
         print("Submitting Cloud Build...")
         run_cmd([
@@ -968,10 +1029,7 @@ def run_provisioning(
     if not bucket_name:
         bucket_name = f"{project_id}-swarm-results"
 
-    if not scripts_dir or not (Path(scripts_dir) / "Dockerfile").is_file():
-        candidate = Path(__file__).resolve().parents[2] / "cloud-swarm" / "scripts"
-        if (candidate / "Dockerfile").is_file():
-            scripts_dir = str(candidate)
+    scripts_dir = resolve_worker_scripts_dir(scripts_dir)
 
     print(f"Starting auto-provisioning for project: {project_id}")
     enable_apis(project_id)
