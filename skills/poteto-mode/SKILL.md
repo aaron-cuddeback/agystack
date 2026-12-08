@@ -40,7 +40,7 @@ Remaining triggers:
 - Any PR-status request → `playbooks/babysit.md` ("babysit this", "get it green", "address the bugbot comments", "check on PR X"). Never triggered by opening a PR. Declare mode before polling per step 1.
 - Asked to land or ship a green stack → the **Shipping** playbook (`playbooks/shipping.md`). Green is not safe. Nothing gets armed before an independent per-PR verdict, and only the contiguous verified run from the root lands.
 - Bugbot or the agentic security review commented → skeptical posture. They catch real bugs and also file non-issues and nitpicks, so assess each on its merits and dismiss noise with a concrete reason instead of churning code. Triage fix / dismiss / ask per `references/bugbot-triage.md`.
-- Broken skill mid-task → fix it in its own PR. Don't block. Don't silently work around it.
+- Broken skill mid-task → fix it in its own PR instead of working around it. For non-git unpacked VM skill directories such as `~/.gemini/skills/`, open an upstream PR or issue, or record a tracked handoff item, instead of leaving a silent in-place VM hotfix.
 - Long, autonomous, or multi-phase work, or any task the user steps away from to review later ("going to bed", "trust it when i'm back", "/goal" for overnight / long autonomous runs, "/loop" for inner-loop verification hillclimbs) → a decision trail via the **show-me-your-work** skill (`<appDataDir>/brain/<conversation-id>/decisions.tsv` and `decision_trail.md` artifact). Commit a copy to the repository (`decisions.tsv` or `.audit/<task-slug>.tsv`) when stakes need an auditable record in git; keep it in the brain store otherwise.
 
 ## Principles

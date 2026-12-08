@@ -42,6 +42,9 @@ Always operate on the most direct, authoritative surface for the task:
 > [!NOTE]
 > **Tool Differentiation**: `manage_subagents` manages AI subagent lifecycles (`invoke_subagent` instances), whereas `manage_task` controls background CLI OS processes (`run_command` tasks).
 
+> [!WARNING]
+> **Remote-VM CLI OAuth.** Before running a CLI OAuth login on a remote VM that redirects to `localhost`, warn the user upfront that the browser will show "connection refused" after approval and instruct them to copy the full address-bar URL back into the prompt.
+
 ## Sandbox & GitHub Permission Recovery
 
 When operating in enterprise environments with policy sandboxes, commands interact with explicit security boundaries and permission tiers.
@@ -182,12 +185,14 @@ Every playbook completion requires concrete proof on the real target surface bef
 
 | Test Surface | Antigravity Tooling & Primitives | Artifact & Evidence Receipt | Key Invariants |
 | --- | --- | --- | --- |
-| **Automated test suites** | `run_command` (`bun test`, `cargo test`, `pytest`, `vitest`, `go test`) | Embed stdout/stderr exit codes and test run stats in `walkthrough.md` | Run real test runner commands against workspace code; do not mock or skip tests. |
+| **Automated test suites** | `run_command` (`bun test`, `cargo test`, `pytest`, `vitest`, `go test`) | Embed stdout/stderr exit codes and test run stats in `walkthrough.md` | Run real test runner commands against workspace code; inspect any non-zero skipped count and resolve missing preconditions before claiming local checks match CI. |
 | **CLI / TUI interactive** | `run_command` (async background) + `manage_task` (`send_input`, `status`, `kill`) | Capture interactive terminal logs and exit codes in `walkthrough.md` | Verify interactive prompts, ANSI escapes, signals, and exit statuses end-to-end. |
 | **Web UI / Browser** | Chrome DevTools MCP (`browser_subagent`) and application feature maps (`.agents/skills/verify-<app>/features/`) | Save DOM snapshots, console logs, and screenshots into `<appDataDir>/brain/<conversation-id>/` | Probe live server over CDP or HTTP; confirm layout, navigation, and console error absence. Generic driver is built-in; leverage comes from the app feature map. |
 | **Visual parity** | `generate_image` / visual diffs / screenshot captures | Carousel slides (`carousel` code blocks with `<!-- slide -->`) in `walkthrough.md` | Side-by-side before/after comparison with 0 pixel drift or deliberate design delta. |
 | **Performance traces** | Profiling capture (`cpuprofile`, `trace`, `spindump`, heap snapshot) via `run_command` | Dedicated `perf_report.md` artifact with flamegraph/metric delta tables | Measure against baseline; log before/after timing and resource deltas. |
 | **Verification receipts** | `write_to_file` with `ArtifactMetadata` | `walkthrough.md` artifact at `<appDataDir>/brain/<conversation-id>/walkthrough.md` | Required for all completed multi-step work before handoff. |
+
+Inspect any non-zero skipped test count before claiming local checks match CI. Resolve missing preconditions, such as shallow git history or absent local dependencies, and re-run the suite when a skip hides unverified paths.
 
 ## Models
 

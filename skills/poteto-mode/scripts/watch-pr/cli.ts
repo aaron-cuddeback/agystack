@@ -83,12 +83,18 @@ export function parseArgs(
   argv: readonly string[],
   io: Pick<CliRuntime, "stdout" | "stderr">
 ): CliOptions {
+  let positionalPr: T.PrNumber | undefined;
   const program = new Command("watch-pr")
     .description(
       "Watch one pull request, a connected stack, or an immutable queued stack.\nJSON (NDJSON while polling) is the default; --pretty renders human text."
     )
     .configureOutput({ writeOut: io.stdout, writeErr: io.stderr })
     .exitOverride()
+    .allowExcessArguments(false)
+    .argument("[pr]", "pull request number", (value: string) => {
+      positionalPr = prNumber(value);
+      return positionalPr;
+    })
     .option("--owner <owner>", "GitHub repository owner")
     .option("--repo <repo>", "GitHub repository name")
     .option("--pr <number>", "pull request number", prNumber)
@@ -131,12 +137,14 @@ export function parseArgs(
     .option("--pretty", "render human text instead of JSON", false);
   program.parse(argv, { from: "user" });
   const raw = program.opts<RawOptions>();
+  if (positionalPr !== undefined && raw.pr !== undefined)
+    program.error("error: cannot specify both positional [pr] and --pr");
   if (raw.stackPrs !== undefined && !raw.queuedStack)
     program.error("error: --stack-prs requires --queued-stack");
   return {
     owner: raw.owner ?? null,
     repo: raw.repo ?? null,
-    pr: raw.pr ?? null,
+    pr: positionalPr ?? raw.pr ?? null,
     mode: raw.queuedStack ? "queued-stack" : raw.stack ? "stack" : "single",
     stackPrs: raw.stackPrs ?? [],
     statusOnly: raw.statusOnly,

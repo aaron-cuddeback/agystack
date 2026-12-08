@@ -476,6 +476,99 @@ class TestBuildAndDeployWorkerStaging(unittest.TestCase):
         self.assertFalse((self.swarm_scripts_dir / "rules").exists())
         self.assertFalse((self.swarm_scripts_dir / "agents").exists())
 
+    @patch("setup_runtime.run_cmd")
+    def test_build_and_deploy_worker_flat_gemini_skills_avoids_sibling_copy_and_creates_empty_dirs(self, mock_run_cmd):
+        with isolated_home() as tmp_home:
+            flat_skills = tmp_home / ".gemini" / "skills"
+            scripts_dir = flat_skills / "cloud-swarm" / "scripts"
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            (scripts_dir / "Dockerfile").write_text("FROM python:3.11-slim\n", encoding="utf-8")
+            (scripts_dir / "cloud_worker.py").write_text("# worker\n", encoding="utf-8")
+            (flat_skills / "setup-agystack" / "scripts").mkdir(parents=True, exist_ok=True)
+            (flat_skills / "setup-agystack" / "scripts" / "setup_runtime.py").write_text("# setup\n", encoding="utf-8")
+            for idx in range(69):
+                unrelated = flat_skills / f"unrelated-skill-{idx:02d}"
+                unrelated.mkdir(parents=True, exist_ok=True)
+                (unrelated / "SKILL.md").write_text(f"# Unrelated {idx}\n", encoding="utf-8")
+
+            observed = {}
+
+            def fake_run(cmd, *args, **kwargs):
+                if len(cmd) > 2 and cmd[0:3] == ["gcloud", "builds", "submit"]:
+                    staged_skills = scripts_dir / "skills"
+                    staged_rules = scripts_dir / "rules"
+                    staged_agents = scripts_dir / "agents"
+                    observed["skills_is_dir"] = staged_skills.is_dir()
+                    observed["rules_is_dir"] = staged_rules.is_dir()
+                    observed["agents_is_dir"] = staged_agents.is_dir()
+                    observed["skills_entries"] = [p.name for p in staged_skills.iterdir()]
+                    observed["rules_entries"] = [p.name for p in staged_rules.iterdir()]
+                    observed["agents_entries"] = [p.name for p in staged_agents.iterdir()]
+                    observed["worker_present"] = (scripts_dir / "cloud_worker.py").is_file()
+                return MagicMock(returncode=0, stdout="{}", stderr="")
+
+            mock_run_cmd.side_effect = fake_run
+
+            setup_runtime.build_and_deploy_worker(
+                project_id="test-proj-flat",
+                region="us-central1",
+                image_tag="us-central1-docker.pkg.dev/test-proj-flat/agystack/worker:latest",
+                scripts_dir=str(scripts_dir),
+                job_name="test-job",
+            )
+
+            self.assertTrue(observed["skills_is_dir"])
+            self.assertTrue(observed["rules_is_dir"])
+            self.assertTrue(observed["agents_is_dir"])
+            self.assertTrue(observed["worker_present"])
+            self.assertEqual(observed["skills_entries"], [])
+            self.assertEqual(observed["rules_entries"], [])
+            self.assertEqual(observed["agents_entries"], [])
+            self.assertFalse((scripts_dir / "skills").exists())
+            self.assertFalse((scripts_dir / "rules").exists())
+            self.assertFalse((scripts_dir / "agents").exists())
+
+    @patch("setup_runtime.run_cmd")
+    def test_build_and_deploy_worker_plugin_root_creates_empty_missing_rules_and_agents(self, mock_run_cmd):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            plugin_root = Path(tmp_dir).resolve()
+            (plugin_root / "plugin.json").write_text('{"name": "agystack"}\n', encoding="utf-8")
+            scripts_dir = plugin_root / "skills" / "cloud-swarm" / "scripts"
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            (scripts_dir / "Dockerfile").write_text("FROM python:3.11-slim\n", encoding="utf-8")
+            other_skill = plugin_root / "skills" / "poteto-mode"
+            other_skill.mkdir(parents=True, exist_ok=True)
+            (other_skill / "SKILL.md").write_text("# Poteto Mode\n", encoding="utf-8")
+
+            observed = {}
+
+            def fake_run(cmd, *args, **kwargs):
+                if len(cmd) > 2 and cmd[0:3] == ["gcloud", "builds", "submit"]:
+                    staged_skills = scripts_dir / "skills"
+                    staged_rules = scripts_dir / "rules"
+                    staged_agents = scripts_dir / "agents"
+                    observed["skill_copied"] = (staged_skills / "poteto-mode" / "SKILL.md").is_file()
+                    observed["rules_created_empty"] = staged_rules.is_dir() and list(staged_rules.iterdir()) == []
+                    observed["agents_created_empty"] = staged_agents.is_dir() and list(staged_agents.iterdir()) == []
+                return MagicMock(returncode=0, stdout="{}", stderr="")
+
+            mock_run_cmd.side_effect = fake_run
+
+            setup_runtime.build_and_deploy_worker(
+                project_id="test-proj-opt-dirs",
+                region="us-central1",
+                image_tag="us-central1-docker.pkg.dev/test-proj-opt-dirs/agystack/worker:latest",
+                scripts_dir=str(scripts_dir),
+                job_name="test-job",
+            )
+
+            self.assertTrue(observed["skill_copied"])
+            self.assertTrue(observed["rules_created_empty"])
+            self.assertTrue(observed["agents_created_empty"])
+            self.assertFalse((scripts_dir / "skills").exists())
+            self.assertFalse((scripts_dir / "rules").exists())
+            self.assertFalse((scripts_dir / "agents").exists())
+
 
 class TestSetupRuntimePlatformValidation(unittest.TestCase):
     def test_check_hook_contract_success(self):
@@ -998,6 +1091,134 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             setup_runtime.normalize_model_for_surface("gemini-pro-orchestrator-neon", "native_swarm")["resolved"],
             "gemini-pro-orchestrator-neon",
         )
+
+
+class TestSetupRuntimeCheckAndFlatDiscovery(unittest.TestCase):
+    @patch("setup_runtime.run_cmd")
+    def test_check_emits_headless_auth_login_with_update_adc(self, mock_run_cmd):
+        mock_run_cmd.side_effect = [
+            MagicMock(returncode=0, stdout="Google Cloud SDK 583.0.0\n", stderr=""),
+            MagicMock(returncode=0, stdout="\n", stderr=""),
+            MagicMock(returncode=0, stdout="\n", stderr=""),
+        ]
+        with patch("sys.argv", ["setup_runtime.py", "--check"]):
+            with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                setup_runtime.main()
+        raw_out = mock_out.getvalue()
+        payload = json.loads(raw_out)
+        self.assertTrue(payload["installed"])
+        self.assertIsNone(payload["account"])
+        self.assertIsNone(payload["active_project"])
+        self.assertEqual(payload["auth_command"], "gcloud auth login --no-browser --update-adc")
+        self.assertNotIn("--no-launch-browser", raw_out)
+
+    @patch("setup_runtime.run_cmd")
+    def test_check_gcloud_missing_still_emits_modern_auth_command(self, mock_run_cmd):
+        mock_run_cmd.return_value = MagicMock(returncode=127, stdout="", stderr="not found")
+        res = setup_runtime.check_gcloud()
+        self.assertFalse(res["installed"])
+        self.assertIsNone(res["account"])
+        self.assertEqual(res["auth_command"], "gcloud auth login --no-browser --update-adc")
+
+    def test_check_hook_contract_discovers_flat_gemini_skills(self):
+        real_hook = REPO_ROOT / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py"
+        with isolated_home() as tmp_home:
+            flat_hook = tmp_home / ".gemini" / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py"
+            flat_hook.parent.mkdir(parents=True, exist_ok=True)
+            flat_hook.write_text(real_hook.read_text(encoding="utf-8"), encoding="utf-8")
+
+            empty_cwd = tmp_home / "workspace"
+            empty_cwd.mkdir(parents=True, exist_ok=True)
+            fake_script = tmp_home / "elsewhere" / "setup_runtime.py"
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_script.write_text("# shim\n", encoding="utf-8")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(empty_cwd)
+                with patch.object(setup_runtime, "__file__", str(fake_script)):
+                    res = setup_runtime.check_hook_contract()
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertTrue(res["installed"])
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["decision"], "deny")
+            self.assertEqual(Path(res["path"]).resolve(), flat_hook.resolve())
+
+    def test_resolve_worker_scripts_dir_discovers_flat_gemini_skills(self):
+        with isolated_home() as tmp_home:
+            flat_scripts = tmp_home / ".gemini" / "skills" / "cloud-swarm" / "scripts"
+            flat_scripts.mkdir(parents=True, exist_ok=True)
+            (flat_scripts / "Dockerfile").write_text("FROM python:3.11-slim\n", encoding="utf-8")
+
+            empty_cwd = tmp_home / "workspace"
+            empty_cwd.mkdir(parents=True, exist_ok=True)
+            fake_script = tmp_home / "elsewhere" / "setup_runtime.py"
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_script.write_text("# shim\n", encoding="utf-8")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(empty_cwd)
+                with patch.object(setup_runtime, "__file__", str(fake_script)):
+                    resolved = setup_runtime.resolve_worker_scripts_dir(".")
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(Path(resolved).resolve(), flat_scripts.resolve())
+
+    @patch("setup_runtime.write_runtime_config")
+    @patch("setup_runtime.run_cmd")
+    def test_run_provisioning_from_flat_gemini_skills_stages_worker_only(self, mock_run_cmd, mock_write_cfg):
+        with isolated_home() as tmp_home:
+            flat_skills = tmp_home / ".gemini" / "skills"
+            flat_setup = flat_skills / "setup-agystack" / "scripts" / "setup_runtime.py"
+            flat_setup.parent.mkdir(parents=True, exist_ok=True)
+            flat_setup.write_text("# setup\n", encoding="utf-8")
+
+            flat_worker_scripts = flat_skills / "cloud-swarm" / "scripts"
+            flat_worker_scripts.mkdir(parents=True, exist_ok=True)
+            (flat_worker_scripts / "Dockerfile").write_text("FROM python:3.11-slim\n", encoding="utf-8")
+            (flat_worker_scripts / "cloud_worker.py").write_text("# worker\n", encoding="utf-8")
+
+            for idx in range(5):
+                sibling = flat_skills / f"other-skill-{idx}"
+                sibling.mkdir(parents=True, exist_ok=True)
+                (sibling / "SKILL.md").write_text("# Other\n", encoding="utf-8")
+
+            observed = {}
+
+            def fake_run(cmd, *args, **kwargs):
+                if len(cmd) > 2 and cmd[0:3] == ["gcloud", "builds", "submit"]:
+                    observed["build_dir"] = cmd[4]
+                    observed["staged_skills"] = list((flat_worker_scripts / "skills").iterdir())
+                    observed["staged_rules"] = list((flat_worker_scripts / "rules").iterdir())
+                    observed["staged_agents"] = list((flat_worker_scripts / "agents").iterdir())
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            mock_run_cmd.side_effect = fake_run
+
+            empty_cwd = tmp_home / "workspace"
+            empty_cwd.mkdir(parents=True, exist_ok=True)
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(empty_cwd)
+                with patch.object(setup_runtime, "__file__", str(flat_setup)):
+                    setup_runtime.run_provisioning(
+                        project_id="flat-proj",
+                        scripts_dir=".",
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(Path(observed["build_dir"]).resolve(), flat_worker_scripts.resolve())
+            self.assertEqual(observed["staged_skills"], [])
+            self.assertEqual(observed["staged_rules"], [])
+            self.assertEqual(observed["staged_agents"], [])
+            self.assertFalse((flat_worker_scripts / "skills").exists())
+            self.assertFalse((flat_worker_scripts / "rules").exists())
+            self.assertFalse((flat_worker_scripts / "agents").exists())
 
 
 if __name__ == "__main__":

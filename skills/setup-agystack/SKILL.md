@@ -17,7 +17,7 @@ Configure model tiers in `~/.gemini/config/plugins/agystack/agystack-models.md` 
 During setup, verify dependencies automatically via `--doctor`:
 
 ```bash
-python3 "$(find ~/.gemini/config/plugins/agystack .agents/plugins/agystack skills/setup-agystack -name "setup_runtime.py" 2>/dev/null | head -1)" --doctor
+python3 "$(find ~/.gemini/config/plugins/agystack ~/.gemini/skills .agents/plugins/agystack skills/setup-agystack -name "setup_runtime.py" 2>/dev/null | head -1)" --doctor
 ```
 
 ## Steps
@@ -36,19 +36,17 @@ When presenting the runtime choice to the user, explicitly explain the cost and 
 4. Reassure the user that daily tasks (pair programming, routine edits, bug fixes, refactoring, code reviews via `/interrogate`, and local subagents) ALWAYS run locally on their machine.
 
 If Cloud Run is selected:
-**CRITICAL INSTRUCTION FOR AI AGENT FOR PROVISIONING:** NEVER print manual bash commands with placeholders (like `<your-gcp-project-id>`) for the user to run. You MUST directly execute the setup commands yourself using `python3 "$(find ~/.gemini/config/plugins/agystack .agents/plugins/agystack skills/setup-agystack -name "setup_runtime.py" 2>/dev/null | head -1)"` right here in the chat environment.
+**CRITICAL INSTRUCTION FOR AI AGENT FOR PROVISIONING:** NEVER print manual bash commands with placeholders (like `<your-gcp-project-id>`) for the user to run. Discover `SETUP_RUNTIME="$(find ~/.gemini/config/plugins/agystack ~/.gemini/skills .agents/plugins/agystack skills/setup-agystack -name "setup_runtime.py" 2>/dev/null | head -1)"` and run each setup command directly via `python3 "$SETUP_RUNTIME"` instead of hardcoded relative paths.
 
 1. **Verify Quotas and Permissions:**
    - **Google AI Studio API Key:** If using `GEMINI_API_KEY`, verify that paid billing (Pay-as-you-go / Tier 1+) is enabled on the AI Studio project. Free-tier API keys (capped at 5 requests per minute) are strictly prohibited for swarms because parallel workers will hit immediate rate limits.
    - **Vertex AI Mode:** If using Vertex AI mode, verify that the GCP project has the Vertex AI API enabled (`aiplatform.googleapis.com`) and that the active user or service account has the Vertex AI User role (`roles/aiplatform.user`).
    - **Model Availability:** Gemini 3 series models (`gemini-3.8-flash`) require global routing (`aiplatform.googleapis.com` with `locations/global`). Regional endpoints return HTTP 404 for Gemini 3.x.
-2. **Check Requirements**: Run `python3 skills/setup-agystack/scripts/setup_runtime.py --check` to verify `gcloud` is available and authenticated.
+2. **Check Requirements**: Run `python3 "$SETUP_RUNTIME" --check` to verify `gcloud` is available and authenticated. In headless or remote-VM sessions where `gcloud` is unauthenticated, sign in with `gcloud auth login --no-browser --update-adc`, warn the user upfront that the `localhost` redirect will show "connection refused", and paste the full address-bar redirect URL back into the prompt.
 3. **Select Project**:
-   - Query available projects by running `python3 skills/setup-agystack/scripts/setup_runtime.py --list-projects`.
+   - Query available projects by running `python3 "$SETUP_RUNTIME" --list-projects`.
    - Ask the user which project they want to use, or if they want you to create a new one.
-4. **Provisioning**: Once a project ID is known, run the full provisioner (do this yourself, do not ask the user to do it!):
-   `python3 skills/setup-agystack/scripts/setup_runtime.py --project <PROJECT_ID> --auto-provision --scripts-dir skills/cloud-swarm/scripts`
-   (or use `--create-project <PROJECT_ID>` instead of `--project` if creating a new one).
+4. **Provisioning**: Once a project ID is known, run the full provisioner directly with `python3 "$SETUP_RUNTIME" --project <PROJECT_ID> --auto-provision`, or pass `--create-project <PROJECT_ID>` when creating a new project. Pass `--scripts-dir "$(dirname "$(find ~/.gemini/config/plugins/agystack ~/.gemini/skills .agents/plugins/agystack skills/cloud-swarm -name "Dockerfile" 2>/dev/null | head -1)")"` if needed, or let `setup_runtime.py` resolve `cloud-swarm/scripts` automatically.
 
 Do not leave the user to do the work. Complete the deployment end-to-end for them. Ensure `GEMINI_API_KEY` is exported in the user's environment with paid tier enabled (Pay-as-you-go), or Vertex AI permissions and global endpoint access are verified.
 
