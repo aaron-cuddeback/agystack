@@ -1692,3 +1692,268 @@ def test_ingest_and_subprocess_preserve_nested_spawn_parent_without_root_collaps
         ("sub-2", "sub-1", 2, "flash"),
     ]
 
+
+def test_ingest_transcript_inherit_uses_earlier_concrete_models_not_directory_default(
+    tmp_path: Path,
+) -> None:
+    brain_dir = tmp_path / "brain_tr_earlier_models"
+    logs_dir = brain_dir / ".system_generated" / "logs"
+    logs_dir.mkdir(parents=True)
+    (logs_dir / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:00Z",
+                        "model": "flash",
+                        "tool_calls": [
+                            {"id": "c1", "name": "view_file", "args": {"AbsolutePath": "README.md"}},
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:01Z",
+                        "resolved_model": "inherit",
+                        "tool_calls": [
+                            {"id": "c2", "name": "read_file", "args": {"path": "app.py"}},
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "TOOL_CALL",
+                        "created_at": "2026-12-10T22:00:02Z",
+                        "call_id": "c3",
+                        "tool_name": "grep_search",
+                        "args": {"Query": "x"},
+                        "model": "auto",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "TOOL_CALL",
+                        "created_at": "2026-12-10T22:00:03Z",
+                        "call_id": "c4",
+                        "tool_name": "view_file",
+                        "args": {"AbsolutePath": "a.py"},
+                        "resolved_model": "flash_lite",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "TOOL_RESPONSE",
+                        "created_at": "2026-12-10T22:00:04Z",
+                        "call_id": "c5-unpaired",
+                        "tool_name": "grep_search",
+                        "resolved_model": "inherit",
+                        "success": True,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "SUBAGENT_SPAWN",
+                        "created_at": "2026-12-10T22:00:05Z",
+                        "agent_id": "sub-tr-1",
+                        "role": "worker",
+                        "model": "inherit",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:06Z",
+                        "model": "inherit",
+                        "tool_calls": [
+                            {
+                                "id": "c6",
+                                "name": "view_file",
+                                "args": {"AbsolutePath": "b.py"},
+                                "model": "pro",
+                            },
+                            {
+                                "id": "c7",
+                                "name": "read_file",
+                                "args": {"path": "c.py"},
+                                "model": "inherit",
+                            },
+                        ],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    events = ingest_brain_dir(brain_dir, default_model="pro")
+    calls = [e for e in events if e.event_kind == "tool_call"]
+    assert [(c.tool_name, c.configured_model, c.resolved_model) for c in calls] == [
+        ("view_file", "flash", "flash"),
+        ("read_file", "inherit", "flash"),
+        ("grep_search", "auto", "flash"),
+        ("view_file", "pro", "flash_lite"),
+        ("view_file", "pro", "pro"),
+        ("read_file", "inherit", "pro"),
+    ]
+
+    unpaired_res = next(e for e in events if e.event_kind == "tool_result")
+    assert (unpaired_res.configured_model, unpaired_res.resolved_model) == ("inherit", "flash_lite")
+
+    spawns = [e for e in events if e.event_kind == "subagent_spawn"]
+    assert len(spawns) == 1
+    assert (spawns[0].agent_id, spawns[0].configured_model, spawns[0].resolved_model) == (
+        "sub-tr-1",
+        "inherit",
+        "flash_lite",
+    )
+
+    brain_text_only = tmp_path / "brain_tr_empty_planner"
+    (brain_text_only / ".system_generated" / "logs").mkdir(parents=True)
+    (brain_text_only / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "MODEL_RESPONSE",
+                        "created_at": "2026-12-10T22:05:00Z",
+                        "resolved_model": "flash",
+                        "text": "thinking",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "SUBAGENT_SPAWN",
+                        "created_at": "2026-12-10T22:05:01Z",
+                        "agent_id": "sub-tr-2",
+                        "role": "auditor",
+                        "resolved_model": "auto",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    text_events = ingest_brain_dir(brain_text_only, default_model="pro")
+    assert [(e.agent_id, e.configured_model, e.resolved_model) for e in text_events] == [
+        ("sub-tr-2", "auto", "flash"),
+    ]
+
+
+def test_tool_result_inherit_preserves_paired_call_model_across_all_ingestors(
+    tmp_path: Path,
+) -> None:
+    runner = OverlayEvalRunner()
+    spec = {
+        "run_id": "result-inherit-pairing",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [{"id": "t1", "prompt": "Check readme.", "workspace_files": {"README.md": "# Hi\n"}}],
+        "arms": [{"label": "ctrl", "kind": "control", "overlay_files": {}}],
+    }
+
+    subproc_script = tmp_path / "emit_result_inherit.py"
+    subproc_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'tool_call', 'call_id': 'c1', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'flash'},",
+                "    {'event': 'tool_call', 'call_id': 'c2', 'tool_name': 'read_file', 'args': {'path': 'README.md'}, 'model': 'pro'},",
+                "    {'event': 'tool_result', 'call_id': 'c1', 'tool_name': 'view_file', 'resolved_model': 'inherit', 'success': True},",
+                "    {'event': 'tool_call', 'call_id': 'c3', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'flash'},",
+                "    {'event': 'tool_call', 'call_id': 'c4', 'tool_name': 'read_file', 'args': {'path': 'README.md'}, 'model': 'pro'},",
+                "    {'event': 'tool_result', 'call_id': 'c3', 'tool_name': 'view_file', 'model': 'auto', 'success': True},",
+                "    {'event': 'tool_call', 'call_id': 'c5', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'flash'},",
+                "    {'event': 'tool_call', 'call_id': 'c6', 'tool_name': 'read_file', 'args': {'path': 'README.md'}, 'model': 'pro'},",
+                "    {'event': 'tool_result', 'call_id': 'c5', 'tool_name': 'view_file', 'configured_model': 'pro', 'resolved_model': 'inherit', 'success': True},",
+                "    {'event': 'tool_call', 'call_id': 'c7', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'flash'},",
+                "    {'event': 'tool_result', 'call_id': 'c7', 'tool_name': 'view_file', 'resolved_model': 'flash_lite', 'success': True},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = runner.run_matrix(
+        spec,
+        tmp_path / "out_subproc",
+        executor_cmd=f"{sys.executable} {subproc_script}",
+    )
+    assert summary["model_routing_ok"] is False
+    subproc_events = [
+        ToolTraceEvent.from_dict(json.loads(line))
+        for line in Path(summary["cells"][0]["trace_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    subproc_results = [e for e in subproc_events if e.event_kind == "tool_result"]
+    assert [(r.configured_model, r.resolved_model) for r in subproc_results] == [
+        ("inherit", "flash"),
+        ("auto", "flash"),
+        ("pro", "flash"),
+        ("", "flash_lite"),
+    ]
+
+    brain_tasks = tmp_path / "brain_tasks_result_inherit"
+    (brain_tasks / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_tasks / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t1", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t2", "tool_name": "read_file", "args": {"path": "README.md"}, "model": "pro"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "t1", "tool_name": "view_file", "resolved_model": "inherit", "success": true}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t3", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t4", "tool_name": "read_file", "args": {"path": "README.md"}, "model": "pro"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "t3", "tool_name": "view_file", "model": "auto", "success": true}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t5", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t6", "tool_name": "read_file", "args": {"path": "README.md"}, "model": "pro"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "t5", "tool_name": "view_file", "configured_model": "pro", "resolved_model": "inherit", "success": true}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t7", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "t7", "tool_name": "view_file", "resolved_model": "flash_lite", "success": true}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    task_results = [e for e in ingest_brain_dir(brain_tasks, default_model="pro") if e.event_kind == "tool_result"]
+    assert [(r.configured_model, r.resolved_model) for r in task_results] == [
+        ("inherit", "flash"),
+        ("auto", "flash"),
+        ("pro", "flash"),
+        ("pro", "flash_lite"),
+    ]
+
+    brain_tr = tmp_path / "brain_tr_result_inherit"
+    (brain_tr / ".system_generated" / "logs").mkdir(parents=True)
+    (brain_tr / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "TOOL_CALL", "call_id": "r1", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}),
+                json.dumps({"type": "TOOL_CALL", "call_id": "r2", "tool_name": "read_file", "args": {"path": "README.md"}, "model": "pro"}),
+                json.dumps({"type": "TOOL_RESPONSE", "call_id": "r1", "tool_name": "view_file", "resolved_model": "inherit", "success": True}),
+                json.dumps({"type": "TOOL_CALL", "call_id": "r3", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}),
+                json.dumps({"type": "TOOL_CALL", "call_id": "r4", "tool_name": "read_file", "args": {"path": "README.md"}, "model": "pro"}),
+                json.dumps({"type": "TOOL_RESPONSE", "call_id": "r3", "tool_name": "view_file", "model": "auto", "success": True}),
+                json.dumps({"type": "TOOL_CALL", "call_id": "r5", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}),
+                json.dumps({"type": "TOOL_CALL", "call_id": "r6", "tool_name": "read_file", "args": {"path": "README.md"}, "model": "pro"}),
+                json.dumps({"type": "TOOL_RESPONSE", "call_id": "r5", "tool_name": "view_file", "configured_model": "pro", "resolved_model": "inherit", "success": True}),
+                json.dumps({"type": "TOOL_CALL", "call_id": "r7", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}),
+                json.dumps({"type": "TOOL_RESPONSE", "call_id": "r7", "tool_name": "view_file", "resolved_model": "flash_lite", "success": True}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tr_results = [e for e in ingest_brain_dir(brain_tr, default_model="pro") if e.event_kind == "tool_result"]
+    assert [(r.configured_model, r.resolved_model) for r in tr_results] == [
+        ("inherit", "flash"),
+        ("auto", "flash"),
+        ("pro", "flash"),
+        ("pro", "flash_lite"),
+    ]

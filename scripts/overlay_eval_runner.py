@@ -301,6 +301,58 @@ def _resolve_inherited_model(
     return ""
 
 
+def _resolve_agent_event_model(
+    target_id: str,
+    parent_id: str | None,
+    *,
+    cfg_val: str,
+    res_val: str,
+    configured_model: str,
+    resolved_model: str,
+    agent_resolved_models: dict[str, str],
+    agent_parents: dict[str, str | None],
+    root_id: str,
+    root_seed_model: str,
+) -> tuple[str, str]:
+    eff_cfg = (
+        cfg_val
+        or (res_val if _is_inherit_model(res_val) else "")
+        or configured_model
+    )
+    if res_val and not _is_inherit_model(res_val):
+        return eff_cfg, res_val
+    if cfg_val and not _is_inherit_model(cfg_val) and not _is_inherit_model(res_val):
+        return eff_cfg, cfg_val
+    inherited = _resolve_inherited_model(
+        target_id,
+        parent_id,
+        agent_resolved_models=agent_resolved_models,
+        agent_parents=agent_parents,
+        root_id=root_id,
+        root_seed_model=root_seed_model,
+    )
+    if inherited:
+        return eff_cfg, inherited
+    if eff_cfg and not _is_inherit_model(eff_cfg):
+        return eff_cfg, eff_cfg
+    return eff_cfg, resolved_model
+
+
+def _paired_result_model(
+    matched: Mapping[str, Any] | None,
+    raw_cfg: str,
+    raw_res: str,
+) -> str:
+    if matched is None:
+        return ""
+    paired = str(matched.get("resolved_model") or "")
+    if not paired or _is_inherit_model(paired):
+        return ""
+    if _is_inherit_model(raw_res) or (not raw_res and _is_inherit_model(raw_cfg)):
+        return paired
+    return ""
+
+
 def _resolve_spawn_lineage(
     payload: Mapping[str, Any],
     *,
@@ -1027,12 +1079,14 @@ def _parse_transcript_tool_calls(entry: Mapping[str, Any]) -> list[dict[str, Any
                     args = json.loads(args)
                 except json.JSONDecodeError:
                     args = {"raw": args}
+            raw_call_cfg, raw_call_res = _extract_raw_model_fields(item)
             parsed.append(
                 {
                     "id": str(item.get("id") or item.get("call_id") or ""),
                     "name": name,
                     "args": _coerce_arguments(args),
-                    "model": item.get("model") or item.get("resolved_model") or item.get("configured_model"),
+                    "configured_model": raw_call_cfg,
+                    "resolved_model": raw_call_res,
                 }
             )
         return parsed
@@ -1041,12 +1095,14 @@ def _parse_transcript_tool_calls(entry: Mapping[str, Any]) -> list[dict[str, Any
     if isinstance(single_call, Mapping):
         name = str(single_call.get("name") or single_call.get("tool_name") or "")
         args = single_call.get("args") if "args" in single_call else single_call.get("arguments")
+        raw_call_cfg, raw_call_res = _extract_raw_model_fields(single_call)
         return [
             {
                 "id": str(single_call.get("id") or single_call.get("call_id") or ""),
                 "name": name,
                 "args": _coerce_arguments(args),
-                "model": single_call.get("model"),
+                "configured_model": raw_call_cfg,
+                "resolved_model": raw_call_res,
             }
         ]
     return []
@@ -1107,6 +1163,20 @@ def ingest_brain_dir(
                 tr_depths[parent_agent_id] = depth - 1
             tr_resolved_models: dict[str, str] = {}
 
+            def _resolve_transcript_event_model(cfg_val: str, res_val: str) -> tuple[str, str]:
+                return _resolve_agent_event_model(
+                    agent_id,
+                    parent_agent_id,
+                    cfg_val=cfg_val,
+                    res_val=res_val,
+                    configured_model=configured_model,
+                    resolved_model=resolved_model,
+                    agent_resolved_models=tr_resolved_models,
+                    agent_parents=tr_parents,
+                    root_id=agent_id,
+                    root_seed_model=tr_seed_model,
+                )
+
             for raw_line in transcript_file.read_text(encoding="utf-8").splitlines():
                 stripped = raw_line.strip()
                 if not stripped:
@@ -1121,23 +1191,11 @@ def ingest_brain_dir(
                 entry_type = str(entry.get("type") or entry.get("event") or "").upper()
                 ts = _normalize_ts(entry.get("created_at") or entry.get("ts") or entry.get("timestamp"))
                 raw_entry_cfg, raw_entry_res = _extract_raw_model_fields(entry)
-                entry_cfg_model = (
-                    raw_entry_cfg
-                    or (raw_entry_res if _is_inherit_model(raw_entry_res) else "")
-                    or configured_model
-                )
-                if raw_entry_res and not _is_inherit_model(raw_entry_res):
-                    entry_res_model = raw_entry_res
-                elif _is_inherit_model(raw_entry_res) or not entry_cfg_model or _is_inherit_model(entry_cfg_model):
-                    entry_res_model = resolved_model or (
-                        raw_entry_cfg
-                        if raw_entry_cfg and not _is_inherit_model(raw_entry_cfg)
-                        else ""
-                    )
-                else:
-                    entry_res_model = entry_cfg_model
 
                 if entry_type in ("PLANNER_RESPONSE", "MODEL_RESPONSE", ""):
+                    _, entry_res_model = _resolve_transcript_event_model(raw_entry_cfg, raw_entry_res)
+                    if entry_res_model and not _is_inherit_model(entry_res_model):
+                        tr_resolved_models[agent_id] = entry_res_model
                     calls = _parse_transcript_tool_calls(entry)
                     for call in calls:
                         tool_name = call["name"]
@@ -1145,13 +1203,14 @@ def ingest_brain_dir(
                             continue
                         args = call["args"]
                         call_id = call["id"]
-                        raw_call_model = str(call["model"]).strip() if call["model"] is not None else ""
-                        if raw_call_model:
-                            call_cfg = raw_call_model
-                            call_res = entry_res_model if _is_inherit_model(call_cfg) else call_cfg
-                        else:
-                            call_cfg = entry_cfg_model
-                            call_res = entry_res_model
+                        cfg_src, res_src = (
+                            (call["configured_model"], call["resolved_model"])
+                            if (call["configured_model"] or call["resolved_model"])
+                            else (raw_entry_cfg, raw_entry_res)
+                        )
+                        call_cfg, call_res = _resolve_transcript_event_model(cfg_src, res_src)
+                        if call_res and not _is_inherit_model(call_res):
+                            tr_resolved_models[agent_id] = call_res
                         in_flight.record(
                             call_id=call_id,
                             tool_name=tool_name,
@@ -1256,6 +1315,11 @@ def ingest_brain_dir(
                         continue
                     args = _coerce_arguments(entry.get("args") if "args" in entry else entry.get("arguments"))
                     call_id = str(entry.get("call_id") or entry.get("id") or "")
+                    entry_cfg_model, entry_res_model = _resolve_transcript_event_model(
+                        raw_entry_cfg, raw_entry_res
+                    )
+                    if entry_res_model and not _is_inherit_model(entry_res_model):
+                        tr_resolved_models[agent_id] = entry_res_model
                     in_flight.record(
                         call_id=call_id,
                         tool_name=tool_name,
@@ -1303,16 +1367,19 @@ def ingest_brain_dir(
                     if not raw_entry_cfg and not raw_entry_res and matched is not None:
                         res_cfg_model = matched["configured_model"]
                         res_res_model = matched["resolved_model"]
+                    elif paired_res := _paired_result_model(matched, raw_entry_cfg, raw_entry_res):
+                        res_cfg_model = (
+                            raw_entry_cfg
+                            or (raw_entry_res if _is_inherit_model(raw_entry_res) else "")
+                            or configured_model
+                        )
+                        res_res_model = paired_res
                     else:
-                        res_cfg_model = entry_cfg_model
-                        res_res_model = entry_res_model
-                        if (
-                            matched is not None
-                            and matched.get("resolved_model")
-                            and not _is_inherit_model(matched["resolved_model"])
-                            and (_is_inherit_model(raw_entry_res) or (not raw_entry_res and _is_inherit_model(raw_entry_cfg)))
-                        ):
-                            res_res_model = matched["resolved_model"]
+                        res_cfg_model, res_res_model = _resolve_transcript_event_model(
+                            raw_entry_cfg, raw_entry_res
+                        )
+                        if res_res_model and not _is_inherit_model(res_res_model):
+                            tr_resolved_models[agent_id] = res_res_model
                     success = entry.get("success", True)
                     status: EventStatus = "ok" if bool(success) and entry.get("error") is None else "error"
                     dur_ms = entry.get("duration_ms")
@@ -1373,7 +1440,7 @@ def ingest_brain_dir(
                         ) or (
                             raw_entry_cfg
                             if raw_entry_cfg and not _is_inherit_model(raw_entry_cfg)
-                            else entry_res_model
+                            else resolved_model
                         )
                     else:
                         sub_res = sub_cfg
@@ -1430,28 +1497,18 @@ def ingest_brain_dir(
                     cfg_val: str,
                     res_val: str,
                 ) -> tuple[str, str]:
-                    eff_cfg = (
-                        cfg_val
-                        or (res_val if _is_inherit_model(res_val) else "")
-                        or configured_model
-                    )
-                    if res_val and not _is_inherit_model(res_val):
-                        return eff_cfg, res_val
-                    if cfg_val and not _is_inherit_model(cfg_val) and not _is_inherit_model(res_val):
-                        return eff_cfg, cfg_val
-                    inherited = _resolve_inherited_model(
+                    return _resolve_agent_event_model(
                         target_id,
                         parent_id,
+                        cfg_val=cfg_val,
+                        res_val=res_val,
+                        configured_model=configured_model,
+                        resolved_model=resolved_model,
                         agent_resolved_models=agent_resolved_models,
                         agent_parents=agent_parents,
                         root_id=agent_id,
                         root_seed_model=seed_model,
                     )
-                    if inherited:
-                        return eff_cfg, inherited
-                    if eff_cfg and not _is_inherit_model(eff_cfg):
-                        return eff_cfg, eff_cfg
-                    return eff_cfg, resolved_model
 
                 for log_file in sorted(tasks_dir.glob("task-*.log")):
                     task_agent_id = f"{agent_id}:{log_file.stem}" if depth == 0 else agent_id
@@ -1630,6 +1687,13 @@ def ingest_brain_dir(
                             if not raw_cfg and not raw_res and matched is not None:
                                 ev_cfg = matched["configured_model"]
                                 ev_res = matched["resolved_model"]
+                            elif paired_res := _paired_result_model(matched, raw_cfg, raw_res):
+                                ev_cfg = (
+                                    raw_cfg
+                                    or (raw_res if _is_inherit_model(raw_res) else "")
+                                    or configured_model
+                                )
+                                ev_res = paired_res
                             else:
                                 ev_cfg, ev_res = _resolve_task_event_model(
                                     ev_agent_id,
@@ -1637,13 +1701,6 @@ def ingest_brain_dir(
                                     cfg_val=raw_cfg,
                                     res_val=raw_res,
                                 )
-                                if (
-                                    matched is not None
-                                    and matched.get("resolved_model")
-                                    and not _is_inherit_model(matched["resolved_model"])
-                                    and (_is_inherit_model(raw_res) or (not raw_res and _is_inherit_model(raw_cfg)))
-                                ):
-                                    ev_res = matched["resolved_model"]
                             success = payload.get("success", True)
                             dur_ms = payload.get("duration_ms")
                             if dur_ms is None and payload.get("duration_s") is not None:
@@ -2328,14 +2385,12 @@ class OverlayEvalRunner:
                         ev_res = matched["resolved_model"] if matched is not None else ""
                     else:
                         ev_cfg = raw_cfg or (raw_res if _is_inherit_model(raw_res) else "")
-                        ev_res = _resolve_subproc_model(
+                        ev_res = _paired_result_model(matched, raw_cfg, raw_res) or _resolve_subproc_model(
                             ev_agent_id,
                             ev_parent,
                             raw_cfg=raw_cfg,
                             raw_res=raw_res,
                         )
-                        if not ev_res and matched is not None and (_is_inherit_model(raw_cfg) or _is_inherit_model(raw_res)):
-                            ev_res = matched["resolved_model"]
 
                     dur_ms = payload.get("duration_ms")
                     if dur_ms is None and payload.get("duration_s") is not None:
