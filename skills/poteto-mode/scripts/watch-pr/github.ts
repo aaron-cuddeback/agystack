@@ -478,13 +478,25 @@ function graphqlArgs(
 const MAX_REST_PAGES = 100;
 const GRAPHQL_REJECTION_RE =
   /resource not accessible|forbidden|403|401|unauthorized|insufficient|scope|permission|blocked|denied|graphql|statuscheckrollup|reviewthreads|cannot query field|doesn't exist/i;
-const CLEAN_BOT_SUMMARY_RE =
-  /\b(?:(?:no|0)\s+(?:potential\s+|new\s+|security\s+|actionable\s+)?(?:bugs?|issues?|findings?|vulnerabilities|threads?)\s+found|found\s+(?:no|0)\s+(?:potential\s+|new\s+|security\s+|actionable\s+)?(?:bugs?|issues?|findings?|vulnerabilities|threads?)|did(?:n't|\s+not)\s+find\s+any\s+(?:potential\s+|new\s+|security\s+|actionable\s+)?(?:bugs?|issues?|findings?|vulnerabilities|threads?))\b/i;
+const ZERO_ISSUE_COUNT = "(?:no|zero|0)";
+const POSITIVE_ISSUE_COUNT = "[1-9]\\d*";
+const BOT_ISSUE_NOUN =
+  "(?:potential\\s+|new\\s+|security\\s+|actionable\\s+)?(?:bugs?|issues?|findings?|vulnerabilities|threads?)";
+const CLEAN_BOT_SUMMARY_RE = new RegExp(
+  `\\b(?:${ZERO_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}\\s+found|(?:found|reported)\\s+${ZERO_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}|did(?:n't|\\s+not)\\s+find\\s+any\\s+${BOT_ISSUE_NOUN})\\b`,
+  "i"
+);
+const POSITIVE_BUGBOT_FINDING_COUNT_RE = new RegExp(
+  `\\b(?:(?:found|reported)\\s+${POSITIVE_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}|${POSITIVE_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}\\s+found|left\\s+${POSITIVE_ISSUE_COUNT}\\s+(?:inline\\s+)?comments?)\\b`,
+  "i"
+);
 const INFORMATIONAL_BOT_SUMMARY_RE = /<!--\s*CURSOR_SUMMARY\s*-->/i;
+const STRICT_BUGBOT_FINDING_MARKER_RE =
+  /RUN_ID:|CURSOR_AUTOMATION_ID:|BUGBOT_BUG_ID:|<!--\s*DESCRIPTION START\s*-->/i;
 const BUGBOT_FINDING_MARKER_RE =
   /RUN_ID:|CURSOR_AUTOMATION_ID:|BUGBOT_BUG_ID:|<!--\s*DESCRIPTION START\s*-->|\bseverity\b|agentic security review/i;
-const BUGBOT_SUMMARY_HEADER_RE =
-  /\b(?:cursor\s+bugbot\s+(?:has\s+)?reviewed|bugbot\s+summary|summary\s+of\s+review|left\s+\d+\s+(?:inline\s+)?comments?)\b/i;
+const BUGBOT_HEADER_LINE_RE =
+  /^(?:stale\s+bugbot\s+comment\s+from\s+a\s+previous\s+run\.?|cursor\s+bugbot\s+(?:has\s+)?reviewed\s+(?:your\s+changes|this\s+(?:commit|pr|pull\s+request))(?:\s+for\s+commit\s+[0-9a-f]{7,40})?(?:\s+(?:using|with)\s+(?:[a-z0-9_-]+\s+){1,3}effort)?(?:\s+and\s+(?:found\s+\d+\s+(?:potential\s+|new\s+|security\s+|actionable\s+)?(?:bugs?|issues?|findings?|vulnerabilities)|left\s+\d+\s+(?:inline\s+)?comments?))?\.?)$/i;
 
 function hasGraphqlErrors(
   value: unknown
@@ -525,7 +537,7 @@ function prCacheKey(context: T.PrContext): string {
   return `${context.owner}/${context.repo}#${context.number}`;
 }
 function extractActionsRunId(url: string): string | null {
-  const match = /\/actions\/runs\/(\d+)/.exec(url);
+  const match = /\/actions\/runs\/(\d+)(?=[/?#]|$)/.exec(url);
   return match?.[1] ?? null;
 }
 function nullableOptionalString(value: unknown, path: string): string | null {
@@ -635,8 +647,6 @@ function isNewerWorkflowRun(
 interface CheckRunCoverage {
   readonly suiteIds: ReadonlySet<number>;
   readonly actionRunIds: ReadonlySet<string>;
-  readonly urls: readonly string[];
-  readonly workflowNames: ReadonlySet<string>;
 }
 function isWorkflowRunCovered(
   run: ParsedWorkflowRun,
@@ -646,25 +656,6 @@ function isWorkflowRunCovered(
     return true;
   if (run.id !== null && coverage.actionRunIds.has(String(run.id)))
     return true;
-  const urlRunId = run.htmlUrl ? extractActionsRunId(run.htmlUrl) : null;
-  if (urlRunId !== null && coverage.actionRunIds.has(urlRunId)) return true;
-  if (
-    run.htmlUrl.length > 0 &&
-    coverage.urls.some(
-      (url) => url === run.htmlUrl || url.startsWith(`${run.htmlUrl}/`)
-    )
-  )
-    return true;
-  const normalizedName = run.name.trim().toLowerCase();
-  if (normalizedName.length > 0) {
-    for (const coveredName of coverage.workflowNames) {
-      if (
-        coveredName === normalizedName ||
-        coveredName.startsWith(`${normalizedName} / `)
-      )
-        return true;
-    }
-  }
   return false;
 }
 function mapRestCommitStatus(value: unknown, index: number): T.Check {
@@ -734,18 +725,73 @@ function aggregateRollupState(
     : null;
 }
 
+function stripBugbotReviewBoilerplate(body: string): string {
+  return body
+    .replace(
+      /<!--\s*BUGBOT_FIX_ALL\s*-->[\s\S]*?<!--\s*\/BUGBOT_FIX_ALL\s*-->/gi,
+      ""
+    )
+    .replace(
+      /<!--\s*BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_BEGIN\s*-->[\s\S]*?<!--\s*\/BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_END\s*-->/gi,
+      ""
+    )
+    .replace(
+      /<sup>\s*(?:Reviewed\s+by|Bugbot\s+Autofix)\b[\s\S]*?<\/sup>/gi,
+      ""
+    )
+    .replace(/<!--\s*\/?BUGBOT_[A-Z0-9_]+\s*-->/gi, "");
+}
+
+function isBugbotSummaryHeaderOnly(body: string): boolean {
+  const lines = stripBugbotReviewBoilerplate(body)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return (
+    lines.length > 0 && lines.every((line) => BUGBOT_HEADER_LINE_RE.test(line))
+  );
+}
+
 function isNonBlockingBugbotSummary(
   body: string,
-  hasInlineBugbot: boolean
+  coveredByInline: boolean
 ): boolean {
-  if (INFORMATIONAL_BOT_SUMMARY_RE.test(body) || CLEAN_BOT_SUMMARY_RE.test(body))
-    return true;
+  if (STRICT_BUGBOT_FINDING_MARKER_RE.test(body)) return false;
+  if (INFORMATIONAL_BOT_SUMMARY_RE.test(body)) return true;
   if (BUGBOT_FINDING_MARKER_RE.test(body)) return false;
-  return hasInlineBugbot || BUGBOT_SUMMARY_HEADER_RE.test(body);
+  if (POSITIVE_BUGBOT_FINDING_COUNT_RE.test(body))
+    return coveredByInline && isBugbotSummaryHeaderOnly(body);
+  if (CLEAN_BOT_SUMMARY_RE.test(body)) return true;
+  return coveredByInline && isBugbotSummaryHeaderOnly(body);
+}
+
+function extractReviewedCommitSha(body: string): string | null {
+  const match = /\bfor\s+commit\s+([0-9a-f]{7,40})\b/i.exec(body);
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
+function hasMatchingCommitId(
+  commitIds: ReadonlySet<string>,
+  candidate: string
+): boolean {
+  for (const commitId of commitIds) {
+    const normalized = commitId.toLowerCase();
+    if (normalized === candidate) return true;
+    if (
+      normalized.length >= 7 &&
+      candidate.length >= 7 &&
+      (normalized.startsWith(candidate) || candidate.startsWith(normalized))
+    )
+      return true;
+  }
+  return false;
 }
 
 interface RestInlineComment {
   readonly id: number;
+  readonly pullRequestReviewId: number | null;
+  readonly commitId: string | null;
+  readonly originalCommitId: string | null;
   readonly comment: T.ReviewComment;
 }
 interface RestDecisiveReview {
@@ -820,8 +866,6 @@ export class GhGitHubReader implements T.GitHubReader {
     const seenCheckRunIds = new Set<number>();
     const suiteIds = new Set<number>();
     const actionRunIds = new Set<string>();
-    const urls: string[] = [];
-    const workflowNames = new Set<string>();
     const checks: T.Check[] = [];
     for (let index = 0; index < rawCheckRuns.length; index += 1) {
       const object = record(rawCheckRuns[index], `check_runs[${index}]`);
@@ -830,27 +874,18 @@ export class GhGitHubReader implements T.GitHubReader {
         if (seenCheckRunIds.has(id)) continue;
         seenCheckRunIds.add(id);
       }
-      if (isRecord(object.check_suite) && typeof object.check_suite.id === "number")
+      if (
+        isRecord(object.check_suite) &&
+        typeof object.check_suite.id === "number" &&
+        Number.isInteger(object.check_suite.id)
+      )
         suiteIds.add(object.check_suite.id);
       for (const field of [object.details_url, object.html_url]) {
         if (typeof field !== "string" || !field) continue;
-        urls.push(field);
         const runId = extractActionsRunId(field);
         if (runId !== null) actionRunIds.add(runId);
       }
-      const mapped = mapRestCheckRun(object, index);
-      const normalizedCheckName = mapped.name.trim().toLowerCase();
-      if (normalizedCheckName.length > 0) workflowNames.add(normalizedCheckName);
-      if (typeof object.workflow === "string" && object.workflow.trim())
-        workflowNames.add(object.workflow.trim().toLowerCase());
-      const app = isRecord(object.app) ? object.app : null;
-      const appSlug =
-        app && typeof app.slug === "string" ? app.slug.toLowerCase() : "";
-      const appName =
-        app && typeof app.name === "string" ? app.name.trim().toLowerCase() : "";
-      if (appName && appSlug !== "github-actions" && appName !== "github actions")
-        workflowNames.add(appName);
-      checks.push(mapped);
+      checks.push(mapRestCheckRun(object, index));
     }
     const latestWorkflowRuns = new Map<string, ParsedWorkflowRun>();
     for (let index = 0; index < rawWorkflowRuns.length; index += 1) {
@@ -862,8 +897,6 @@ export class GhGitHubReader implements T.GitHubReader {
     const coverage: CheckRunCoverage = {
       suiteIds,
       actionRunIds,
-      urls,
-      workflowNames,
     };
     for (const run of latestWorkflowRuns.values()) {
       if (!isWorkflowRunCovered(run, coverage)) {
@@ -933,8 +966,10 @@ export class GhGitHubReader implements T.GitHubReader {
     ]);
     const grouped = new Map<number, RestInlineComment[]>();
     const inlineReviewIds = new Set<number>();
+    const inlineBugbotReviewIds = new Set<number>();
+    const inlineBugbotCommitIds = new Set<string>();
+    const inlineBugbotPassKeys = new Set<string>();
     const seenPassKeys = new Set<string>();
-    let hasInlineBugbot = false;
     for (let index = 0; index < rawComments.length; index += 1) {
       const object = record(rawComments[index], `pull_comments[${index}]`);
       const id = nullableOptionalInt(object.id, `pull_comments[${index}].id`);
@@ -950,6 +985,14 @@ export class GhGitHubReader implements T.GitHubReader {
       );
       if (pullRequestReviewId !== null)
         inlineReviewIds.add(pullRequestReviewId);
+      const commitId = nullableOptionalString(
+        object.commit_id,
+        `pull_comments[${index}].commit_id`
+      );
+      const originalCommitId = nullableOptionalString(
+        object.original_commit_id,
+        `pull_comments[${index}].original_commit_id`
+      );
       const line = nullableOptionalInt(
         object.line,
         `pull_comments[${index}].line`
@@ -960,6 +1003,9 @@ export class GhGitHubReader implements T.GitHubReader {
       );
       const entry: RestInlineComment = {
         id,
+        pullRequestReviewId,
+        commitId,
+        originalCommitId,
         comment: {
           authorLogin: parseRestAuthorLogin(
             object.user,
@@ -991,9 +1037,18 @@ export class GhGitHubReader implements T.GitHubReader {
             : a.id - b.id
       );
       const first = group[0];
-      if (isBugbot(first.comment)) hasInlineBugbot = true;
       const key = passKey(first.comment);
       if (key !== null) seenPassKeys.add(key);
+      if (isBugbot(first.comment)) {
+        const inlineCommitId = first.commitId ?? first.originalCommitId;
+        if (inlineCommitId !== null && inlineCommitId.length > 0)
+          inlineBugbotCommitIds.add(inlineCommitId);
+        for (const item of group) {
+          if (item.pullRequestReviewId !== null && isBugbot(item.comment))
+            inlineBugbotReviewIds.add(item.pullRequestReviewId);
+        }
+        if (key !== null) inlineBugbotPassKeys.add(key);
+      }
       threads.push({
         id: `rest-thread:${rootId}`,
         firstComment: first.comment,
@@ -1003,6 +1058,7 @@ export class GhGitHubReader implements T.GitHubReader {
     const decisiveReviews = new Map<string, RestDecisiveReview>();
     const bugbotCommentReviews: {
       readonly id: number;
+      readonly commitId: string;
       readonly comment: T.ReviewComment;
     }[] = [];
     for (let index = 0; index < rawReviews.length; index += 1) {
@@ -1014,6 +1070,7 @@ export class GhGitHubReader implements T.GitHubReader {
         `reviews[${index}].commit_id`
       );
       if (commitId !== sha) continue;
+      if (inlineBugbotReviewIds.has(id)) inlineBugbotCommitIds.add(commitId);
       const state = string(object.state, `reviews[${index}].state`);
       const body =
         nullableOptionalString(object.body, `reviews[${index}].body`) ?? "";
@@ -1064,7 +1121,7 @@ export class GhGitHubReader implements T.GitHubReader {
         body.trim().length > 0 &&
         isBugbot(comment)
       ) {
-        bugbotCommentReviews.push({ id, comment });
+        bugbotCommentReviews.push({ id, commitId, comment });
       }
     }
     for (const review of decisiveReviews.values()) {
@@ -1079,9 +1136,12 @@ export class GhGitHubReader implements T.GitHubReader {
       });
     }
     for (const review of bugbotCommentReviews) {
-      if (isNonBlockingBugbotSummary(review.comment.body, hasInlineBugbot))
-        continue;
       const key = passKey(review.comment);
+      const coveredByInline =
+        inlineBugbotCommitIds.has(review.commitId) ||
+        (key !== null && inlineBugbotPassKeys.has(key));
+      if (isNonBlockingBugbotSummary(review.comment.body, coveredByInline))
+        continue;
       if (key !== null) {
         if (seenPassKeys.has(key)) continue;
         seenPassKeys.add(key);
@@ -1113,9 +1173,14 @@ export class GhGitHubReader implements T.GitHubReader {
           `issue_comments[${index}].created_at`
         ),
       };
-      if (!isBugbot(comment) || isNonBlockingBugbotSummary(body, hasInlineBugbot))
-        continue;
+      if (!isBugbot(comment)) continue;
       const key = passKey(comment);
+      const mentionedCommit = extractReviewedCommitSha(body);
+      const coveredByInline =
+        (key !== null && inlineBugbotPassKeys.has(key)) ||
+        (mentionedCommit !== null &&
+          hasMatchingCommitId(inlineBugbotCommitIds, mentionedCommit));
+      if (isNonBlockingBugbotSummary(body, coveredByInline)) continue;
       if (key !== null) {
         if (seenPassKeys.has(key)) continue;
         seenPassKeys.add(key);
