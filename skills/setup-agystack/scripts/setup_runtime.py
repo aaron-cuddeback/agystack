@@ -677,26 +677,290 @@ def check_skill_collisions(plugin_root=None):
     }
 
 
-def check_platform(hook_path=None, brain_dir=None, model_config_path=None, plugin_root=None, run_cmd_fn=None):
+def _load_runtime_config(runtime_config_path=None):
+    if runtime_config_path is not None:
+        paths = [Path(runtime_config_path)]
+    else:
+        paths = [
+            Path("agystack-runtime.json"),
+            Path(".agents/plugins/agystack/agystack-runtime.json"),
+            Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-runtime.json",
+        ]
+    for path in paths:
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+def _locate_adc_path(adc_path=None):
+    if adc_path is not None:
+        path = Path(adc_path)
+        return (path if path.is_file() else None), str(path)
+    gac = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if gac:
+        path = Path(gac)
+        return (path if path.is_file() else None), str(path)
+    cloudsdk_cfg = os.environ.get("CLOUDSDK_CONFIG", "").strip()
+    if cloudsdk_cfg:
+        path = Path(cloudsdk_cfg) / "application_default_credentials.json"
+        return (path if path.is_file() else None), str(path)
+    candidates = [Path.home() / ".config" / "gcloud" / "application_default_credentials.json"]
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand, str(cand)
+    return None, str(candidates[0])
+
+
+def check_adc_quota_project(adc_path=None, runtime_config_path=None):
+    runtime_cfg = _load_runtime_config(runtime_config_path=runtime_config_path)
+    vertex_configured = runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
+    suggested_project = (
+        runtime_cfg.get("project_id")
+        or os.environ.get("GOOGLE_CLOUD_PROJECT")
+        or os.environ.get("GCP_PROJECT")
+        or os.environ.get("VERTEXAI_PROJECT")
+        or os.environ.get("CLOUDSDK_CORE_PROJECT")
+        or "<PROJECT_ID>"
+    )
+    found_path, expected_path = _locate_adc_path(adc_path=adc_path)
+
+    if found_path is None:
+        if vertex_configured:
+            return {
+                "ok": False,
+                "adc_found": False,
+                "path": expected_path,
+                "cred_type": None,
+                "quota_project_id": None,
+                "warning": "Vertex AI runtime is configured, but Application Default Credentials (ADC) file was not found",
+                "remediation": f"gcloud auth login --no-browser --update-adc && gcloud auth application-default set-quota-project {suggested_project}",
+                "required": False,
+            }
+        return {
+            "ok": True,
+            "adc_found": False,
+            "path": expected_path,
+            "cred_type": None,
+            "quota_project_id": None,
+            "warning": None,
+            "remediation": None,
+            "required": False,
+        }
+
+    try:
+        data = json.loads(found_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("ADC JSON root must be an object")
+    except Exception as exc:
+        return {
+            "ok": False,
+            "adc_found": True,
+            "path": str(found_path),
+            "cred_type": None,
+            "quota_project_id": None,
+            "warning": f"Failed to parse Application Default Credentials at {found_path}: {exc}",
+            "remediation": f"gcloud auth login --no-browser --update-adc && gcloud auth application-default set-quota-project {suggested_project}",
+            "required": False,
+        }
+
+    cred_type = data.get("type")
+    raw_qp = data.get("quota_project_id") or (data.get("project_id") if cred_type == "service_account" else None)
+    quota_project = raw_qp.strip() if isinstance(raw_qp, str) and raw_qp.strip() else None
+    if cred_type != "service_account" and not quota_project:
+        return {
+            "ok": False,
+            "adc_found": True,
+            "path": str(found_path),
+            "cred_type": cred_type,
+            "quota_project_id": None,
+            "warning": "Application Default Credentials missing quota_project_id",
+            "remediation": f"gcloud auth application-default set-quota-project {suggested_project}",
+            "required": False,
+        }
+
+    return {
+        "ok": True,
+        "adc_found": True,
+        "path": str(found_path),
+        "cred_type": cred_type,
+        "quota_project_id": quota_project,
+        "warning": None,
+        "remediation": None,
+        "required": False,
+    }
+
+
+def _is_pyenv_shim_path(path_str: str) -> bool:
+    if not path_str:
+        return False
+    parts = [part.lower() for part in Path(path_str).parts]
+    for idx in range(len(parts) - 1):
+        if "pyenv" in parts[idx] and parts[idx + 1] == "shims":
+            return True
+    norm = path_str.replace("\\", "/").lower()
+    return (
+        "/pyenv/shims/" in norm
+        or "/.pyenv/shims/" in norm
+        or norm.endswith("/pyenv/shims")
+        or norm.endswith("/.pyenv/shims")
+    )
+
+
+def _effective_caller_path(path_env, which_fn):
+    if path_env is not None:
+        return path_env, None
+    raw_path = os.environ.get("PATH", "")
+    if which_fn is not None:
+        return raw_path, None
+    install_prefix = os.environ.get("_PYENV_INSTALL_PREFIX", "").strip().rstrip("/\\")
+    pyenv_version = os.environ.get("PYENV_VERSION", "").strip()
+    if not install_prefix or not pyenv_version:
+        return raw_path, None
+    entries = [p for p in raw_path.split(os.pathsep) if p]
+    libexec_dir = f"{install_prefix}/libexec"
+    if libexec_dir not in entries:
+        return raw_path, None
+    libexec_idx = entries.index(libexec_dir)
+    if libexec_idx < 1:
+        return raw_path, None
+    injected_bin = entries[libexec_idx - 1]
+    if not injected_bin.endswith(f"/versions/{pyenv_version}/bin"):
+        return raw_path, None
+    pyenv_root = os.environ.get("PYENV_ROOT", "").strip().rstrip("/\\")
+    plugin_prefixes = [f"{install_prefix}/plugins/"]
+    if pyenv_root and pyenv_root != install_prefix:
+        plugin_prefixes.append(f"{pyenv_root}/plugins/")
+    end_idx = libexec_idx + 1
+    while end_idx < len(entries) and any(entries[end_idx].startswith(pfx) for pfx in plugin_prefixes):
+        end_idx += 1
+    unshimmed = entries[: libexec_idx - 1] + entries[end_idx:]
+    return os.pathsep.join(unshimmed), injected_bin
+
+
+def _call_which(which, cmd, path_str):
+    if path_str is None:
+        return which(cmd)
+    try:
+        return which(cmd, path=path_str)
+    except TypeError:
+        return which(cmd)
+
+
+def check_python_shim_precedence(path_env=None, which_fn=None):
+    which = shutil.which if which_fn is None else which_fn
+    effective_path, injected_bin = _effective_caller_path(path_env, which_fn)
+
+    resolved_path = None
+    if which_fn is not None and path_env is None:
+        resolved_path = _call_which(which, "python3", None) or _call_which(which, "python", None)
+    else:
+        for entry in effective_path.split(os.pathsep):
+            if not entry:
+                continue
+            cand = _call_which(which, "python3", entry) or _call_which(which, "python", entry)
+            if cand:
+                resolved_path = cand
+                break
+
+    if resolved_path and _is_pyenv_shim_path(resolved_path):
+        direct_candidate = None
+        if injected_bin:
+            direct_candidate = _call_which(which, "python3", injected_bin) or _call_which(which, "python", injected_bin)
+        if not direct_candidate:
+            non_shim_entries = [
+                entry for entry in effective_path.split(os.pathsep)
+                if entry and not _is_pyenv_shim_path(entry)
+            ]
+            if non_shim_entries:
+                non_shim_path = os.pathsep.join(non_shim_entries)
+                direct_candidate = _call_which(which, "python3", non_shim_path) or _call_which(which, "python", non_shim_path)
+        if not direct_candidate and sys.executable and not _is_pyenv_shim_path(sys.executable):
+            direct_candidate = sys.executable
+
+        return {
+            "ok": True,
+            "shim_detected": True,
+            "resolved_python": resolved_path,
+            "direct_python": direct_candidate,
+            "warning": "pyenv shims precede the direct Python binary on PATH, inflating worker cold-start latency",
+            "remediation": 'Put the direct Python binary directory (for example $(dirname "$(pyenv which python3)")) ahead of pyenv/shims on PATH',
+            "required": False,
+        }
+
+    return {
+        "ok": True,
+        "shim_detected": False,
+        "resolved_python": resolved_path,
+        "warning": None,
+        "remediation": None,
+        "required": False,
+    }
+
+
+def check_platform(
+    hook_path=None,
+    brain_dir=None,
+    model_config_path=None,
+    plugin_root=None,
+    run_cmd_fn=None,
+    adc_path=None,
+    runtime_config_path=None,
+    path_env=None,
+    which_fn=None,
+):
     hook_result = check_hook_contract(hook_path=hook_path, run_cmd_fn=run_cmd_fn)
     artifact_result = check_artifact_dir(brain_dir=brain_dir)
     model_result = parse_model_config(config_path=model_config_path)
     collision_result = check_skill_collisions(plugin_root=plugin_root)
+    adc_result = check_adc_quota_project(adc_path=adc_path, runtime_config_path=runtime_config_path)
+    python_result = check_python_shim_precedence(path_env=path_env, which_fn=which_fn)
 
     checks = {
         "hook_contract": hook_result,
         "artifact_dir": artifact_result,
         "model_config": model_result,
         "skill_collisions": collision_result,
+        "adc_quota_project": adc_result,
+        "python_path": python_result,
     }
     all_ok = all(c.get("ok", False) for c in checks.values() if isinstance(c, dict) and c.get("required"))
     checks["ok"] = all_ok
     return checks
 
 
-def run_doctor(run_cmd_fn=None, include_python=True, import_fn=None, hook_path=None, brain_dir=None, model_config_path=None, plugin_root=None):
+def run_doctor(
+    run_cmd_fn=None,
+    include_python=True,
+    import_fn=None,
+    hook_path=None,
+    brain_dir=None,
+    model_config_path=None,
+    plugin_root=None,
+    adc_path=None,
+    runtime_config_path=None,
+    path_env=None,
+    which_fn=None,
+):
     deps = check_dependencies(run_cmd_fn=run_cmd_fn, include_python=include_python, import_fn=import_fn)
-    platform = check_platform(hook_path=hook_path, brain_dir=brain_dir, model_config_path=model_config_path, plugin_root=plugin_root, run_cmd_fn=run_cmd_fn)
+    platform = check_platform(
+        hook_path=hook_path,
+        brain_dir=brain_dir,
+        model_config_path=model_config_path,
+        plugin_root=plugin_root,
+        run_cmd_fn=run_cmd_fn,
+        adc_path=adc_path,
+        runtime_config_path=runtime_config_path,
+        path_env=path_env,
+        which_fn=which_fn,
+    )
 
     result = dict(deps)
     result["platform"] = platform
@@ -704,6 +968,8 @@ def run_doctor(run_cmd_fn=None, include_python=True, import_fn=None, hook_path=N
     result["artifact_dir"] = platform["artifact_dir"]
     result["model_config"] = platform["model_config"]
     result["skill_collisions"] = platform["skill_collisions"]
+    result["adc_quota_project"] = platform["adc_quota_project"]
+    result["python_path"] = platform["python_path"]
 
     all_deps_ok = all(dep.get("ok", False) for dep in deps.values() if isinstance(dep, dict) and dep.get("required"))
     platform_ok = platform.get("ok", False)

@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -801,6 +801,55 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
     return stripped_candidate
 
 
+def _non_global_region(default: str) -> str:
+    for env_key in ("GCP_REGION", "REGION"):
+        val = os.environ.get(env_key, "").strip()
+        if val and val != "global":
+            return val
+    return default
+
+
+def _is_explicit_vertex_location() -> bool:
+    return os.environ.get("VERTEXAI_LOCATION_EXPLICIT", "").strip().lower() in ("1", "true", "yes")
+
+
+def _resolve_regional_partner_location(location: Optional[str]) -> Optional[str]:
+    candidate = (location or "").strip()
+    if candidate and candidate != "global":
+        return candidate
+    env_vloc = os.environ.get("VERTEXAI_LOCATION", "").strip()
+    if not candidate and env_vloc and env_vloc != "global":
+        return env_vloc
+    if candidate == "global" or env_vloc == "global":
+        return _non_global_region("us-east5")
+    for env_key in ("GCP_REGION", "REGION"):
+        val = os.environ.get(env_key, "").strip()
+        if val == "global":
+            return "us-east5"
+        if val:
+            return val
+    return None
+
+
+def _resolve_worker_vertex_location(resolved_model: str, location: Optional[str]) -> Optional[str]:
+    if is_partner_model(resolved_model):
+        return _resolve_regional_partner_location(location)
+
+    explicit = _is_explicit_vertex_location()
+    candidate = (location or os.environ.get("VERTEXAI_LOCATION") or "").strip()
+
+    if is_deepseek_model(resolved_model) or resolved_model.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")):
+        if explicit and candidate:
+            return candidate
+        return "global"
+
+    if explicit and candidate:
+        return candidate
+    if candidate and candidate != "global":
+        return candidate
+    return _non_global_region("us-central1")
+
+
 def execute_task(
     task_item: Any,
     task_brief: str,
@@ -840,21 +889,30 @@ def execute_task(
 
     resolved_model = resolve_worker_model(raw_model=model_override, task_item=task_item)
     if is_deepseek_model(resolved_model):
-        location_override = "global" if (not location or location == "us-central1" or not os.environ.get("VERTEXAI_LOCATION")) else location
+        location_override = _resolve_worker_vertex_location(resolved_model, location) or "global"
         emit_milestone(task_index, "RUNNING_AGENT", f"Vertex Model Garden agent ({resolved_model})")
-        return execute_deepseek_model_agent(
-            model=resolved_model,
-            task_brief=task_brief,
-            repo_dir=repo_dir,
-            task_item=task_item,
-            task_index=task_index,
-            project=project,
-            location=location_override,
-            messenger=messenger,
-            limits=limits,
-        )
+        prev_vertex_loc = os.environ.get("VERTEXAI_LOCATION")
+        os.environ["VERTEXAI_LOCATION"] = location_override
+        try:
+            return execute_deepseek_model_agent(
+                model=resolved_model,
+                task_brief=task_brief,
+                repo_dir=repo_dir,
+                task_item=task_item,
+                task_index=task_index,
+                project=project,
+                location=location_override,
+                messenger=messenger,
+                limits=limits,
+            )
+        finally:
+            if prev_vertex_loc is None:
+                os.environ.pop("VERTEXAI_LOCATION", None)
+            else:
+                os.environ["VERTEXAI_LOCATION"] = prev_vertex_loc
 
     if is_partner_model(resolved_model):
+        partner_location = _resolve_worker_vertex_location(resolved_model, location)
         emit_milestone(task_index, "RUNNING_AGENT", f"Vertex Model Garden agent ({resolved_model})")
         return execute_partner_model_agent(
             model=resolved_model,
@@ -863,7 +921,7 @@ def execute_task(
             task_item=task_item,
             task_index=task_index,
             project=project,
-            location=location,
+            location=partner_location,
             messenger=messenger,
             limits=limits,
         )
@@ -925,13 +983,7 @@ def execute_task(
                 or os.environ.get("GCP_PROJECT")
                 or os.environ.get("PROJECT_ID")
             )
-            resolved_location = (
-                location
-                or os.environ.get("VERTEXAI_LOCATION")
-                or os.environ.get("GCP_REGION")
-                or os.environ.get("REGION")
-                or "us-central1"
-            )
+            resolved_location = _resolve_worker_vertex_location(resolved_model, location) or "us-central1"
             config_kwargs["vertex"] = True
             config_kwargs["project"] = resolved_project
             config_kwargs["location"] = resolved_location
@@ -980,6 +1032,25 @@ def execute_task(
         return "ISSUES", f"Agent execution exception: {exc}"
 
 
+def resolve_use_vertex(task_model: str, environ: Optional[Mapping[str, str]] = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw_flag = env.get("USE_VERTEX_AI", "").strip().lower()
+    is_vertex_only = is_partner_model(task_model) or is_deepseek_model(task_model)
+    if raw_flag in ("0", "false", "no"):
+        if is_vertex_only:
+            raise ValueError(
+                f"--no-vertex / USE_VERTEX_AI=0 is incompatible with Vertex-only model '{task_model}'."
+            )
+        return False
+    if is_vertex_only:
+        return True
+    return (
+        raw_flag in ("1", "true", "yes")
+        or bool(env.get("VERTEXAI_PROJECT", "").strip())
+        or bool(env.get("GCP_PROJECT", "").strip())
+    )
+
+
 def main() -> None:
     task_index_str = os.environ.get("CLOUD_RUN_TASK_INDEX", "0")
     try:
@@ -1025,13 +1096,15 @@ def main() -> None:
     limits = limits_for_task(task_item, command_default=900 if isinstance(task_item, dict) and task_item.get("type") == "command" else 300)
 
     task_model = resolve_worker_model(raw_model=model_override, task_item=task_item)
-    use_vertex = (
-        os.environ.get("USE_VERTEX_AI", "").lower() in ("1", "true", "yes")
-        or bool(os.environ.get("VERTEXAI_PROJECT"))
-        or bool(os.environ.get("GCP_PROJECT"))
-        or is_partner_model(task_model)
-        or is_deepseek_model(task_model)
-    )
+    try:
+        use_vertex = resolve_use_vertex(task_model)
+    except ValueError as exc:
+        emit_milestone(task_index, "COMPLETE", "BLOCKED")
+        print(
+            f"[STATUS: BLOCKED]\nEvidence: {exc}\nSummary: Authentication configuration error.",
+            flush=True,
+        )
+        sys.exit(1)
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not use_vertex and not gemini_api_key:
         emit_milestone(task_index, "COMPLETE", "BLOCKED")

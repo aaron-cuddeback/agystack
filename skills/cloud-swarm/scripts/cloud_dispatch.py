@@ -6,9 +6,11 @@ Constructs and executes gcloud run jobs execute, streams status, and aggregates 
 """
 
 import argparse
+import errno
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -16,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -327,12 +329,13 @@ def build_gcloud_command(
         cmd.append("--async")
     cmd.append("--format=json")
 
-    # In Vertex AI auth mode, workers use ambient credentials; do not pass GEMINI_API_KEY
-    is_vertex = (
-        (auth_mode and auth_mode.lower() == "vertex")
-        or use_vertex
-        or env_vars.get("USE_VERTEX_AI") in ("1", "true", "True")
-    )
+    explicit_use_vertex = str(env_vars.get("USE_VERTEX_AI", "")).strip().lower()
+    if use_vertex or explicit_use_vertex in ("1", "true", "yes"):
+        is_vertex = True
+    elif explicit_use_vertex in ("0", "false", "no"):
+        is_vertex = False
+    else:
+        is_vertex = bool(auth_mode and auth_mode.lower() == "vertex")
     clean_env_vars = dict(env_vars)
     if is_vertex:
         clean_env_vars.pop("GEMINI_API_KEY", None)
@@ -658,7 +661,7 @@ def monitor_execution(
             desc_data = json.loads(res.stdout)
             status = desc_data.get("status", {}) if isinstance(desc_data, dict) else {}
 
-            log_filter = f'labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[MILESTONE]" OR textPayload:"[STATUS:" OR textPayload:"[ALARM]" OR textPayload:"[TELEMETRY]")'
+            log_filter = f'resource.type="cloud_run_job" AND labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[MILESTONE]" OR textPayload:"[STATUS:" OR textPayload:"[ALARM]" OR textPayload:"[TELEMETRY]")'
             if last_seen_timestamp:
                 log_filter += f' AND timestamp > "{last_seen_timestamp}"'
             log_cmd = [
@@ -734,7 +737,7 @@ def monitor_execution(
                     if not failure_msg:
                         failure_msg = f"{failed} task(s) failed in Cloud Run execution"
 
-                log_filter = f'labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[STATUS:" OR textPayload:"[MILESTONE]" OR textPayload:"Score:" OR textPayload:"PASS" OR textPayload:"[ALARM]")'
+                log_filter = f'resource.type="cloud_run_job" AND labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[STATUS:" OR textPayload:"[MILESTONE]" OR textPayload:"Score:" OR textPayload:"PASS" OR textPayload:"[ALARM]")'
                 if last_seen_timestamp:
                     log_filter += f' AND timestamp > "{last_seen_timestamp}"'
                 log_cmd = [
@@ -794,6 +797,316 @@ def monitor_execution(
 wait_for_execution = monitor_execution
 
 
+_RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
+
+
+def _parse_retry_after(headers: Any) -> Optional[float]:
+    if not headers:
+        return None
+    raw_val = None
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                raw_val = v
+                break
+    elif hasattr(headers, "get"):
+        raw_val = headers.get("Retry-After") or headers.get("retry-after")
+    if raw_val is None:
+        return None
+    try:
+        delay = float(str(raw_val).strip())
+    except (TypeError, ValueError):
+        return None
+    return delay if delay > 0 else None
+
+
+def _is_transient_url_error(exc: urllib.error.URLError) -> bool:
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return True
+    if isinstance(reason, OSError) and getattr(reason, "errno", None) in {
+        errno.ETIMEDOUT,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EAGAIN,
+        getattr(errno, "EAI_AGAIN", -3),
+    }:
+        return True
+    reason_text = str(reason or exc).lower()
+    return any(
+        token in reason_text
+        for token in ("timed out", "timeout", "temporary", "try again", "connection reset", "eof")
+    )
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
+    cached = getattr(exc, "_preflight_err_body", None)
+    if cached is not None:
+        return cached
+    body = exc.read().decode("utf-8", errors="replace")
+    exc._preflight_err_body = body
+    return body
+
+
+_FREE_TIER_RPM_RE = re.compile(
+    r"(?<![0-9.])5\s*(?:rpm|requests\s+per\s+minute)\b",
+    re.IGNORECASE,
+)
+
+_FREE_TIER_INDICATORS: Tuple[Union[str, re.Pattern[str]], ...] = (
+    "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+    "free_tier_requests",
+    "freetier",
+    "free_tier",
+    "free-tier",
+    _FREE_TIER_RPM_RE,
+)
+
+
+def _match_free_tier_indicator(
+    text: str,
+    indicators: Sequence[Union[str, re.Pattern[str]]],
+) -> Optional[str]:
+    lowered = text.lower()
+    for ind in indicators:
+        if isinstance(ind, re.Pattern):
+            match = ind.search(text)
+            if match:
+                return match.group(0)
+        elif ind.lower() in lowered:
+            return ind
+    return None
+
+
+def _is_vertex_only_model(model: Optional[str]) -> bool:
+    if not isinstance(model, str):
+        return False
+    cleaned = model.strip()
+    return bool(cleaned and ((is_partner_model and is_partner_model(cleaned)) or "deepseek" in cleaned.lower()))
+
+
+def validate_no_vertex_models(
+    model: Optional[str] = None,
+    tasks: Sequence[Any] = (),
+) -> None:
+    if _is_vertex_only_model(model):
+        raise ValueError(
+            f"Model '{model}' requires Vertex AI and cannot be run with --no-vertex."
+        )
+    for idx, task in enumerate(tasks):
+        if isinstance(task, dict) and _is_vertex_only_model(task.get("model")):
+            raise ValueError(
+                f"Task {idx} model '{task['model'].strip()}' requires Vertex AI and cannot be run with --no-vertex."
+            )
+
+
+def _urlopen_with_backoff(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    max_attempts: int = 4,
+    base_delay: float = 1.0,
+    max_delay: float = 8.0,
+    fail_fast_pred: Optional[Callable[[urllib.error.HTTPError, str], bool]] = None,
+    free_tier_indicators: Sequence[Union[str, re.Pattern[str]]] = (),
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Tuple[str, Any]:
+    sleep = time.sleep if sleep_fn is None else sleep_fn
+    attempts_allowed = max(1, int(max_attempts))
+
+    for attempt in range(attempts_allowed):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if isinstance(raw, (bytes, bytearray)):
+                    body = raw.decode("utf-8", errors="replace")
+                elif isinstance(raw, str):
+                    body = raw
+                else:
+                    body = ""
+                return body, getattr(resp, "headers", {})
+        except urllib.error.HTTPError as exc:
+            exc._preflight_attempts = attempt + 1
+            if exc.code not in _RETRYABLE_HTTP_CODES:
+                raise
+            err_body = _read_http_error_body(exc)
+            if free_tier_indicators:
+                combined_err = err_body + " " + str(getattr(exc, "headers", "") or "")
+                if _match_free_tier_indicator(combined_err, free_tier_indicators):
+                    raise
+            if fail_fast_pred is not None and fail_fast_pred(exc, err_body):
+                raise
+            if attempt + 1 >= attempts_allowed:
+                raise
+            retry_after = _parse_retry_after(getattr(exc, "headers", None))
+            delay = min(retry_after, max_delay) if retry_after is not None else min(base_delay * (2 ** attempt), max_delay)
+            sleep(delay)
+        except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+            exc._preflight_attempts = attempt + 1
+            is_transient = isinstance(exc, (TimeoutError, socket.timeout)) or _is_transient_url_error(exc)
+            if not is_transient or attempt + 1 >= attempts_allowed:
+                raise
+            sleep(min(base_delay * (2 ** attempt), max_delay))
+
+    raise AssertionError("unreachable")
+
+
+def _default_location_for_model(model_name: Optional[str], region: str) -> str:
+    cleaned = model_name.strip() if isinstance(model_name, str) else ""
+    reg = region.strip() if isinstance(region, str) else ""
+    non_global_region = reg if (reg and reg != "global") else ""
+    if is_partner_model and is_partner_model(cleaned):
+        return non_global_region or "us-east5"
+    if cleaned and (cleaned.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in cleaned.lower()):
+        return "global"
+    return non_global_region or "us-central1"
+
+
+def _resolve_vertex_target_location(
+    model_name: Optional[str],
+    region: str,
+    vertex_location: Optional[str],
+    explicit_vertex_location: bool,
+) -> str:
+    cleaned = model_name.strip() if isinstance(model_name, str) else ""
+    vloc = vertex_location.strip() if isinstance(vertex_location, str) else ""
+    reg = region.strip() if isinstance(region, str) else ""
+    non_global_region = reg if (reg and reg != "global") else ""
+
+    if is_partner_model and is_partner_model(cleaned):
+        if vloc and vloc != "global":
+            return vloc
+        return non_global_region or "us-east5"
+
+    if cleaned and (cleaned.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in cleaned.lower()):
+        if explicit_vertex_location and vloc:
+            return vloc
+        return "global"
+
+    if explicit_vertex_location and vloc:
+        return vloc
+    if vloc and vloc != "global":
+        return vloc
+    return non_global_region or "us-central1"
+
+
+def _resolve_manifest_vertex_location(
+    top_model: str,
+    tasks_list: Sequence[Any],
+    region: str,
+    current_vertex_location: str,
+) -> str:
+    effective_models: List[str] = []
+    for task in tasks_list:
+        if isinstance(task, dict):
+            if task.get("type", "agent") == "command" and not (
+                isinstance(task.get("model"), str) and task["model"].strip()
+            ):
+                continue
+            raw_tm = task.get("model")
+            if isinstance(raw_tm, str) and raw_tm.strip():
+                resolved_tm = resolve_swarm_model(cli_model=raw_tm.strip(), parent_model=top_model)
+                if resolved_tm:
+                    effective_models.append(resolved_tm)
+            elif top_model:
+                effective_models.append(top_model)
+        elif top_model:
+            effective_models.append(top_model)
+    if not effective_models:
+        return current_vertex_location
+    desired_locs = {_default_location_for_model(m, region) for m in effective_models}
+    if len(desired_locs) == 1:
+        return next(iter(desired_locs))
+    return current_vertex_location
+
+
+def _build_vertex_probe_spec(
+    probe_model: str,
+    project: str,
+    region: str,
+    vertex_location: Optional[str],
+    is_top_model: bool = True,
+    explicit_vertex_location: bool = False,
+) -> Dict[str, Any]:
+    target_loc = _resolve_vertex_target_location(
+        model_name=probe_model,
+        region=region,
+        vertex_location=vertex_location,
+        explicit_vertex_location=explicit_vertex_location,
+    )
+
+    if is_partner_model and is_partner_model(probe_model) and "fable" not in probe_model.lower():
+        resolved_model = PARTNER_MODEL_ALIASES.get(probe_model.lower(), probe_model)
+        probe_url = f"https://{target_loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/anthropic/models/{resolved_model}:rawPredict"
+        req_data = json.dumps({
+            "anthropic_version": "vertex-2023-10-16",
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+        }).encode("utf-8")
+        return {
+            "kind": "partner_anthropic",
+            "model": probe_model,
+            "resolved_model": resolved_model,
+            "target_loc": target_loc,
+            "probe_url": probe_url,
+            "req_data": req_data,
+        }
+
+    if is_partner_model and is_partner_model(probe_model):
+        resolved_model = PARTNER_MODEL_ALIASES.get(probe_model.lower(), probe_model)
+        probe_url = f"https://{target_loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/google/models/{resolved_model}:generateContent"
+        req_data = json.dumps({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"maxOutputTokens": 1},
+        }).encode("utf-8")
+        return {
+            "kind": "publisher",
+            "model": probe_model,
+            "resolved_model": resolved_model,
+            "target_loc": target_loc,
+            "probe_url": probe_url,
+            "req_data": req_data,
+        }
+
+    if probe_model and "deepseek" in probe_model.lower():
+        host_prefix = "" if target_loc == "global" else f"{target_loc}-"
+        if probe_model.startswith("publishers/"):
+            resolved_model = probe_model.split("/")[-1]
+            probe_url = f"https://{host_prefix}aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/{probe_model}:generateContent"
+        else:
+            resolved_model = "deepseek-v4.1-flash-maas"
+            probe_url = f"https://{host_prefix}aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/deepseek-ai/models/{resolved_model}:generateContent"
+        req_data = json.dumps({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"maxOutputTokens": 1},
+        }).encode("utf-8")
+        return {
+            "kind": "deepseek",
+            "model": probe_model,
+            "resolved_model": resolved_model,
+            "target_loc": target_loc,
+            "probe_url": probe_url,
+            "req_data": req_data,
+        }
+
+    if target_loc == "global":
+        probe_url = f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{probe_model}:generateContent"
+    else:
+        probe_url = f"https://{target_loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/google/models/{probe_model}:generateContent"
+    req_data = json.dumps({
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "generationConfig": {"maxOutputTokens": 1},
+    }).encode("utf-8")
+    return {
+        "kind": "publisher",
+        "model": probe_model,
+        "resolved_model": probe_model,
+        "target_loc": target_loc,
+        "probe_url": probe_url,
+        "req_data": req_data,
+    }
+
+
 def run_preflight(
     repo_url: str,
     gh_token: str,
@@ -807,16 +1120,43 @@ def run_preflight(
     base_branch: Optional[str] = None,
     gcs_bucket: Optional[str] = None,
     runtime: str = "cloud-run",
+    no_vertex: bool = False,
+    tasks: Sequence[Any] = (),
+    explicit_vertex_location: Optional[bool] = None,
 ) -> None:
     print("[PRE-FLIGHT] Verifying cloud swarm credentials, quota tiers, repository access, and GCS bucket...", flush=True)
 
+    explicit_loc_flag = (
+        explicit_vertex_location
+        if explicit_vertex_location is not None
+        else bool(vertex_location and str(vertex_location).strip())
+    )
+    has_top_model = isinstance(model, str) and bool(model.strip())
+    candidate_models: List[str] = []
+    if has_top_model:
+        candidate_models.append(model.strip())
+    for task in tasks:
+        if isinstance(task, dict):
+            raw_task_model = task.get("model")
+            if isinstance(raw_task_model, str) and raw_task_model.strip():
+                resolved_task_model = resolve_swarm_model(
+                    cli_model=raw_task_model.strip(),
+                    parent_model=model,
+                )
+                if resolved_task_model:
+                    candidate_models.append(resolved_task_model)
+    if not candidate_models and model is not None:
+        candidate_models.append(model)
+
     # Tier 3 Dedicated Model Interception
-    if model and (model.lower().strip() in TIER3_DEDICATED_MODELS or model.lower().strip().replace(".", "-").replace("-instruct", "") in TIER3_DEDICATED_MODELS):
-        raise RuntimeError(
-            f"Model '{model}' is a Tier 3 open-weights model requiring a dedicated GPU cluster endpoint.\n"
-            "Serverless Cloud Run swarms cannot dispatch directly to deploy-only models without an active dedicated endpoint.\n"
-            "Recommended Tier 1 zero-friction alternatives: gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, deepseek-v4.1-flash."
-        )
+    for cand_model in candidate_models:
+        cand_norm = cand_model.lower().strip()
+        if cand_norm in TIER3_DEDICATED_MODELS or cand_norm.replace(".", "-").replace("-instruct", "") in TIER3_DEDICATED_MODELS:
+            raise RuntimeError(
+                f"Model '{cand_model}' is a Tier 3 open-weights model requiring a dedicated GPU cluster endpoint.\n"
+                "Serverless Cloud Run swarms cannot dispatch directly to deploy-only models without an active dedicated endpoint.\n"
+                "Recommended Tier 1 zero-friction alternatives: gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, deepseek-v4.1-flash."
+            )
 
     if not dry_run and runtime == "cloud-run" and not gcs_bucket:
         raise RuntimeError(
@@ -824,8 +1164,8 @@ def run_preflight(
             "Please specify --gcs-bucket <name> or configure 'gcs_bucket' in agystack-runtime.json."
         )
 
-    if not vertex_location:
-        vertex_location = "global" if (model and (model.startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in model.lower())) else region
+    if not vertex_location or not str(vertex_location).strip():
+        vertex_location = _default_location_for_model(model, region)
 
     # 1. Git Authentication & Repository Accessibility Check
     if not repo_url:
@@ -871,8 +1211,16 @@ def run_preflight(
     except Exception as exc:
         raise RuntimeError(f"Git remote accessibility error: {exc}") from exc
 
-    # 2. Model & Quota Tier Check: Auto-promote Vertex for Partner models and DeepSeek
-    if (is_partner_model and is_partner_model(model)) or (model and "deepseek" in model.lower()):
+    if no_vertex:
+        try:
+            validate_no_vertex_models(model=model, tasks=tasks)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        use_vertex = False
+    elif _is_vertex_only_model(model) or any(
+        isinstance(task, dict) and _is_vertex_only_model(task.get("model"))
+        for task in tasks
+    ):
         use_vertex = True
 
     if use_vertex:
@@ -896,98 +1244,84 @@ def run_preflight(
                 "GCP project ID is required for Vertex AI mode (--project or agystack-runtime.json)."
             )
 
-        target_loc = vertex_location or "global"
-        resolved_model = model
-
-        if is_partner_model and is_partner_model(model) and "fable" not in model.lower():
-            resolved_model = PARTNER_MODEL_ALIASES.get(model.lower(), model)
-            target_loc = vertex_location if vertex_location and vertex_location != "global" else (region if region and region != "global" else "us-east5")
-            probe_url = f"https://{target_loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/anthropic/models/{resolved_model}:rawPredict"
-            req_data = json.dumps({
-                "anthropic_version": "vertex-2023-10-16",
-                "messages": [{"role": "user", "content": "ping"}],
-                "max_tokens": 1,
-            }).encode("utf-8")
-        elif model and "deepseek" in model.lower():
-            target_loc = vertex_location or "global"
-            if model.startswith("publishers/"):
-                resolved_model = model.split("/")[-1]
-                probe_url = f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/{model}:generateContent"
-            else:
-                # Canonicalize aliases like 'deepseek', 'deepseek-flash', 'deepseek-4.1', 'deepseek-v4.1', 'deepseek-v4.1-flash'
-                resolved_model = "deepseek-v4.1-flash-maas"
-                probe_url = f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/deepseek-ai/models/{resolved_model}:generateContent"
-            req_data = json.dumps({
-                "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-                "generationConfig": {"maxOutputTokens": 1},
-            }).encode("utf-8")
-        elif target_loc == "global":
-            probe_url = f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{model}:generateContent"
-            req_data = json.dumps({
-                "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-                "generationConfig": {"maxOutputTokens": 1},
-            }).encode("utf-8")
-        else:
-            probe_url = f"https://{target_loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/google/models/{model}:generateContent"
-            req_data = json.dumps({
-                "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-                "generationConfig": {"maxOutputTokens": 1},
-            }).encode("utf-8")
+        seen_probes: Set[Tuple[str, str]] = set()
+        probe_specs: List[Dict[str, Any]] = []
+        for idx, cand_model in enumerate(candidate_models):
+            spec = _build_vertex_probe_spec(
+                probe_model=cand_model,
+                project=project,
+                region=region,
+                vertex_location=vertex_location,
+                is_top_model=(idx == 0 and has_top_model),
+                explicit_vertex_location=explicit_loc_flag,
+            )
+            dedup_key = (spec["resolved_model"], spec["target_loc"])
+            if dedup_key in seen_probes:
+                continue
+            seen_probes.add(dedup_key)
+            probe_specs.append(spec)
 
         headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
             "X-Goog-User-Project": project,
         }
-        req = urllib.request.Request(
-            probe_url,
-            data=req_data,
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                pass
-            if is_partner_model and is_partner_model(model) and "fable" not in model.lower():
-                print(f"  [PASS] Vertex AI credentials and Model Garden partner model '{model}' ({resolved_model}) verified in {target_loc} (project: {project}).")
-            elif model and "deepseek" in model.lower():
-                print(f"  [PASS] Vertex AI credentials and DeepSeek MaaS model '{resolved_model}' verified in {target_loc} (project: {project}).")
-            else:
-                print(f"  [PASS] Vertex AI credentials and publisher model '{model}' verified in {target_loc} (project: {project}).")
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            if is_partner_model and is_partner_model(model) and "fable" not in model.lower() and exc.code == 404:
-                raise RuntimeError(
-                    f"Vertex AI Model Garden partner model '{model}' (resolved to '{resolved_model}') not found or not enabled in location '{target_loc}' (404 Not Found).\n"
-                    f"Server Response:\n{err_body}\n"
-                    "Guidance to enable partner models in Vertex AI:\n"
-                    "1. Open Google Cloud Console -> Vertex AI -> Model Garden.\n"
-                    f"2. Search for the model ('{model}' or '{resolved_model}').\n"
-                    "3. Click 'Enable' to accept the Model Garden terms for this project.\n"
-                    f"4. Verify availability in region/location '{target_loc}'."
-                ) from exc
-            elif exc.code == 403:
-                raise RuntimeError(
-                    f"Vertex AI probe returned 403 Forbidden for project '{project}' in location '{target_loc}'.\n"
-                    f"Server Response:\n{err_body}\n"
-                    "Required Permissions:\n"
-                    "- Ensure active principal has the 'Vertex AI User' role (roles/aiplatform.user).\n"
-                    f"- Ensure Vertex AI API (aiplatform.googleapis.com) is enabled on project '{project}'."
-                ) from exc
-            elif exc.code == 404:
-                raise RuntimeError(
-                    f"Vertex AI publisher model '{model}' (resolved to '{resolved_model}') not found in location '{target_loc}' (404 Not Found).\n"
-                    f"Server Response:\n{err_body}\n"
-                    f"Verify that model '{model}' is supported and published in location '{target_loc}'."
-                ) from exc
-            else:
-                raise RuntimeError(
-                    f"Vertex AI probe failed with HTTP {exc.code} for project '{project}' in location '{target_loc}':\n{err_body}"
-                ) from exc
-        except Exception as exc:
-            if isinstance(exc, RuntimeError):
-                raise
-            raise RuntimeError(f"Vertex AI connection error: {exc}") from exc
+        for spec in probe_specs:
+            probe_model = spec["model"]
+            resolved_model = spec["resolved_model"]
+            target_loc = spec["target_loc"]
+            req = urllib.request.Request(
+                spec["probe_url"],
+                data=spec["req_data"],
+                headers=headers,
+                method="POST",
+            )
+            try:
+                _urlopen_with_backoff(req, timeout=30)
+                if spec["kind"] == "partner_anthropic":
+                    print(f"  [PASS] Vertex AI credentials and Model Garden partner model '{probe_model}' ({resolved_model}) verified in {target_loc} (project: {project}).")
+                elif spec["kind"] == "deepseek":
+                    print(f"  [PASS] Vertex AI credentials and DeepSeek MaaS model '{resolved_model}' verified in {target_loc} (project: {project}).")
+                else:
+                    print(f"  [PASS] Vertex AI credentials and publisher model '{probe_model}' verified in {target_loc} (project: {project}).")
+            except urllib.error.HTTPError as exc:
+                err_body = _read_http_error_body(exc)
+                attempts = getattr(exc, "_preflight_attempts", 1)
+                attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
+                if spec["kind"] == "partner_anthropic" and exc.code == 404:
+                    raise RuntimeError(
+                        f"Vertex AI Model Garden partner model '{probe_model}' (resolved to '{resolved_model}') not found or not enabled in location '{target_loc}' (404 Not Found).\n"
+                        f"Server Response:\n{err_body}\n"
+                        "Guidance to enable partner models in Vertex AI:\n"
+                        "1. Open Google Cloud Console -> Vertex AI -> Model Garden.\n"
+                        f"2. Search for the model ('{probe_model}' or '{resolved_model}').\n"
+                        "3. Click 'Enable' to accept the Model Garden terms for this project.\n"
+                        f"4. Verify availability in region/location '{target_loc}'."
+                    ) from exc
+                elif exc.code == 403:
+                    raise RuntimeError(
+                        f"Vertex AI probe returned 403 Forbidden for project '{project}' in location '{target_loc}'.\n"
+                        f"Server Response:\n{err_body}\n"
+                        "Required Permissions:\n"
+                        "- Ensure active principal has the 'Vertex AI User' role (roles/aiplatform.user).\n"
+                        f"- Ensure Vertex AI API (aiplatform.googleapis.com) is enabled on project '{project}'."
+                    ) from exc
+                elif exc.code == 404:
+                    raise RuntimeError(
+                        f"Vertex AI publisher model '{probe_model}' (resolved to '{resolved_model}') not found in location '{target_loc}' (404 Not Found).\n"
+                        f"Server Response:\n{err_body}\n"
+                        f"Verify that model '{probe_model}' is supported and published in location '{target_loc}'."
+                    ) from exc
+                else:
+                    raise RuntimeError(
+                        f"Vertex AI probe failed with HTTP {exc.code} for project '{project}' in location '{target_loc}'{attempt_note}:\n{err_body}"
+                    ) from exc
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    raise
+                attempts = getattr(exc, "_preflight_attempts", 1)
+                attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
+                raise RuntimeError(f"Vertex AI connection error{attempt_note}: {exc}") from exc
     else:
         if not gemini_api_key:
             if dry_run:
@@ -997,61 +1331,63 @@ def run_preflight(
                 "GEMINI_API_KEY environment variable is required when not in Vertex AI mode."
             )
 
-        probe_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_api_key}"
-        req_data = json.dumps({
-            "contents": [{"parts": [{"text": "ping"}]}],
-            "generationConfig": {"maxOutputTokens": 1},
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            probe_url,
-            data=req_data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+        unique_studio_models: List[str] = []
+        for cand_model in candidate_models:
+            if cand_model not in unique_studio_models:
+                unique_studio_models.append(cand_model)
 
-        free_tier_indicators = [
-            "freetier",
-            "free_tier",
-            "free-tier",
-            "free_tier_requests",
-            "5 rpm",
-            "5rpm",
-            "rate limit <= 5 rpm",
-            "5 requests per minute",
-        ]
+        for studio_model in unique_studio_models:
+            probe_url = f"https://generativelanguage.googleapis.com/v1beta/models/{studio_model}:generateContent?key={gemini_api_key}"
+            req_data = json.dumps({
+                "contents": [{"parts": [{"text": "ping"}]}],
+                "generationConfig": {"maxOutputTokens": 1},
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                probe_url,
+                data=req_data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
 
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                resp_text = resp.read().decode("utf-8", errors="replace")
-                combined = (resp_text + " " + str(resp.headers)).lower()
-                matched = next((ind for ind in free_tier_indicators if ind in combined), None)
+            try:
+                resp_text, resp_headers = _urlopen_with_backoff(
+                    req,
+                    timeout=15,
+                    free_tier_indicators=_FREE_TIER_INDICATORS,
+                )
+                combined = resp_text + " " + str(resp_headers)
+                matched = _match_free_tier_indicator(combined, _FREE_TIER_INDICATORS)
                 if matched:
                     raise RuntimeError(
                         f"Free-tier Gemini API key detected ('{matched}' found in response).\n"
                         "Free-tier keys are limited to 5 requests per minute (RPM) and cannot support parallel swarms.\n"
                         "Cloud Run swarms require a paid Google AI Studio tier (Pay-as-you-go / Tier 1+) or Vertex AI (--vertex)."
                     )
-            print(f"  [PASS] Gemini API key validated (paid tier / model '{model}' accessible).")
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            combined_err = (err_body + " " + str(exc.headers)).lower()
-            matched = next((ind for ind in free_tier_indicators if ind in combined_err), None)
-            if matched or exc.code == 429:
-                detail_msg = f" ('{matched}' detected)" if matched else ""
-                raise RuntimeError(
-                    f"Gemini API rate-limit/quota restriction detected{detail_msg} (HTTP {exc.code}).\n"
-                    f"Details:\n{err_body}\n"
-                    "Free-tier API keys (5 RPM) cannot support parallel swarms.\n"
-                    "Upgrade your Google AI Studio key to paid/unmetered billing (Pay-as-you-go / Tier 1+) or use Vertex AI (--vertex)."
-                ) from exc
-            else:
-                raise RuntimeError(
-                    f"Gemini API request failed with HTTP {exc.code}:\n{err_body}"
-                ) from exc
-        except Exception as exc:
-            if isinstance(exc, RuntimeError):
-                raise
-            raise RuntimeError(f"Gemini API ping failed: {exc}") from exc
+                print(f"  [PASS] Gemini API key validated (paid tier / model '{studio_model}' accessible).")
+            except urllib.error.HTTPError as exc:
+                err_body = _read_http_error_body(exc)
+                attempts = getattr(exc, "_preflight_attempts", 1)
+                attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
+                combined_err = err_body + " " + str(getattr(exc, "headers", "") or "")
+                matched = _match_free_tier_indicator(combined_err, _FREE_TIER_INDICATORS)
+                if matched or exc.code == 429:
+                    detail_msg = f" ('{matched}' detected)" if matched else ""
+                    raise RuntimeError(
+                        f"Gemini API rate-limit/quota restriction detected{detail_msg} (HTTP {exc.code}){attempt_note}.\n"
+                        f"Details:\n{err_body}\n"
+                        "Free-tier API keys (5 RPM) cannot support parallel swarms.\n"
+                        "Upgrade your Google AI Studio key to paid/unmetered billing (Pay-as-you-go / Tier 1+) or use Vertex AI (--vertex)."
+                    ) from exc
+                else:
+                    raise RuntimeError(
+                        f"Gemini API request failed with HTTP {exc.code}{attempt_note}:\n{err_body}"
+                    ) from exc
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    raise
+                attempts = getattr(exc, "_preflight_attempts", 1)
+                attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
+                raise RuntimeError(f"Gemini API ping failed{attempt_note}: {exc}") from exc
 
 
 def _strip_effort_suffix(model_str: str) -> str:
@@ -1291,7 +1627,13 @@ def main() -> None:
     parser.add_argument("--project", type=str, help="GCP project ID.")
     parser.add_argument("--model", type=str, help="Model override for workers (default: inherit).")
     parser.add_argument("--parent-model", type=str, default=None, help="Parent session model to inherit in swarm workers.")
-    parser.add_argument("--vertex", action="store_true", help="Enable Vertex AI mode.")
+    vertex_group = parser.add_mutually_exclusive_group()
+    vertex_group.add_argument("--vertex", action="store_true", help="Enable Vertex AI mode.")
+    vertex_group.add_argument(
+        "--no-vertex",
+        action="store_true",
+        help="Force AI Studio (GEMINI_API_KEY) mode and disable Vertex AI.",
+    )
     parser.add_argument("--vertex-location", type=str, default=None, help="Vertex AI location (e.g. global or us-central1).")
     parser.add_argument("--preflight", action="store_true", help="Run pre-flight quota, auth, and git connectivity checks.")
     parser.add_argument("--no-preflight", action="store_true", help="Skip pre-flight checks.")
@@ -1405,32 +1747,38 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     region = args.region or runtime_cfg.get("region") or "us-central1"
     project = args.project or runtime_cfg.get("project_id")
     parallelism = args.parallelism if args.parallelism is not None else runtime_cfg.get("parallelism", 16)
-    use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
     model = resolve_swarm_model(
         cli_model=args.model,
         runtime_model=runtime_cfg.get("model"),
         parent_model=getattr(args, "parent_model", None),
     )
-    explicit_vertex_loc = args.vertex_location or runtime_cfg.get("vertex_location")
+    raw_explicit_loc = args.vertex_location or runtime_cfg.get("vertex_location")
+    explicit_vertex_loc = (
+        raw_explicit_loc.strip()
+        if isinstance(raw_explicit_loc, str) and raw_explicit_loc.strip()
+        else None
+    )
     if explicit_vertex_loc:
         vertex_location = explicit_vertex_loc
-    elif model and (model.startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in model.lower()):
-        vertex_location = "global"
     else:
-        vertex_location = region
+        vertex_location = _default_location_for_model(model, region)
 
-    if is_partner_model and is_partner_model(model):
-        use_vertex = True
-        if not explicit_vertex_loc and vertex_location == "global":
-            vertex_location = region if region and region != "global" else "us-east5"
-    elif model and "deepseek" in model.lower():
-        use_vertex = True
-        if not explicit_vertex_loc:
-            vertex_location = "global"
+    if args.no_vertex:
+        try:
+            validate_no_vertex_models(model=model)
+        except ValueError as exc:
+            parser.error(str(exc))
+        use_vertex = False
+    else:
+        use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
+        if is_partner_model and is_partner_model(model):
+            use_vertex = True
+        elif model and "deepseek" in model.lower():
+            use_vertex = True
 
-    gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not gemini_api_key and (project or (is_partner_model and is_partner_model(model)) or (model and "deepseek" in model.lower())):
-        use_vertex = True
+        gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not gemini_api_key and (project or _is_vertex_only_model(model)):
+            use_vertex = True
     gcs_bucket = args.gcs_bucket if args.gcs_bucket is not None else runtime_cfg.get("gcs_bucket", "")
 
     if args.harvest_session:
@@ -1562,6 +1910,21 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
                 resolve_execution_limits(task.get("execution_limits", {}), environ={})
     except ValueError as exc:
         parser.error(str(exc))
+    if args.no_vertex:
+        try:
+            validate_no_vertex_models(model=model, tasks=tasks_list)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        if any(isinstance(task, dict) and _is_vertex_only_model(task.get("model")) for task in tasks_list):
+            use_vertex = True
+        if not explicit_vertex_loc and tasks_list:
+            vertex_location = _resolve_manifest_vertex_location(
+                top_model=model,
+                tasks_list=tasks_list,
+                region=region,
+                current_vertex_location=vertex_location,
+            )
     task_count = args.tasks or (len(tasks_list) if tasks_list else 1)
     if tasks_list and task_count != len(tasks_list):
         parser.error("--tasks must match the manifest task count")
@@ -1587,6 +1950,9 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
                 base_branch=args.base_branch,
                 gcs_bucket=gcs_bucket,
                 runtime=runtime_cfg.get("runtime", "cloud-run"),
+                no_vertex=args.no_vertex,
+                tasks=tasks_list,
+                explicit_vertex_location=bool(explicit_vertex_loc),
             )
         except RuntimeError as exc:
             print(f"Error [Pre-Flight]: {exc}", file=sys.stderr)
@@ -1665,6 +2031,12 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         if project:
             env_vars["VERTEXAI_PROJECT"] = project
         env_vars["VERTEXAI_LOCATION"] = vertex_location
+        if explicit_vertex_loc:
+            env_vars["VERTEXAI_LOCATION_EXPLICIT"] = "1"
+        if region and region != "global":
+            env_vars["GCP_REGION"] = region
+    else:
+        env_vars["USE_VERTEX_AI"] = "0"
 
     session_id = args.session_id or f"swarm-{int(time.time())}"
     env_vars["SWARM_SESSION_ID"] = session_id
@@ -1970,7 +2342,11 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             sys.exit(1)
 
     except subprocess.CalledProcessError as exc:
-        err_out = exc.stderr.replace(gh_token, "REDACTED") if gh_token in exc.stderr else exc.stderr
+        err_out = exc.stderr or ""
+        if gh_token and gh_token in err_out:
+            err_out = err_out.replace(gh_token, "REDACTED")
+        if gemini_api_key and gemini_api_key in err_out:
+            err_out = err_out.replace(gemini_api_key, "REDACTED")
         print(f"Error executing Cloud Run job: {err_out}", file=sys.stderr)
         sys.exit(exc.returncode)
 

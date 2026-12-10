@@ -1221,5 +1221,181 @@ class TestSetupRuntimeCheckAndFlatDiscovery(unittest.TestCase):
             self.assertFalse((flat_worker_scripts / "agents").exists())
 
 
+class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
+    def _make_exec_script(self, directory: Path, name: str) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        exe = directory / name
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        exe.chmod(0o755)
+        return exe
+
+    def test_adc_missing_without_vertex_config_passes_for_isolated_ci(self):
+        with isolated_home() as tmp_home:
+            res = setup_runtime.check_adc_quota_project(
+                adc_path=tmp_home / "missing_adc.json",
+                runtime_config_path=tmp_home / "missing_runtime.json",
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["adc_found"])
+            self.assertIsNone(res["quota_project_id"])
+            self.assertIsNone(res["warning"])
+            self.assertIsNone(res["remediation"])
+            self.assertFalse(res["required"])
+
+            with patch("sys.argv", ["setup_runtime.py", "--doctor"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                    with self.assertRaises(SystemExit) as cm:
+                        setup_runtime.main()
+                    self.assertEqual(cm.exception.code, 0)
+                    report = json.loads(mock_out.getvalue())
+                    self.assertEqual(report["status"], "OK")
+                    self.assertTrue(report["adc_quota_project"]["ok"])
+                    self.assertFalse(report["adc_quota_project"]["adc_found"])
+                    self.assertIn("python_path", report)
+
+    def test_adc_missing_with_vertex_config_warns_without_failing_doctor(self):
+        with isolated_home() as tmp_home:
+            rt_cfg = tmp_home / ".gemini" / "config" / "plugins" / "agystack" / "agystack-runtime.json"
+            rt_cfg.parent.mkdir(parents=True, exist_ok=True)
+            rt_cfg.write_text(json.dumps({"auth_mode": "vertex", "project_id": "proj-adc-1"}), encoding="utf-8")
+
+            res = setup_runtime.check_adc_quota_project()
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["adc_found"])
+            self.assertFalse(res["required"])
+            self.assertIn("not found", res["warning"])
+            self.assertIn("gcloud auth login --no-browser --update-adc", res["remediation"])
+            self.assertIn("gcloud auth application-default set-quota-project proj-adc-1", res["remediation"])
+
+            with patch("sys.argv", ["setup_runtime.py", "--doctor"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                    with self.assertRaises(SystemExit) as cm:
+                        setup_runtime.main()
+                    self.assertEqual(cm.exception.code, 0)
+                    report = json.loads(mock_out.getvalue())
+                    self.assertEqual(report["status"], "OK")
+                    self.assertFalse(report["adc_quota_project"]["ok"])
+
+    def test_adc_authorized_user_missing_and_present_quota_project(self):
+        with isolated_home() as tmp_home:
+            adc_file = tmp_home / ".config" / "gcloud" / "application_default_credentials.json"
+            adc_file.parent.mkdir(parents=True, exist_ok=True)
+            adc_file.write_text(
+                json.dumps({"type": "authorized_user", "client_id": "cid", "refresh_token": "tok"}),
+                encoding="utf-8",
+            )
+
+            missing = setup_runtime.check_adc_quota_project()
+            self.assertFalse(missing["ok"])
+            self.assertTrue(missing["adc_found"])
+            self.assertEqual(missing["cred_type"], "authorized_user")
+            self.assertIsNone(missing["quota_project_id"])
+            self.assertIn("missing quota_project_id", missing["warning"])
+            self.assertIn("gcloud auth application-default set-quota-project <PROJECT_ID>", missing["remediation"])
+            self.assertFalse(missing["required"])
+
+            adc_file.write_text(
+                json.dumps(
+                    {
+                        "type": "authorized_user",
+                        "client_id": "cid",
+                        "refresh_token": "tok",
+                        "quota_project_id": "my-quota-proj",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            present = setup_runtime.check_adc_quota_project()
+            self.assertTrue(present["ok"])
+            self.assertTrue(present["adc_found"])
+            self.assertEqual(present["quota_project_id"], "my-quota-proj")
+            self.assertIsNone(present["warning"])
+            self.assertIsNone(present["remediation"])
+
+    def test_adc_service_account_and_env_override(self):
+        with isolated_home() as tmp_home:
+            sa_file = tmp_home / "sa.json"
+            sa_file.write_text(json.dumps({"type": "service_account", "project_id": "sa-proj-42"}), encoding="utf-8")
+            with patch.dict(os.environ, {"GOOGLE_APPLICATION_CREDENTIALS": str(sa_file)}):
+                res = setup_runtime.check_adc_quota_project()
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["adc_found"])
+            self.assertEqual(res["cred_type"], "service_account")
+            self.assertEqual(res["quota_project_id"], "sa-proj-42")
+            self.assertIsNone(res["warning"])
+
+    def test_python_shim_precedence_detects_pyenv_shims_and_direct_precedence(self):
+        with isolated_home() as tmp_home:
+            shims_dir = tmp_home / "opt" / "pyenv" / "shims"
+            direct_dir = tmp_home / "opt" / "pyenv" / "versions" / "3.12.16" / "bin"
+            shim_exe = self._make_exec_script(shims_dir, "python3")
+            direct_exe = self._make_exec_script(direct_dir, "python3")
+
+            shimmed = setup_runtime.check_python_shim_precedence(
+                path_env=os.pathsep.join([str(shims_dir), str(direct_dir)])
+            )
+            self.assertTrue(shimmed["ok"])
+            self.assertTrue(shimmed["shim_detected"])
+            self.assertEqual(Path(shimmed["resolved_python"]).resolve(), shim_exe.resolve())
+            self.assertEqual(Path(shimmed["direct_python"]).resolve(), direct_exe.resolve())
+            self.assertIn("cold-start latency", shimmed["warning"])
+            self.assertIn("pyenv which python3", shimmed["remediation"])
+            self.assertFalse(shimmed["required"])
+
+            direct = setup_runtime.check_python_shim_precedence(
+                path_env=os.pathsep.join([str(direct_dir), str(shims_dir)])
+            )
+            self.assertTrue(direct["ok"])
+            self.assertFalse(direct["shim_detected"])
+            self.assertEqual(Path(direct["resolved_python"]).resolve(), direct_exe.resolve())
+            self.assertIsNone(direct["warning"])
+            self.assertIsNone(direct["remediation"])
+            self.assertFalse(direct["required"])
+
+            test_path = os.pathsep.join([str(shims_dir), str(direct_dir), os.environ.get("PATH", "")])
+            with patch.dict(os.environ, {"PATH": test_path}):
+                with patch("sys.argv", ["setup_runtime.py", "--doctor"]):
+                    with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                        with self.assertRaises(SystemExit) as cm:
+                            setup_runtime.main()
+                        self.assertEqual(cm.exception.code, 0)
+                        report = json.loads(mock_out.getvalue())
+                        self.assertEqual(report["status"], "OK")
+                        self.assertTrue(report["python_path"]["shim_detected"])
+
+    def test_python_shim_precedence_unshims_pyenv_exec_environment(self):
+        with isolated_home() as tmp_home:
+            pyenv_root = tmp_home / "opt" / "pyenv"
+            direct_dir = pyenv_root / "versions" / "3.12.16" / "bin"
+            libexec_dir = pyenv_root / "libexec"
+            plugin_dir = pyenv_root / "plugins" / "pyenv-virtualenv" / "bin"
+            shims_dir = pyenv_root / "shims"
+            libexec_dir.mkdir(parents=True, exist_ok=True)
+            plugin_dir.mkdir(parents=True, exist_ok=True)
+            shim_exe = self._make_exec_script(shims_dir, "python3")
+            direct_exe = self._make_exec_script(direct_dir, "python3")
+
+            shimmed_env = {
+                "PYENV_ROOT": str(pyenv_root),
+                "_PYENV_INSTALL_PREFIX": str(pyenv_root),
+                "PYENV_VERSION": "3.12.16",
+                "PATH": os.pathsep.join([str(direct_dir), str(libexec_dir), str(plugin_dir), str(shims_dir)]),
+            }
+            with patch.dict(os.environ, shimmed_env):
+                res = setup_runtime.check_python_shim_precedence()
+                self.assertTrue(res["shim_detected"])
+                self.assertEqual(Path(res["resolved_python"]).resolve(), shim_exe.resolve())
+                self.assertEqual(Path(res["direct_python"]).resolve(), direct_exe.resolve())
+
+            explicit_direct_env = {
+                "PYENV_ROOT": str(pyenv_root),
+                "PATH": os.pathsep.join([str(direct_dir), str(shims_dir)]),
+            }
+            with patch.dict(os.environ, explicit_direct_env):
+                res_direct = setup_runtime.check_python_shim_precedence()
+                self.assertFalse(res_direct["shim_detected"])
+                self.assertEqual(Path(res_direct["resolved_python"]).resolve(), direct_exe.resolve())
+
+
 if __name__ == "__main__":
     unittest.main()

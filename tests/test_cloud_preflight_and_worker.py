@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts"))
 import cloud_worker
 from cloud_dispatch import (
+    _build_vertex_probe_spec,
+    _urlopen_with_backoff,
     build_gcloud_command,
     format_monitored_line,
     monitor_execution,
@@ -33,6 +35,7 @@ from cloud_worker import (
     execute_task,
     is_candidate_file,
     parse_task_manifest,
+    resolve_use_vertex,
     resolve_worker_branch,
     resolve_worker_model,
 )
@@ -1869,6 +1872,1404 @@ class TestStagnancyTrackerAndHooks(unittest.TestCase):
                 self.assertEqual(status, "ISSUES")
                 self.assertIn("timed out after 1 seconds", output)
                 self.assertIn("started", output)
+
+
+class TestNoVertexMode(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir_obj = tempfile.TemporaryDirectory()
+        self.temp_dir = Path(self.temp_dir_obj.name)
+
+    def tearDown(self):
+        self.temp_dir_obj.cleanup()
+
+    def test_build_gcloud_command_keeps_api_key_when_use_vertex_ai_zero_overrides_auth_mode(self):
+        cmd = build_gcloud_command(
+            job_name="test-worker-job",
+            tasks_count=2,
+            parallelism=2,
+            region="us-central1",
+            project="test-proj",
+            env_vars={
+                "USE_VERTEX_AI": "0",
+                "GEMINI_API_KEY": "AIzaKeepMe123",
+                "REPO_URL": "https://github.com/test/repo.git",
+            },
+            auth_mode="vertex",
+            use_vertex=False,
+        )
+        update_env_arg = next(arg for arg in cmd if arg.startswith("--update-env-vars="))
+        self.assertIn("USE_VERTEX_AI=0", update_env_arg)
+        self.assertIn("GEMINI_API_KEY=AIzaKeepMe123", update_env_arg)
+
+    def test_cli_no_vertex_overrides_vertex_runtime_config(self):
+        cfg_file = self.temp_dir / "agystack-runtime.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "runtime": "cloud-run",
+                    "project_id": "vertex-proj-123",
+                    "region": "us-central1",
+                    "auth_mode": "vertex",
+                    "vertex": True,
+                    "gcs_bucket": "test-bucket",
+                    "model": "gemini-4-hydrogen",
+                }
+            ),
+            encoding="utf-8",
+        )
+        manifest_path = self.temp_dir / "manifest.json"
+        manifest_path.write_text(json.dumps([{"type": "command", "command": "echo hi"}]), encoding="utf-8")
+
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--no-vertex",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_gh_tok", GEMINI_API_KEY="AIzaNoVertexDryRun"),
+        )
+        payload = json.loads(res.stdout)
+        env_vars = payload["env_vars"]
+        self.assertEqual(env_vars.get("USE_VERTEX_AI"), "0")
+        self.assertEqual(env_vars.get("GEMINI_API_KEY"), "REDACTED")
+        self.assertNotIn("VERTEXAI_PROJECT", env_vars)
+        self.assertNotIn("VERTEXAI_LOCATION", env_vars)
+        self.assertIn("USE_VERTEX_AI=0", payload["gcloud_command"])
+        self.assertIn("GEMINI_API_KEY=REDACTED", payload["gcloud_command"])
+
+    def test_cli_rejects_vertex_and_no_vertex_together(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        res = subprocess.run(
+            [sys.executable, str(dispatch_script), "--vertex", "--no-vertex", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--no-vertex", res.stderr)
+        self.assertIn("--vertex", res.stderr)
+
+    def test_cli_no_vertex_rejects_partner_and_deepseek_models(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        for model in ("claude-3-7-sonnet", "fable", "deepseek", "deepseek-v4.1-flash"):
+            with self.subTest(model=model):
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(dispatch_script),
+                        "--no-vertex",
+                        "--model",
+                        model,
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Vertex AI", res.stderr)
+                self.assertIn("--no-vertex", res.stderr)
+
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=False,
+                    gemini_api_key="AIzaTestKey",
+                    project="my-proj",
+                    region="us-central1",
+                    model="claude-3-7-sonnet",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                    no_vertex=True,
+                )
+            self.assertIn("Vertex AI", str(ctx.exception))
+
+    def test_cli_no_vertex_rejects_per_task_partner_and_deepseek_models(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        for task_model in ("claude-3-7-sonnet", "opus-5.5", "fable", "deepseek", "deepseek-v4.1-flash"):
+            with self.subTest(task_model=task_model):
+                manifest_path = self.temp_dir / f"manifest_{task_model.replace('/', '_')}.json"
+                manifest_path.write_text(
+                    json.dumps({
+                        "tasks": [
+                            {"type": "agent", "brief": "ok", "model": "gemini-2.5-flash"},
+                            {"type": "agent", "brief": "bad", "model": task_model},
+                        ]
+                    }),
+                    encoding="utf-8",
+                )
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(dispatch_script),
+                        "--no-vertex",
+                        "--model",
+                        "gemini-2.5-flash",
+                        "--manifest",
+                        str(manifest_path),
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaTestKey"),
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Task 1", res.stderr)
+                self.assertIn(task_model, res.stderr)
+                self.assertIn("--no-vertex", res.stderr)
+
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=False,
+                    gemini_api_key="AIzaTestKey",
+                    project="my-proj",
+                    region="us-central1",
+                    model="gemini-2.5-flash",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                    no_vertex=True,
+                    tasks=[{"type": "agent", "brief": "bad", "model": "claude-3-7-sonnet"}],
+                )
+            self.assertIn("Task 0", str(ctx.exception))
+            self.assertIn("claude-3-7-sonnet", str(ctx.exception))
+            self.assertIn("--no-vertex", str(ctx.exception))
+
+    def test_worker_resolve_use_vertex_honors_use_vertex_ai_zero_with_project_env(self):
+        env_forced_off = {
+            "USE_VERTEX_AI": "0",
+            "VERTEXAI_PROJECT": "proj-1",
+            "GCP_PROJECT": "proj-2",
+        }
+        self.assertFalse(resolve_use_vertex("gemini-2.5-flash", env_forced_off))
+        self.assertFalse(resolve_use_vertex("gemini-4-hydrogen", {**env_forced_off, "USE_VERTEX_AI": "false"}))
+        self.assertFalse(resolve_use_vertex("gemini-4-hydrogen", {**env_forced_off, "USE_VERTEX_AI": "no"}))
+        for flag_val in ("0", "false", "no"):
+            for vertex_model in (
+                "claude-3-7-sonnet@20250219",
+                "fable-5-1",
+                "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+            ):
+                with self.subTest(flag=flag_val, model=vertex_model):
+                    with self.assertRaises(ValueError) as ctx:
+                        resolve_use_vertex(vertex_model, {**env_forced_off, "USE_VERTEX_AI": flag_val})
+                    self.assertIn("USE_VERTEX_AI=0", str(ctx.exception))
+                    self.assertIn(vertex_model, str(ctx.exception))
+        self.assertTrue(resolve_use_vertex("claude-3-7-sonnet@20250219", {}))
+        self.assertTrue(resolve_use_vertex("publishers/deepseek-ai/models/deepseek-v4.1-flash-maas", {}))
+        self.assertTrue(resolve_use_vertex("gemini-2.5-flash", {"VERTEXAI_PROJECT": "proj-1"}))
+
+    def test_worker_main_blocks_when_use_vertex_ai_zero_and_task_model_is_vertex_only(self):
+        env = {
+            "REPO_URL": "https://github.com/test/repo.git",
+            "TASK_MANIFEST": json.dumps([{"type": "agent", "brief": "test task", "model": "claude-3-7-sonnet"}]),
+            "USE_VERTEX_AI": "0",
+            "GEMINI_API_KEY": "AIzaWorkerKey",
+            "MODEL_OVERRIDE": "gemini-2.5-flash",
+            "CLOUD_RUN_TASK_INDEX": "0",
+        }
+        with patch.dict(os.environ, env, clear=True), patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+            with patch("cloud_worker.clone_and_checkout_task") as mock_clone:
+                with self.assertRaises(SystemExit) as ctx:
+                    cloud_worker.main()
+            self.assertEqual(ctx.exception.code, 1)
+            mock_clone.assert_not_called()
+            self.assertIn("[STATUS: BLOCKED]", mock_out.getvalue())
+            self.assertIn("USE_VERTEX_AI=0", mock_out.getvalue())
+
+    def test_worker_main_passes_use_vertex_false_when_use_vertex_ai_is_zero(self):
+        env = {
+            "REPO_URL": "https://github.com/test/repo.git",
+            "TASK_MANIFEST": json.dumps([{"type": "agent", "brief": "test task"}]),
+            "USE_VERTEX_AI": "0",
+            "VERTEXAI_PROJECT": "template-proj",
+            "GCP_PROJECT": "template-gcp-proj",
+            "GEMINI_API_KEY": "AIzaWorkerKey",
+            "MODEL_OVERRIDE": "gemini-2.5-flash",
+            "CLOUD_RUN_TASK_INDEX": "0",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch("cloud_worker.clone_and_checkout_task"), patch(
+                "cloud_worker.execute_task", return_value=("PASS", "ok")
+            ) as mock_exec, patch("cloud_worker.run_command", return_value=MagicMock(returncode=0, stdout="")):
+                with tempfile.TemporaryDirectory() as tmp_work:
+                    with patch("cloud_worker.Path", wraps=Path) as _:
+                        with patch("tempfile.gettempdir", return_value=tmp_work):
+                            with patch("os.chdir"):
+                                cloud_worker.main()
+            mock_exec.assert_called_once()
+            self.assertFalse(mock_exec.call_args.kwargs["use_vertex"])
+            self.assertEqual(mock_exec.call_args.kwargs["api_key"], "AIzaWorkerKey")
+
+
+class TestPreflightBackoff(unittest.TestCase):
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_vertex_429_retries_and_succeeds_on_attempt_3(self, mock_subproc, mock_urlopen, mock_sleep):
+        def fake_run(cmd, *args, **kwargs):
+            m = MagicMock(returncode=0)
+            m.stdout = "token-xyz\n" if "print-access-token" in cmd else "HEAD\n"
+            return m
+
+        mock_subproc.side_effect = fake_run
+
+        err1 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+        err2 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.headers = {}
+        mock_urlopen.side_effect = [err1, err2, ok_resp]
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=True,
+            gemini_api_key="",
+            project="my-proj",
+            region="us-central1",
+            model="gemini-4-hydrogen",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_ai_studio_429_honors_retry_after_capped(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        err1 = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "3"},
+            io.BytesIO(b'{"error": "temporary capacity"}'),
+        )
+        err2 = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com",
+            503,
+            "Unavailable",
+            {"Retry-After": "30"},
+            io.BytesIO(b'{"error": "backend busy"}'),
+        )
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b'{"candidates": []}'
+        ok_resp.headers = {}
+        mock_urlopen.side_effect = [err1, err2, ok_resp]
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=False,
+            gemini_api_key="AIzaPaidKey",
+            project="",
+            region="us-central1",
+            model="gemini-2.5-flash",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [3.0, 8.0])
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_transient_timeout_and_urlerror_retry_then_succeed(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b'{"candidates": []}'
+        ok_resp.headers = {}
+        mock_urlopen.side_effect = [
+            TimeoutError("read operation timed out"),
+            urllib.error.URLError(TimeoutError("connect timed out")),
+            ok_resp,
+        ]
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=False,
+            gemini_api_key="AIzaPaidKey",
+            project="",
+            region="us-central1",
+            model="gemini-2.5-flash",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_exhausts_max_attempts_and_includes_attempt_count(self, mock_subproc, mock_urlopen, mock_sleep):
+        def fake_run(cmd, *args, **kwargs):
+            m = MagicMock(returncode=0)
+            m.stdout = "token-xyz\n" if "print-access-token" in cmd else "HEAD\n"
+            return m
+
+        mock_subproc.side_effect = fake_run
+
+        mock_urlopen.side_effect = [
+            urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, io.BytesIO(b"busy"))
+            for _ in range(4)
+        ]
+
+        with self.assertRaises(RuntimeError) as ctx:
+            run_preflight(
+                repo_url="https://github.com/test/repo.git",
+                gh_token="gh-token",
+                use_vertex=True,
+                gemini_api_key="",
+                project="my-proj",
+                region="us-central1",
+                model="gemini-4-hydrogen",
+                dry_run=False,
+                gcs_bucket="test-bucket",
+            )
+        self.assertEqual(mock_urlopen.call_count, 4)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0, 4.0])
+        self.assertIn("4 attempt(s)", str(ctx.exception))
+        self.assertIn("HTTP 429", str(ctx.exception))
+
+        mock_urlopen.reset_mock()
+        mock_sleep.reset_mock()
+        mock_urlopen.side_effect = [TimeoutError("timed out") for _ in range(4)]
+
+        with self.assertRaises(RuntimeError) as ctx_timeout:
+            run_preflight(
+                repo_url="https://github.com/test/repo.git",
+                gh_token="gh-token",
+                use_vertex=False,
+                gemini_api_key="AIzaPaidKey",
+                project="",
+                region="us-central1",
+                model="gemini-2.5-flash",
+                dry_run=False,
+                gcs_bucket="test-bucket",
+            )
+        self.assertEqual(mock_urlopen.call_count, 4)
+        self.assertEqual(mock_sleep.call_count, 3)
+        self.assertIn("4 attempt(s)", str(ctx_timeout.exception))
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_ai_studio_free_tier_429_fails_fast_without_retry(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        for err_msg in (
+            "Quota exceeded for free_tier_requests",
+            "Quota exceeded: 5 rpm",
+            "Quota exceeded: 5 requests per minute",
+            "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+            "freetier limit reached",
+        ):
+            with self.subTest(err_msg=err_msg):
+                mock_urlopen.reset_mock()
+                mock_sleep.reset_mock()
+                mock_urlopen.side_effect = urllib.error.HTTPError(
+                    "https://generativelanguage.googleapis.com",
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(json.dumps({"error": err_msg}).encode("utf-8")),
+                )
+
+                with self.assertRaises(RuntimeError) as ctx:
+                    run_preflight(
+                        repo_url="https://github.com/test/repo.git",
+                        gh_token="gh-token",
+                        use_vertex=False,
+                        gemini_api_key="AIzaFreeKey",
+                        project="",
+                        region="us-central1",
+                        model="gemini-2.5-flash",
+                        dry_run=False,
+                        gcs_bucket="test-bucket",
+                    )
+                self.assertEqual(mock_urlopen.call_count, 1)
+                mock_sleep.assert_not_called()
+                self.assertIn("HTTP 429", str(ctx.exception))
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_ai_studio_higher_rpm_429_retries_and_succeeds(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        for err_msg in (
+            "Rate limit 15 rpm exceeded",
+            "Rate limit 25 requests per minute exceeded",
+            "Quota exceeded: 125 requests per minute",
+            "Rate limit 15rpm exceeded",
+            "Rate limit 2.5 rpm exceeded",
+        ):
+            with self.subTest(err_msg=err_msg):
+                mock_urlopen.reset_mock()
+                mock_sleep.reset_mock()
+                err1 = urllib.error.HTTPError(
+                    "https://generativelanguage.googleapis.com",
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(json.dumps({"error": err_msg}).encode("utf-8")),
+                )
+                err2 = urllib.error.HTTPError(
+                    "https://generativelanguage.googleapis.com",
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(json.dumps({"error": err_msg}).encode("utf-8")),
+                )
+                ok_resp = MagicMock()
+                ok_resp.__enter__.return_value = ok_resp
+                ok_resp.read.return_value = b'{"candidates": []}'
+                ok_resp.headers = {}
+                mock_urlopen.side_effect = [err1, err2, ok_resp]
+
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=False,
+                    gemini_api_key="AIzaPaidKey",
+                    project="",
+                    region="us-central1",
+                    model="gemini-2.5-flash",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                )
+
+                self.assertEqual(mock_urlopen.call_count, 3)
+                self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
+
+    @patch("urllib.request.urlopen")
+    def test_urlopen_with_backoff_direct_fail_fast_pred_and_non_transient_urlerror(self, mock_urlopen):
+        sleeps = []
+        req = urllib.request.Request("https://example.com", method="POST")
+
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "https://example.com",
+            429,
+            "Too Many",
+            {},
+            io.BytesIO(b"hard quota stop"),
+        )
+        with self.assertRaises(urllib.error.HTTPError):
+            _urlopen_with_backoff(
+                req,
+                timeout=5,
+                fail_fast_pred=lambda exc, body: "hard quota" in body,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+        mock_urlopen.reset_mock()
+        mock_urlopen.side_effect = urllib.error.URLError("unknown host configuration")
+        with self.assertRaises(urllib.error.URLError):
+            _urlopen_with_backoff(req, timeout=5, sleep_fn=sleeps.append)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+
+class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir_obj = tempfile.TemporaryDirectory()
+        self.temp_dir = Path(self.temp_dir_obj.name)
+        (self.temp_dir / "agystack-runtime.json").write_text("{}", encoding="utf-8")
+
+    def tearDown(self):
+        self.temp_dir_obj.cleanup()
+
+    def test_per_task_partner_only_updates_vertex_location_and_enables_vertex(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        manifest_path = self.temp_dir / "manifest_partner.json"
+        manifest_path.write_text(
+            json.dumps([
+                {"type": "agent", "brief": "claude task", "model": "claude-3-7-sonnet"},
+                {"type": "command", "command": "pytest -q"},
+            ]),
+            encoding="utf-8",
+        )
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--model",
+                "gemini-3.8-flash",
+                "--region",
+                "us-central1",
+                "--project",
+                "test-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        payload = json.loads(res.stdout)
+        env_vars = payload["env_vars"]
+        self.assertEqual(env_vars.get("USE_VERTEX_AI"), "1")
+        self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "us-central1")
+        self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
+        self.assertNotIn("GEMINI_API_KEY", env_vars)
+
+        res_global_reg = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--model",
+                "gemini-3.8-flash",
+                "--region",
+                "global",
+                "--project",
+                "test-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        payload_global = json.loads(res_global_reg.stdout)
+        self.assertEqual(payload_global["env_vars"].get("VERTEXAI_LOCATION"), "us-east5")
+        self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", payload_global["env_vars"])
+
+    def test_per_task_deepseek_only_updates_vertex_location_to_global(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        manifest_path = self.temp_dir / "manifest_deepseek.json"
+        manifest_path.write_text(
+            json.dumps([{"type": "agent", "brief": "ds task", "model": "deepseek-v4.1-flash"}]),
+            encoding="utf-8",
+        )
+
+        for top_model in ("claude-3-7-sonnet", "gemini-1.5-flash"):
+            with self.subTest(top_model=top_model):
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(dispatch_script),
+                        "--dry-run",
+                        "--model",
+                        top_model,
+                        "--region",
+                        "us-central1",
+                        "--project",
+                        "test-proj",
+                        "--manifest",
+                        str(manifest_path),
+                        "--repo",
+                        "https://github.com/test/repo.git",
+                    ],
+                    cwd=str(self.temp_dir),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+                )
+                payload = json.loads(res.stdout)
+                env_vars = payload["env_vars"]
+                self.assertEqual(env_vars.get("USE_VERTEX_AI"), "1")
+                self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "global")
+                self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
+
+    def test_explicit_vertex_location_preserved_with_per_task_models(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        manifest_path = self.temp_dir / "manifest_explicit.json"
+        manifest_path.write_text(
+            json.dumps([{"type": "agent", "brief": "claude task", "model": "claude-3-7-sonnet"}]),
+            encoding="utf-8",
+        )
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--model",
+                "gemini-3.8-flash",
+                "--region",
+                "us-central1",
+                "--vertex-location",
+                "europe-west1",
+                "--project",
+                "test-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["env_vars"].get("VERTEXAI_LOCATION"), "europe-west1")
+        self.assertEqual(payload["env_vars"].get("VERTEXAI_LOCATION_EXPLICIT"), "1")
+
+        # Also verify runtime_cfg["vertex_location"] is preserved when not passed on CLI
+        (self.temp_dir / "agystack-runtime.json").write_text(
+            json.dumps({"vertex_location": "asia-southeast1"}),
+            encoding="utf-8",
+        )
+        res_cfg = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--model",
+                "gemini-3.8-flash",
+                "--region",
+                "us-central1",
+                "--project",
+                "test-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        payload_cfg = json.loads(res_cfg.stdout)
+        self.assertEqual(payload_cfg["env_vars"].get("VERTEXAI_LOCATION"), "asia-southeast1")
+        self.assertEqual(payload_cfg["env_vars"].get("VERTEXAI_LOCATION_EXPLICIT"), "1")
+
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_probes_distinct_per_task_partner_and_deepseek_models(self, mock_subproc, mock_urlopen):
+        def fake_run(cmd, *args, **kwargs):
+            m = MagicMock(returncode=0)
+            m.stdout = "token-xyz\n" if "print-access-token" in cmd else "HEAD\n"
+            return m
+
+        mock_subproc.side_effect = fake_run
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.headers = {}
+        mock_urlopen.return_value = ok_resp
+
+        # 1. Top-level Gemini + per-task Claude partner + per-task DeepSeek (with duplicate Claude)
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=False,
+            gemini_api_key="AIzaPaidKey",
+            project="my-gcp-project",
+            region="us-central1",
+            model="gemini-3.8-flash",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+            tasks=[
+                {"type": "agent", "brief": "t0", "model": "claude-3-7-sonnet"},
+                {"type": "agent", "brief": "t1", "model": "deepseek-v4.1-flash"},
+                {"type": "agent", "brief": "t2", "model": "claude-3-7-sonnet"},
+            ],
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 3)
+        probed_urls = [c.args[0].full_url for c in mock_urlopen.call_args_list]
+        self.assertEqual(
+            probed_urls,
+            [
+                "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict",
+                "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/deepseek-ai/models/deepseek-v4.1-flash-maas:generateContent",
+            ],
+        )
+
+        # 2. Unaccepted per-task partner model raises RuntimeError during preflight
+        mock_urlopen.reset_mock()
+        http_404 = urllib.error.HTTPError(
+            url=probed_urls[1],
+            code=404,
+            msg="Not Found",
+            hdrs={},
+            fp=io.BytesIO(b'{"error": {"code": 404, "message": "Publisher model not found"}}'),
+        )
+        mock_urlopen.side_effect = [ok_resp, http_404]
+
+        with self.assertRaises(RuntimeError) as ctx:
+            run_preflight(
+                repo_url="https://github.com/test/repo.git",
+                gh_token="gh-token",
+                use_vertex=False,
+                gemini_api_key="AIzaPaidKey",
+                project="my-gcp-project",
+                region="us-central1",
+                model="gemini-3.8-flash",
+                dry_run=False,
+                gcs_bucket="test-bucket",
+                tasks=[{"type": "agent", "brief": "t0", "model": "claude-3-7-sonnet"}],
+            )
+        self.assertIn("claude-3-7-sonnet", str(ctx.exception))
+        self.assertIn("Model Garden", str(ctx.exception))
+
+        # 3. Top-level regional partner + per-task DeepSeek (non-explicit) probes DeepSeek against global
+        mock_urlopen.reset_mock()
+        mock_urlopen.side_effect = None
+        mock_urlopen.return_value = ok_resp
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=True,
+            gemini_api_key="",
+            project="my-gcp-project",
+            region="us-central1",
+            model="claude-3-7-sonnet",
+            vertex_location="us-central1",
+            explicit_vertex_location=False,
+            dry_run=False,
+            gcs_bucket="test-bucket",
+            tasks=[{"type": "agent", "brief": "t0", "model": "deepseek-v4.1-flash"}],
+        )
+        self.assertEqual(mock_urlopen.call_count, 2)
+        probed_urls_regional_top = [c.args[0].full_url for c in mock_urlopen.call_args_list]
+        self.assertEqual(
+            probed_urls_regional_top,
+            [
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict",
+                "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/deepseek-ai/models/deepseek-v4.1-flash-maas:generateContent",
+            ],
+        )
+
+        # 4. Explicit vertex_location probes both top-level and per-task DeepSeek at explicit location
+        mock_urlopen.reset_mock()
+        mock_urlopen.side_effect = None
+        mock_urlopen.return_value = ok_resp
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=True,
+            gemini_api_key="",
+            project="my-gcp-project",
+            region="us-central1",
+            model="claude-3-7-sonnet",
+            vertex_location="us-central1",
+            explicit_vertex_location=True,
+            dry_run=False,
+            gcs_bucket="test-bucket",
+            tasks=[{"type": "agent", "brief": "t0", "model": "deepseek-v4.1-flash"}],
+        )
+        self.assertEqual(mock_urlopen.call_count, 2)
+        probed_urls_explicit = [c.args[0].full_url for c in mock_urlopen.call_args_list]
+        self.assertEqual(
+            probed_urls_explicit,
+            [
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict",
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/publishers/deepseek-ai/models/deepseek-v4.1-flash-maas:generateContent",
+            ],
+        )
+
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_deduplicates_single_model_manifest_to_one_probe(self, mock_subproc, mock_urlopen):
+        def fake_run(cmd, *args, **kwargs):
+            m = MagicMock(returncode=0)
+            m.stdout = "token-xyz\n" if "print-access-token" in cmd else "HEAD\n"
+            return m
+
+        mock_subproc.side_effect = fake_run
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.headers = {}
+        mock_urlopen.return_value = ok_resp
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=True,
+            gemini_api_key="",
+            project="my-gcp-project",
+            region="us-central1",
+            model="gemini-3.8-flash",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+            tasks=[
+                {"type": "agent", "brief": "t0"},
+                {"type": "agent", "brief": "t1", "model": "gemini-3.8-flash"},
+                {"type": "agent", "brief": "t2", "model": "flash"},
+            ],
+        )
+        mock_urlopen.assert_called_once()
+
+    def test_worker_mixed_manifest_resolves_location_per_task_model(self):
+        # 1. Partner task with VERTEXAI_LOCATION="global" falls back to GCP_REGION or us-east5
+        mock_anthropic = MagicMock()
+        mock_claude_client = MagicMock()
+        mock_block = MagicMock()
+        mock_block.text = "Done.\n[STATUS: PASS]"
+        mock_claude_client.messages.create.return_value = MagicMock(content=[mock_block])
+        mock_anthropic.AnthropicVertex.return_value = mock_claude_client
+
+        with patch.dict(sys.modules, {"anthropic": mock_anthropic}):
+            with patch.dict(
+                os.environ,
+                {"VERTEXAI_LOCATION": "global", "GCP_REGION": "europe-west1", "REGION": ""},
+                clear=False,
+            ):
+                st, _ = execute_task(
+                    task_item={"model": "claude-3-7-sonnet"},
+                    task_brief="Claude task",
+                    repo_dir=self.temp_dir,
+                    model_override="gemini-3.8-flash",
+                    api_key="",
+                    use_vertex=True,
+                    project="my-proj",
+                    location="global",
+                )
+                self.assertEqual(st, "PASS")
+                mock_anthropic.AnthropicVertex.assert_called_with(
+                    project_id="my-proj",
+                    region="europe-west1",
+                )
+
+            mock_anthropic.AnthropicVertex.reset_mock()
+            with patch.dict(
+                os.environ,
+                {"VERTEXAI_LOCATION": "global", "GCP_REGION": "", "REGION": ""},
+                clear=False,
+            ):
+                st2, _ = execute_task(
+                    task_item={"model": "claude-3-7-sonnet"},
+                    task_brief="Claude task",
+                    repo_dir=self.temp_dir,
+                    model_override="gemini-3.8-flash",
+                    api_key="",
+                    use_vertex=True,
+                    project="my-proj",
+                    location="global",
+                )
+                self.assertEqual(st2, "PASS")
+                mock_anthropic.AnthropicVertex.assert_called_with(
+                    project_id="my-proj",
+                    region="us-east5",
+                )
+
+        # 2. DeepSeek task with regional VERTEXAI_LOCATION="us-east5" forces "global" when non-explicit,
+        # and honors explicit location when VERTEXAI_LOCATION_EXPLICIT="1".
+        mock_genai = MagicMock()
+        mock_ds_client = MagicMock()
+        mock_ds_resp = MagicMock()
+        mock_ds_resp.text = "DeepSeek done.\n[STATUS: PASS]"
+        mock_ds_resp.function_calls = []
+        mock_ds_resp.candidates = []
+        mock_ds_client.models.generate_content.return_value = mock_ds_resp
+        mock_genai.Client.return_value = mock_ds_client
+
+        with patch.dict(sys.modules, {"google.genai": mock_genai}), patch.dict(
+            os.environ,
+            {"VERTEXAI_LOCATION": "us-east5"},
+            clear=False,
+        ):
+            st_ds, _ = execute_task(
+                task_item={"model": "deepseek-v4.1-flash"},
+                task_brief="DeepSeek task",
+                repo_dir=self.temp_dir,
+                model_override="claude-3-7-sonnet",
+                api_key="",
+                use_vertex=True,
+                project="my-proj",
+                location="us-east5",
+            )
+            self.assertEqual(st_ds, "PASS")
+            mock_genai.Client.assert_called_once()
+            self.assertEqual(mock_genai.Client.call_args[1].get("location"), "global")
+            self.assertEqual(os.environ.get("VERTEXAI_LOCATION"), "us-east5")
+
+        mock_genai.Client.reset_mock()
+        with patch.dict(sys.modules, {"google.genai": mock_genai}), patch.dict(
+            os.environ,
+            {"VERTEXAI_LOCATION": "us-east5", "VERTEXAI_LOCATION_EXPLICIT": "1"},
+            clear=False,
+        ):
+            st_ds_exp, _ = execute_task(
+                task_item={"model": "deepseek-v4.1-flash"},
+                task_brief="DeepSeek explicit task",
+                repo_dir=self.temp_dir,
+                model_override="claude-3-7-sonnet",
+                api_key="",
+                use_vertex=True,
+                project="my-proj",
+                location="us-east5",
+            )
+            self.assertEqual(st_ds_exp, "PASS")
+            mock_genai.Client.assert_called_once()
+            self.assertEqual(mock_genai.Client.call_args[1].get("location"), "us-east5")
+            self.assertEqual(os.environ.get("VERTEXAI_LOCATION"), "us-east5")
+
+        # 3. Gemini 4 task with regional VERTEXAI_LOCATION="us-east5" uses "global" when non-explicit,
+        # and honors explicit location when VERTEXAI_LOCATION_EXPLICIT="1".
+        mock_ag = MagicMock()
+        mock_config = MagicMock()
+        mock_ag.LocalAgentConfig = mock_config
+        mock_ag.CapabilitiesConfig = MagicMock()
+        mock_ag.policy.allow_all = MagicMock()
+        mock_agent_instance = MagicMock()
+        mock_ag_resp = MagicMock()
+        mock_ag_resp.text = AsyncMock(return_value="Gemini done\n[STATUS: PASS]")
+        mock_agent_instance.chat = AsyncMock(return_value=mock_ag_resp)
+        mock_agent_cm = MagicMock()
+        mock_agent_cm.__aenter__ = AsyncMock(return_value=mock_agent_instance)
+        mock_agent_cm.__aexit__ = AsyncMock(return_value=None)
+        mock_ag.Agent = MagicMock(return_value=mock_agent_cm)
+
+        with patch.dict(sys.modules, {"google": MagicMock(), "google.antigravity": mock_ag}), patch.dict(
+            os.environ,
+            {"VERTEXAI_LOCATION": "us-east5"},
+            clear=False,
+        ):
+            st_gem, _ = execute_task(
+                task_item={"model": "gemini-4-hydrogen"},
+                task_brief="Gemini 4 task",
+                repo_dir=self.temp_dir,
+                model_override="claude-3-7-sonnet",
+                api_key="",
+                use_vertex=True,
+                project="my-proj",
+                location="us-east5",
+            )
+            self.assertEqual(st_gem, "PASS")
+            mock_config.assert_called_once()
+            self.assertEqual(mock_config.call_args[1].get("location"), "global")
+
+        mock_config.reset_mock()
+        with patch.dict(sys.modules, {"google": MagicMock(), "google.antigravity": mock_ag}), patch.dict(
+            os.environ,
+            {"VERTEXAI_LOCATION": "us-east5", "VERTEXAI_LOCATION_EXPLICIT": "1"},
+            clear=False,
+        ):
+            st_gem_exp, _ = execute_task(
+                task_item={"model": "gemini-4-hydrogen"},
+                task_brief="Gemini 4 explicit task",
+                repo_dir=self.temp_dir,
+                model_override="claude-3-7-sonnet",
+                api_key="",
+                use_vertex=True,
+                project="my-proj",
+                location="us-east5",
+            )
+            self.assertEqual(st_gem_exp, "PASS")
+            mock_config.assert_called_once()
+            self.assertEqual(mock_config.call_args[1].get("location"), "us-east5")
+
+    def test_mixed_manifest_dry_run_forwards_gcp_region_for_partner_fallback(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        manifest_path = self.temp_dir / "manifest_mixed.json"
+        manifest_path.write_text(
+            json.dumps([
+                {"type": "agent", "brief": "gemini task"},
+                {"type": "agent", "brief": "claude task", "model": "claude-3-7-sonnet"},
+            ]),
+            encoding="utf-8",
+        )
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--model",
+                "gemini-3.8-flash",
+                "--region",
+                "europe-west1",
+                "--project",
+                "test-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        payload = json.loads(res.stdout)
+        env_vars = payload["env_vars"]
+        self.assertEqual(env_vars.get("USE_VERTEX_AI"), "1")
+        self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "global")
+        self.assertEqual(env_vars.get("GCP_REGION"), "europe-west1")
+        self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
+
+    def test_main_preflight_auto_partner_location_still_probes_top_gemini_on_global(self):
+        import cloud_dispatch
+
+        manifest_path = self.temp_dir / "manifest_partner_only.json"
+        manifest_path.write_text(
+            json.dumps([{"type": "agent", "brief": "claude task", "model": "claude-3-7-sonnet"}]),
+            encoding="utf-8",
+        )
+
+        def fake_run(cmd, *args, **kwargs):
+            m = MagicMock(returncode=0)
+            m.stdout = "token-xyz\n" if "print-access-token" in cmd else "HEAD\n"
+            return m
+
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.headers = {}
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.temp_dir)
+            with patch("cloud_dispatch.subprocess.run", side_effect=fake_run), patch(
+                "cloud_dispatch.urllib.request.urlopen", return_value=ok_resp
+            ) as mock_urlopen, patch.dict(
+                os.environ, {"GH_TOKEN": "gh-token", "GEMINI_API_KEY": "AIzaPaidKey"}, clear=False
+            ), patch.object(
+                sys,
+                "argv",
+                [
+                    "cloud_dispatch.py",
+                    "--preflight",
+                    "--model",
+                    "gemini-3.8-flash",
+                    "--region",
+                    "us-central1",
+                    "--project",
+                    "my-proj",
+                    "--gcs-bucket",
+                    "test-bucket",
+                    "--repo",
+                    "https://github.com/test/repo.git",
+                    "--manifest",
+                    str(manifest_path),
+                ],
+            ):
+                cloud_dispatch.main()
+        finally:
+            os.chdir(orig_cwd)
+
+        self.assertEqual(mock_urlopen.call_count, 2)
+        probed_urls = [c.args[0].full_url for c in mock_urlopen.call_args_list]
+        self.assertEqual(
+            probed_urls,
+            [
+                "https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict",
+            ],
+        )
+
+    def test_preflight_and_worker_vertex_location_parity_matrix(self):
+        import cloud_dispatch
+
+        model_families = (
+            "claude-3-7-sonnet",
+            "deepseek-v4.1-flash",
+            "gemini-4-neon",
+            "gemini-2.0-flash",
+        )
+        explicit_modes = (
+            (None, "europe-west1"),
+            (None, "global"),
+            ("us-central1", "europe-west1"),
+            ("global", "europe-west1"),
+        )
+
+        def expected_for(model_name: str, explicit_loc: str, region_name: str, resolved_vloc: str) -> str:
+            non_global_reg = region_name if region_name != "global" else ""
+            if model_name == "claude-3-7-sonnet":
+                if explicit_loc and explicit_loc != "global":
+                    return explicit_loc
+                if not explicit_loc and resolved_vloc and resolved_vloc != "global":
+                    return resolved_vloc
+                return non_global_reg or "us-east5"
+            if model_name in ("deepseek-v4.1-flash", "gemini-4-neon"):
+                return explicit_loc if explicit_loc else "global"
+            if explicit_loc:
+                return explicit_loc
+            if resolved_vloc and resolved_vloc != "global":
+                return resolved_vloc
+            return non_global_reg or "us-central1"
+
+        def assert_probe_url_matches(spec: dict, expected_loc: str) -> None:
+            expected_host = (
+                "https://aiplatform.googleapis.com/"
+                if expected_loc == "global"
+                else f"https://{expected_loc}-aiplatform.googleapis.com/"
+            )
+            self.assertTrue(spec["probe_url"].startswith(expected_host), spec["probe_url"])
+            self.assertIn(f"/locations/{expected_loc}/", spec["probe_url"])
+
+        def run_dry_dispatch(top_model: str, manifest_tasks, region_name: str, explicit_loc):
+            manifest_path = self.temp_dir / "matrix_manifest.json"
+            manifest_path.write_text(json.dumps(manifest_tasks), encoding="utf-8")
+            argv = [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--vertex",
+                "--model",
+                top_model,
+                "--region",
+                region_name,
+                "--project",
+                "matrix-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ]
+            if explicit_loc is not None:
+                argv.extend(["--vertex-location", explicit_loc])
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(self.temp_dir)
+                with patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "gh-tok", "GEMINI_API_KEY": ""},
+                    clear=False,
+                ), patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO) as out:
+                    cloud_dispatch.main()
+                    return json.loads(out.getvalue())["env_vars"]
+            finally:
+                os.chdir(orig_cwd)
+
+        def run_worker_capture_location(task_model: str, top_model: str, env_vars: dict) -> str:
+            mock_anthropic = MagicMock()
+            mock_claude_client = MagicMock()
+            mock_block = MagicMock()
+            mock_block.text = "Done.\n[STATUS: PASS]"
+            mock_claude_client.messages.create.return_value = MagicMock(content=[mock_block])
+            mock_anthropic.AnthropicVertex.return_value = mock_claude_client
+
+            mock_genai = MagicMock()
+            mock_ds_client = MagicMock()
+            mock_ds_resp = MagicMock()
+            mock_ds_resp.text = "DeepSeek done.\n[STATUS: PASS]"
+            mock_ds_resp.function_calls = []
+            mock_ds_resp.candidates = []
+            mock_ds_client.models.generate_content.return_value = mock_ds_resp
+            mock_genai.Client.return_value = mock_ds_client
+
+            mock_ag = MagicMock()
+            mock_config = MagicMock()
+            mock_ag.LocalAgentConfig = mock_config
+            mock_ag.CapabilitiesConfig = MagicMock()
+            mock_ag.policy.allow_all = MagicMock()
+            mock_agent_instance = MagicMock()
+            mock_ag_resp = MagicMock()
+            mock_ag_resp.text = AsyncMock(return_value="Gemini done\n[STATUS: PASS]")
+            mock_agent_instance.chat = AsyncMock(return_value=mock_ag_resp)
+            mock_agent_cm = MagicMock()
+            mock_agent_cm.__aenter__ = AsyncMock(return_value=mock_agent_instance)
+            mock_agent_cm.__aexit__ = AsyncMock(return_value=None)
+            mock_ag.Agent = MagicMock(return_value=mock_agent_cm)
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("VERTEXAI_LOCATION", "VERTEXAI_LOCATION_EXPLICIT", "GCP_REGION", "REGION")
+            }
+            for k in ("VERTEXAI_LOCATION", "VERTEXAI_LOCATION_EXPLICIT", "GCP_REGION", "REGION"):
+                if k in env_vars:
+                    clean_env[k] = env_vars[k]
+
+            modules_patch = {
+                "anthropic": mock_anthropic,
+                "google": MagicMock(),
+                "google.genai": mock_genai,
+                "google.antigravity": mock_ag,
+            }
+            worker_loc = (
+                clean_env.get("VERTEXAI_LOCATION")
+                or clean_env.get("GCP_REGION")
+                or clean_env.get("REGION")
+            )
+            with patch.dict(sys.modules, modules_patch), patch.dict(os.environ, clean_env, clear=True):
+                st, _ = execute_task(
+                    task_item={"model": task_model} if task_model else {"brief": "default"},
+                    task_brief="Matrix parity task",
+                    repo_dir=self.temp_dir,
+                    model_override=top_model,
+                    api_key="",
+                    use_vertex=True,
+                    project="matrix-proj",
+                    location=worker_loc,
+                )
+                self.assertEqual(st, "PASS")
+
+            resolved = cloud_worker.resolve_worker_model(raw_model=top_model, task_item={"model": task_model})
+            if cloud_worker.is_deepseek_model(resolved):
+                return mock_genai.Client.call_args[1]["location"]
+            if cloud_worker.is_partner_model(resolved):
+                return mock_anthropic.AnthropicVertex.call_args[1]["region"]
+            return mock_config.call_args[1]["location"]
+
+        mixed_tasks = [{"type": "agent", "brief": f"t-{m}", "model": m} for m in model_families]
+
+        for explicit_loc, region_name in explicit_modes:
+            for target_model in model_families:
+                # A. Top-level model in a mixed manifest
+                with self.subTest(
+                    scope="top_level",
+                    explicit_loc=explicit_loc,
+                    region=region_name,
+                    model=target_model,
+                ):
+                    top_manifest = [{"type": "agent", "brief": "default-top"}] + [
+                        {"type": "agent", "brief": f"t-{m}", "model": m}
+                        for m in model_families
+                        if m != target_model
+                    ]
+                    env_vars = run_dry_dispatch(target_model, top_manifest, region_name, explicit_loc)
+                    expected_loc = expected_for(
+                        target_model, explicit_loc or "", region_name, env_vars["VERTEXAI_LOCATION"]
+                    )
+                    spec = _build_vertex_probe_spec(
+                        probe_model=target_model,
+                        project="matrix-proj",
+                        region=region_name,
+                        vertex_location=env_vars["VERTEXAI_LOCATION"],
+                        is_top_model=True,
+                        explicit_vertex_location=(explicit_loc is not None),
+                    )
+                    worker_loc = run_worker_capture_location(target_model, target_model, env_vars)
+                    self.assertEqual(spec["target_loc"], expected_loc)
+                    self.assertEqual(worker_loc, spec["target_loc"])
+                    assert_probe_url_matches(spec, expected_loc)
+
+                # B. Per-task model in mixed manifests across different top-level models
+                for top_model in ("gemini-4-neon", "claude-3-7-sonnet", "gemini-2.0-flash"):
+                    with self.subTest(
+                        scope="per_task",
+                        explicit_loc=explicit_loc,
+                        region=region_name,
+                        top_model=top_model,
+                        task_model=target_model,
+                    ):
+                        env_vars = run_dry_dispatch(top_model, mixed_tasks, region_name, explicit_loc)
+                        expected_loc = expected_for(
+                            target_model, explicit_loc or "", region_name, env_vars["VERTEXAI_LOCATION"]
+                        )
+                        spec = _build_vertex_probe_spec(
+                            probe_model=target_model,
+                            project="matrix-proj",
+                            region=region_name,
+                            vertex_location=env_vars["VERTEXAI_LOCATION"],
+                            is_top_model=False,
+                            explicit_vertex_location=(explicit_loc is not None),
+                        )
+                        worker_loc = run_worker_capture_location(target_model, top_model, env_vars)
+                        self.assertEqual(spec["target_loc"], expected_loc)
+                        self.assertEqual(worker_loc, spec["target_loc"])
+                        assert_probe_url_matches(spec, expected_loc)
+
+        # C. Consensus-global manifest with top-level gemini-2.0-flash (Finding 2 regression guard)
+        for explicit_loc, expected_20_loc in ((None, "europe-west1"), ("global", "global")):
+            with self.subTest(scope="consensus_global_top_20", explicit_loc=explicit_loc):
+                env_vars = run_dry_dispatch(
+                    "gemini-2.0-flash",
+                    [{"type": "agent", "brief": "g4", "model": "gemini-4-neon"}],
+                    "europe-west1",
+                    explicit_loc,
+                )
+                self.assertEqual(env_vars["VERTEXAI_LOCATION"], "global")
+                spec = _build_vertex_probe_spec(
+                    probe_model="gemini-2.0-flash",
+                    project="matrix-proj",
+                    region="europe-west1",
+                    vertex_location=env_vars["VERTEXAI_LOCATION"],
+                    is_top_model=True,
+                    explicit_vertex_location=(explicit_loc is not None),
+                )
+                worker_loc = run_worker_capture_location("gemini-2.0-flash", "gemini-2.0-flash", env_vars)
+                self.assertEqual(spec["target_loc"], expected_20_loc)
+                self.assertEqual(worker_loc, expected_20_loc)
+
+        # D. Explicit regional vertex_location on gemini-3.8-flash preserves 404 regional probe & worker parity
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="token-xyz\n")), patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.HTTPError(
+                url="https://us-central1-aiplatform.googleapis.com",
+                code=404,
+                msg="Not Found",
+                hdrs={},
+                fp=io.BytesIO(b'{"error": {"code": 404, "message": "Not found"}}'),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_404:
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=True,
+                    gemini_api_key="",
+                    project="my-proj",
+                    region="us-central1",
+                    model="gemini-3.8-flash",
+                    vertex_location="us-central1",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                )
+            self.assertIn("us-central1", str(ctx_404.exception))
+            self.assertIn("404 Not Found", str(ctx_404.exception))
+
+    def test_preflight_rejects_per_task_tier3_dedicated_model(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            run_preflight(
+                repo_url="https://github.com/test/repo.git",
+                gh_token="gh-token",
+                use_vertex=True,
+                gemini_api_key="",
+                project="my-proj",
+                region="us-central1",
+                model="gemini-4-hydrogen",
+                dry_run=False,
+                gcs_bucket="test-bucket",
+                tasks=[{"type": "agent", "brief": "bad", "model": "glm-5-3-flash"}],
+            )
+        self.assertIn("glm-5-3-flash", str(ctx.exception))
+        self.assertIn("Tier 3", str(ctx.exception))
 
 
 if __name__ == "__main__":
