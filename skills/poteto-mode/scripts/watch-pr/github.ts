@@ -8,11 +8,14 @@ export const PR_COMMIT_STATUS_QUERY =
 export const PR_CHECK_ROLLUP_QUERY =
   "\nquery PrCheckRollup($owner: String!, $repo: String!, $pr: Int!, $after: String) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $pr) {\n      commits(last: 1) {\n        nodes {\n          commit {\n            statusCheckRollup {\n              contexts(first: 100, after: $after) {\n                pageInfo {\n                  hasNextPage\n                  endCursor\n                }\n                nodes {\n                  __typename\n                  ... on CheckRun {\n                    name\n                    status\n                    conclusion\n                    detailsUrl\n                  }\n                  ... on StatusContext {\n                    context\n                    state\n                    targetUrl\n                  }\n                }\n              }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n";
 
-interface CommandResult {
+export interface CommandResult {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
 }
+export type GhRunner = (
+  argv: readonly [string, ...string[]]
+) => Promise<CommandResult>;
 export class WatcherQueryError extends Error {
   readonly failure: T.QueryFailure;
   constructor(failure: T.QueryFailure) {
@@ -59,8 +62,11 @@ function parseJson(text: string, label: string): unknown {
     });
   }
 }
-async function runJson(argv: readonly [string, ...string[]]): Promise<unknown> {
-  const result = await run(argv);
+async function runJson(
+  argv: readonly [string, ...string[]],
+  runner: GhRunner = run
+): Promise<unknown> {
+  const result = await runner(argv);
   if (result.code !== 0)
     throw new WatcherQueryError({
       kind: "command-exit",
@@ -268,6 +274,41 @@ function gateOr(
       }
     : { ...details, kind, reportedState };
 }
+type CheckDetailsFields = {
+  readonly name: string;
+  readonly description: string;
+  readonly link: string;
+  readonly workflow: string;
+};
+function mapCheckRunState(
+  statusValue: unknown,
+  conclusionValue: unknown,
+  details: CheckDetailsFields
+): T.Check {
+  const status =
+    typeof statusValue === "string" ? statusValue.toUpperCase() : "";
+  const conclusion =
+    typeof conclusionValue === "string" ? conclusionValue.toUpperCase() : "";
+  if (status !== "COMPLETED") return gateOr("pending", details, "PENDING");
+  if (conclusion === "SUCCESS")
+    return { ...details, kind: "passed", reportedState: "SUCCESS" };
+  if (conclusion === "NEUTRAL" || conclusion === "SKIPPED")
+    return { ...details, kind: "skipped", reportedState: conclusion };
+  if (conclusion === "ACTION_REQUIRED")
+    return gateOr("failed", details, conclusion);
+  return { ...details, kind: "failed", reportedState: "FAILURE" };
+}
+function mapStatusState(
+  stateValue: unknown,
+  details: CheckDetailsFields
+): T.Check {
+  const state = typeof stateValue === "string" ? stateValue.toUpperCase() : "";
+  if (state === "PENDING" || state === "EXPECTED")
+    return gateOr("pending", details, "PENDING");
+  return state === "SUCCESS"
+    ? { ...details, kind: "passed", reportedState: state }
+    : { ...details, kind: "failed", reportedState: state || "FAILURE" };
+}
 export function mapRollupNode(value: unknown): T.Check | null {
   const object = record(value, "rollup node");
   const typename = object.__typename;
@@ -278,30 +319,9 @@ export function mapRollupNode(value: unknown): T.Check | null {
   );
   const link =
     typeof object.targetUrl === "string" ? object.targetUrl : details.link;
-  if (typename === "CheckRun") {
-    const status =
-      typeof object.status === "string" ? object.status.toUpperCase() : "";
-    const conclusion =
-      typeof object.conclusion === "string"
-        ? object.conclusion.toUpperCase()
-        : "";
-    if (status !== "COMPLETED")
-      return gateOr("pending", { ...details, link }, "PENDING");
-    if (conclusion === "SUCCESS")
-      return { ...details, link, kind: "passed", reportedState: "SUCCESS" };
-    if (conclusion === "NEUTRAL" || conclusion === "SKIPPED")
-      return { ...details, link, kind: "skipped", reportedState: conclusion };
-    if (conclusion === "ACTION_REQUIRED")
-      return gateOr("failed", { ...details, link }, conclusion);
-    return { ...details, link, kind: "failed", reportedState: "FAILURE" };
-  }
-  const state =
-    typeof object.state === "string" ? object.state.toUpperCase() : "";
-  if (state === "PENDING" || state === "EXPECTED")
-    return gateOr("pending", { ...details, link }, "PENDING");
-  return state === "SUCCESS"
-    ? { ...details, link, kind: "passed", reportedState: state }
-    : { ...details, link, kind: "failed", reportedState: state || "FAILURE" };
+  return typename === "CheckRun"
+    ? mapCheckRunState(object.status, object.conclusion, { ...details, link })
+    : mapStatusState(object.state, { ...details, link });
 }
 function parseComment(value: unknown): T.ReviewComment {
   const object = record(value, "review comment");
@@ -331,10 +351,11 @@ function isBugbot(comment: T.ReviewComment | null): boolean {
   const body = comment.body.toLowerCase();
   return (
     author.includes("bugbot") ||
-    (author === "cursor" &&
+    ((author === "cursor" || author === "cursor[bot]") &&
       [
         "bugbot",
         "cursor_automation_id",
+        "run_id:",
         "agentic security review",
         "description start",
         "severity",
@@ -454,16 +475,764 @@ function graphqlArgs(
   ];
 }
 
+const MAX_REST_PAGES = 100;
+const GRAPHQL_REJECTION_RE =
+  /resource not accessible|forbidden|403|401|unauthorized|insufficient|scope|permission|blocked|denied|graphql|statuscheckrollup|reviewthreads|cannot query field|doesn't exist/i;
+const ZERO_ISSUE_COUNT = "(?:no|zero|0)";
+const POSITIVE_ISSUE_COUNT = "[1-9]\\d*";
+const BOT_ISSUE_NOUN =
+  "(?:potential\\s+|new\\s+|security\\s+|actionable\\s+)?(?:bugs?|issues?|findings?|vulnerabilities|threads?)";
+const CLEAN_BOT_SUMMARY_RE = new RegExp(
+  `\\b(?:${ZERO_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}\\s+found|(?:found|reported)\\s+${ZERO_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}|did(?:n't|\\s+not)\\s+find\\s+any\\s+${BOT_ISSUE_NOUN})\\b`,
+  "i"
+);
+const POSITIVE_BUGBOT_FINDING_COUNT_RE = new RegExp(
+  `\\b(?:(?:found|reported)\\s+${POSITIVE_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}|${POSITIVE_ISSUE_COUNT}\\s+${BOT_ISSUE_NOUN}\\s+found|left\\s+${POSITIVE_ISSUE_COUNT}\\s+(?:inline\\s+)?comments?)\\b`,
+  "i"
+);
+const INFORMATIONAL_BOT_SUMMARY_RE = /<!--\s*CURSOR_SUMMARY\s*-->/i;
+const STRICT_BUGBOT_FINDING_MARKER_RE =
+  /RUN_ID:|CURSOR_AUTOMATION_ID:|BUGBOT_BUG_ID:|<!--\s*DESCRIPTION START\s*-->/i;
+const BUGBOT_FINDING_MARKER_RE =
+  /RUN_ID:|CURSOR_AUTOMATION_ID:|BUGBOT_BUG_ID:|<!--\s*DESCRIPTION START\s*-->|\bseverity\b|agentic security review/i;
+const BUGBOT_HEADER_LINE_RE =
+  /^(?:stale\s+bugbot\s+comment\s+from\s+a\s+previous\s+run\.?|cursor\s+bugbot\s+(?:has\s+)?reviewed\s+(?:your\s+changes|this\s+(?:commit|pr|pull\s+request))(?:\s+for\s+commit\s+[0-9a-f]{7,40})?(?:\s+(?:using|with)\s+(?:[a-z0-9_-]+\s+){1,3}effort)?(?:\s+and\s+(?:found\s+\d+\s+(?:potential\s+|new\s+|security\s+|actionable\s+)?(?:bugs?|issues?|findings?|vulnerabilities)|left\s+\d+\s+(?:inline\s+)?comments?))?\.?)$/i;
+
+function hasGraphqlErrors(
+  value: unknown
+): value is { readonly errors: readonly [unknown, ...unknown[]] } {
+  return isRecord(value) && Array.isArray(value.errors) && value.errors.length > 0;
+}
+function graphqlError(
+  errors: readonly [unknown, ...unknown[]]
+): WatcherQueryError {
+  const first = errors[0];
+  const detail =
+    isRecord(first) && typeof first.message === "string" && first.message
+      ? first.message
+      : raw(errors);
+  return new WatcherQueryError({
+    kind: "command-exit",
+    retryable: true,
+    code: 1,
+    detail,
+  });
+}
+function isGraphqlRejection(
+  error: unknown,
+  scope: "rollup" | "threads"
+): boolean {
+  if (!(error instanceof WatcherQueryError)) return false;
+  if (error.failure.kind === "command-exit")
+    return GRAPHQL_REJECTION_RE.test(error.failure.detail);
+  if (error.failure.kind === "missing-key") {
+    if (scope === "rollup") return true;
+    return !/reviewThreads\.pageInfo|review thread\.|review comment\./.test(
+      error.failure.detail
+    );
+  }
+  return false;
+}
+function prCacheKey(context: T.PrContext): string {
+  return `${context.owner}/${context.repo}#${context.number}`;
+}
+function extractActionsRunId(url: string): string | null {
+  const match = /\/actions\/runs\/(\d+)(?=[/?#]|$)/.exec(url);
+  return match?.[1] ?? null;
+}
+function nullableOptionalString(value: unknown, path: string): string | null {
+  return value === null || value === undefined ? null : string(value, path);
+}
+function nullableOptionalInt(value: unknown, path: string): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  return missing(path, value);
+}
+function parseRestAuthorLogin(value: unknown, path: string): string | null {
+  if (value === null || value === undefined) return null;
+  const user = record(value, path);
+  return nullableOptionalString(user.login, `${path}.login`);
+}
+function mapRestCheckRun(object: Record<string, unknown>, index: number): T.Check {
+  const app = isRecord(object.app) ? object.app : null;
+  const workflow =
+    app && typeof app.name === "string" && app.name
+      ? app.name
+      : app && typeof app.slug === "string"
+        ? app.slug
+        : "";
+  const link =
+    typeof object.details_url === "string" && object.details_url
+      ? object.details_url
+      : typeof object.html_url === "string"
+        ? object.html_url
+        : "";
+  const description =
+    isRecord(object.output) && typeof object.output.title === "string"
+      ? object.output.title
+      : "";
+  return mapCheckRunState(object.status, object.conclusion, {
+    name: string(object.name, `check_runs[${index}].name`),
+    description,
+    link,
+    workflow,
+  });
+}
+interface ParsedWorkflowRun {
+  readonly key: string;
+  readonly id: number | null;
+  readonly runNumber: number;
+  readonly runAttempt: number;
+  readonly name: string;
+  readonly htmlUrl: string;
+  readonly checkSuiteId: number | null;
+  readonly status: unknown;
+  readonly conclusion: unknown;
+  readonly index: number;
+}
+function parseWorkflowRun(value: unknown, index: number): ParsedWorkflowRun {
+  const object = record(value, `workflow_runs[${index}]`);
+  const name = string(object.name, `workflow_runs[${index}].name`);
+  const workflowId = nullableOptionalInt(
+    object.workflow_id,
+    `workflow_runs[${index}].workflow_id`
+  );
+  const path = nullableOptionalString(
+    object.path,
+    `workflow_runs[${index}].path`
+  );
+  const key =
+    workflowId !== null
+      ? `id:${workflowId}`
+      : path !== null && path.length > 0
+        ? `path:${path}`
+        : `name:${name.trim().toLowerCase()}`;
+  return {
+    key,
+    id: nullableOptionalInt(object.id, `workflow_runs[${index}].id`),
+    runNumber:
+      nullableOptionalInt(
+        object.run_number,
+        `workflow_runs[${index}].run_number`
+      ) ?? 0,
+    runAttempt:
+      nullableOptionalInt(
+        object.run_attempt,
+        `workflow_runs[${index}].run_attempt`
+      ) ?? 0,
+    name,
+    htmlUrl: typeof object.html_url === "string" ? object.html_url : "",
+    checkSuiteId: nullableOptionalInt(
+      object.check_suite_id,
+      `workflow_runs[${index}].check_suite_id`
+    ),
+    status: object.status,
+    conclusion: object.conclusion,
+    index,
+  };
+}
+function isNewerWorkflowRun(
+  candidate: ParsedWorkflowRun,
+  current: ParsedWorkflowRun
+): boolean {
+  if (candidate.runNumber !== current.runNumber)
+    return candidate.runNumber > current.runNumber;
+  if (candidate.runAttempt !== current.runAttempt)
+    return candidate.runAttempt > current.runAttempt;
+  const candidateId = candidate.id ?? 0;
+  const currentId = current.id ?? 0;
+  if (candidateId !== currentId) return candidateId > currentId;
+  return candidate.index > current.index;
+}
+interface CheckRunCoverage {
+  readonly suiteIds: ReadonlySet<number>;
+  readonly actionRunIds: ReadonlySet<string>;
+}
+function isWorkflowRunCovered(
+  run: ParsedWorkflowRun,
+  coverage: CheckRunCoverage
+): boolean {
+  if (run.checkSuiteId !== null && coverage.suiteIds.has(run.checkSuiteId))
+    return true;
+  if (run.id !== null && coverage.actionRunIds.has(String(run.id)))
+    return true;
+  return false;
+}
+function mapRestCommitStatus(value: unknown, index: number): T.Check {
+  const object = record(value, `statuses[${index}]`);
+  return mapStatusState(object.state, {
+    name: string(object.context, `statuses[${index}].context`),
+    description:
+      typeof object.description === "string" ? object.description : "",
+    link: typeof object.target_url === "string" ? object.target_url : "",
+    workflow: "",
+  });
+}
+type NonNullRollupState = Exclude<T.RollupState, null>;
+const ROLLUP_PRECEDENCE: Record<NonNullRollupState, number> = {
+  SUCCESS: 1,
+  EXPECTED: 2,
+  PENDING: 3,
+  ERROR: 4,
+  FAILURE: 5,
+};
+function parseRestCombinedStatusState(
+  value: unknown,
+  path: string
+): NonNullRollupState | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") return missing(path, value);
+  return enumValue(value.toUpperCase(), ROLLUP_STATES, path);
+}
+function mergeCombinedStatusState(
+  current: NonNullRollupState | null,
+  next: NonNullRollupState | null
+): NonNullRollupState | null {
+  if (next === null) return current;
+  if (current === null) return next;
+  return ROLLUP_PRECEDENCE[next] > ROLLUP_PRECEDENCE[current] ? next : current;
+}
+function aggregateRollupState(
+  checks: readonly T.Check[],
+  combinedStatusState: T.RollupState = null,
+  hasCommitStatuses = false
+): T.RollupState {
+  const failed = checks.filter(
+    (check): check is T.FailedCheck => check.kind === "failed"
+  );
+  if (failed.length > 0) {
+    if (failed.some((check) => check.reportedState === "FAILURE"))
+      return "FAILURE";
+    if (failed.some((check) => check.reportedState === "ERROR"))
+      return "ERROR";
+    return "FAILURE";
+  }
+  if (combinedStatusState === "FAILURE" || combinedStatusState === "ERROR")
+    return combinedStatusState;
+  if (
+    checks.some(
+      (check) =>
+        check.kind === "pending" ||
+        (check.kind === "code-review-gate" && check.reportedState === "PENDING")
+    ) ||
+    (hasCommitStatuses &&
+      (combinedStatusState === "PENDING" || combinedStatusState === "EXPECTED"))
+  )
+    return "PENDING";
+  if (checks.length > 0) return "SUCCESS";
+  return hasCommitStatuses || combinedStatusState === "SUCCESS"
+    ? combinedStatusState
+    : null;
+}
+
+function stripBugbotReviewBoilerplate(body: string): string {
+  return body
+    .replace(
+      /<!--\s*BUGBOT_FIX_ALL\s*-->[\s\S]*?<!--\s*\/BUGBOT_FIX_ALL\s*-->/gi,
+      ""
+    )
+    .replace(
+      /<!--\s*BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_BEGIN\s*-->[\s\S]*?<!--\s*\/BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_END\s*-->/gi,
+      ""
+    )
+    .replace(
+      /<sup>\s*(?:Reviewed\s+by|Bugbot\s+Autofix)\b[\s\S]*?<\/sup>/gi,
+      ""
+    )
+    .replace(/<!--\s*\/?BUGBOT_[A-Z0-9_]+\s*-->/gi, "");
+}
+
+function isBugbotSummaryHeaderOnly(body: string): boolean {
+  const lines = stripBugbotReviewBoilerplate(body)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return (
+    lines.length > 0 && lines.every((line) => BUGBOT_HEADER_LINE_RE.test(line))
+  );
+}
+
+function isNonBlockingBugbotSummary(
+  body: string,
+  coveredByInline: boolean
+): boolean {
+  if (STRICT_BUGBOT_FINDING_MARKER_RE.test(body)) return false;
+  if (INFORMATIONAL_BOT_SUMMARY_RE.test(body)) return true;
+  if (BUGBOT_FINDING_MARKER_RE.test(body)) return false;
+  if (POSITIVE_BUGBOT_FINDING_COUNT_RE.test(body))
+    return coveredByInline && isBugbotSummaryHeaderOnly(body);
+  if (CLEAN_BOT_SUMMARY_RE.test(body)) return true;
+  return coveredByInline && isBugbotSummaryHeaderOnly(body);
+}
+
+function extractReviewedCommitSha(body: string): string | null {
+  const match = /\bfor\s+commit\s+([0-9a-f]{7,40})\b/i.exec(body);
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
+function hasMatchingCommitId(
+  commitIds: ReadonlySet<string>,
+  candidate: string
+): boolean {
+  for (const commitId of commitIds) {
+    const normalized = commitId.toLowerCase();
+    if (normalized === candidate) return true;
+    if (
+      normalized.length >= 7 &&
+      candidate.length >= 7 &&
+      (normalized.startsWith(candidate) || candidate.startsWith(normalized))
+    )
+      return true;
+  }
+  return false;
+}
+
+interface RestInlineComment {
+  readonly id: number;
+  readonly pullRequestReviewId: number | null;
+  readonly commitId: string | null;
+  readonly originalCommitId: string | null;
+  readonly comment: T.ReviewComment;
+}
+interface RestDecisiveReview {
+  readonly id: number;
+  readonly state: "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED";
+  readonly body: string;
+  readonly submittedAt: string;
+  readonly comment: T.ReviewComment;
+}
+interface RestRollupSnapshot {
+  readonly checks: readonly T.Check[];
+  readonly combinedStatusState: T.RollupState;
+  readonly hasCommitStatuses: boolean;
+}
+
 export class GhGitHubReader implements T.GitHubReader {
+  private readonly runner: GhRunner;
+  private readonly headShaCache = new Map<string, string>();
+
+  constructor(runner: GhRunner = run) {
+    this.runner = runner;
+  }
+
+  private runJson(argv: readonly [string, ...string[]]): Promise<unknown> {
+    return runJson(argv, this.runner);
+  }
+
+  private async resolveHeadSha(context: T.PrContext): Promise<string> {
+    const key = prCacheKey(context);
+    const cached = this.headShaCache.get(key);
+    if (cached !== undefined) return cached;
+    const pr = await this.runJson([
+      "gh",
+      "api",
+      `repos/${context.owner}/${context.repo}/pulls/${context.number}`,
+    ]);
+    const sha = string(at(pr, ["head", "sha"]), "pull.head.sha");
+    this.headShaCache.set(key, sha);
+    return sha;
+  }
+
+  private async restListWrapped(
+    basePath: string,
+    key: string
+  ): Promise<readonly unknown[]> {
+    const items: unknown[] = [];
+    for (let page = 1; page <= MAX_REST_PAGES; page += 1) {
+      const separator = basePath.includes("?") ? "&" : "?";
+      const url = `${basePath}${separator}per_page=100&page=${page}`;
+      const pageItems = list(
+        at(await this.runJson(["gh", "api", url]), [key]),
+        key
+      );
+      items.push(...pageItems);
+      if (pageItems.length < 100) break;
+    }
+    return items;
+  }
+
+  private async restRollupSnapshot(
+    context: T.PrContext
+  ): Promise<RestRollupSnapshot> {
+    const sha = await this.resolveHeadSha(context);
+    const rawCheckRuns = await this.restListWrapped(
+      `repos/${context.owner}/${context.repo}/commits/${sha}/check-runs`,
+      "check_runs"
+    );
+    const rawWorkflowRuns = await this.restListWrapped(
+      `repos/${context.owner}/${context.repo}/actions/runs?head_sha=${sha}`,
+      "workflow_runs"
+    );
+    const seenCheckRunIds = new Set<number>();
+    const suiteIds = new Set<number>();
+    const actionRunIds = new Set<string>();
+    const checks: T.Check[] = [];
+    for (let index = 0; index < rawCheckRuns.length; index += 1) {
+      const object = record(rawCheckRuns[index], `check_runs[${index}]`);
+      const id = nullableOptionalInt(object.id, `check_runs[${index}].id`);
+      if (id !== null) {
+        if (seenCheckRunIds.has(id)) continue;
+        seenCheckRunIds.add(id);
+      }
+      if (
+        isRecord(object.check_suite) &&
+        typeof object.check_suite.id === "number" &&
+        Number.isInteger(object.check_suite.id)
+      )
+        suiteIds.add(object.check_suite.id);
+      for (const field of [object.details_url, object.html_url]) {
+        if (typeof field !== "string" || !field) continue;
+        const runId = extractActionsRunId(field);
+        if (runId !== null) actionRunIds.add(runId);
+      }
+      checks.push(mapRestCheckRun(object, index));
+    }
+    const latestWorkflowRuns = new Map<string, ParsedWorkflowRun>();
+    for (let index = 0; index < rawWorkflowRuns.length; index += 1) {
+      const parsed = parseWorkflowRun(rawWorkflowRuns[index], index);
+      const current = latestWorkflowRuns.get(parsed.key);
+      if (current === undefined || isNewerWorkflowRun(parsed, current))
+        latestWorkflowRuns.set(parsed.key, parsed);
+    }
+    const coverage: CheckRunCoverage = {
+      suiteIds,
+      actionRunIds,
+    };
+    for (const run of latestWorkflowRuns.values()) {
+      if (!isWorkflowRunCovered(run, coverage)) {
+        checks.push(
+          mapCheckRunState(run.status, run.conclusion, {
+            name: run.name,
+            description: "",
+            link: run.htmlUrl,
+            workflow: run.name,
+          })
+        );
+      }
+    }
+    let combinedStatusState: NonNullRollupState | null = null;
+    let hasCommitStatuses = false;
+    let statusIndex = 0;
+    for (let page = 1; page <= MAX_REST_PAGES; page += 1) {
+      const url =
+        page === 1
+          ? `repos/${context.owner}/${context.repo}/commits/${sha}/status?per_page=100`
+          : `repos/${context.owner}/${context.repo}/commits/${sha}/status?per_page=100&page=${page}`;
+      const statusDoc = record(
+        await this.runJson(["gh", "api", url]),
+        "status"
+      );
+      combinedStatusState = mergeCombinedStatusState(
+        combinedStatusState,
+        parseRestCombinedStatusState(statusDoc.state, "status.state")
+      );
+      const statuses = list(statusDoc.statuses, "status.statuses");
+      if (statuses.length > 0) hasCommitStatuses = true;
+      for (const item of statuses) {
+        checks.push(mapRestCommitStatus(item, statusIndex));
+        statusIndex += 1;
+      }
+      if (statuses.length < 100) break;
+    }
+    return { checks, combinedStatusState, hasCommitStatuses };
+  }
+
+  private async restListAll(basePath: string): Promise<readonly unknown[]> {
+    const items: unknown[] = [];
+    for (let page = 1; page <= MAX_REST_PAGES; page += 1) {
+      const url =
+        page === 1
+          ? `${basePath}?per_page=100`
+          : `${basePath}?per_page=100&page=${page}`;
+      const pageItems = list(
+        await this.runJson(["gh", "api", url]),
+        basePath
+      );
+      items.push(...pageItems);
+      if (pageItems.length < 100) break;
+    }
+    return items;
+  }
+
+  private async restReviewThreadPage(
+    context: T.PrContext
+  ): Promise<T.ReviewThreadPage> {
+    const sha = await this.resolveHeadSha(context);
+    const prefix = `repos/${context.owner}/${context.repo}`;
+    const [rawComments, rawReviews, rawIssueComments] = await Promise.all([
+      this.restListAll(`${prefix}/pulls/${context.number}/comments`),
+      this.restListAll(`${prefix}/pulls/${context.number}/reviews`),
+      this.restListAll(`${prefix}/issues/${context.number}/comments`),
+    ]);
+    const grouped = new Map<number, RestInlineComment[]>();
+    const inlineReviewIds = new Set<number>();
+    const inlineBugbotReviewIds = new Set<number>();
+    const inlineBugbotCommitIds = new Set<string>();
+    const inlineBugbotPassKeys = new Set<string>();
+    const seenPassKeys = new Set<string>();
+    for (let index = 0; index < rawComments.length; index += 1) {
+      const object = record(rawComments[index], `pull_comments[${index}]`);
+      const id = nullableOptionalInt(object.id, `pull_comments[${index}].id`);
+      if (id === null) missing(`pull_comments[${index}].id`, object.id);
+      const replyTo = nullableOptionalInt(
+        object.in_reply_to_id,
+        `pull_comments[${index}].in_reply_to_id`
+      );
+      const rootId = replyTo ?? id;
+      const pullRequestReviewId = nullableOptionalInt(
+        object.pull_request_review_id,
+        `pull_comments[${index}].pull_request_review_id`
+      );
+      if (pullRequestReviewId !== null)
+        inlineReviewIds.add(pullRequestReviewId);
+      const commitId = nullableOptionalString(
+        object.commit_id,
+        `pull_comments[${index}].commit_id`
+      );
+      const originalCommitId = nullableOptionalString(
+        object.original_commit_id,
+        `pull_comments[${index}].original_commit_id`
+      );
+      const line = nullableOptionalInt(
+        object.line,
+        `pull_comments[${index}].line`
+      );
+      const originalLine = nullableOptionalInt(
+        object.original_line,
+        `pull_comments[${index}].original_line`
+      );
+      const entry: RestInlineComment = {
+        id,
+        pullRequestReviewId,
+        commitId,
+        originalCommitId,
+        comment: {
+          authorLogin: parseRestAuthorLogin(
+            object.user,
+            `pull_comments[${index}].user`
+          ),
+          body: string(object.body, `pull_comments[${index}].body`),
+          path: nullableOptionalString(
+            object.path,
+            `pull_comments[${index}].path`
+          ),
+          line: line ?? originalLine,
+          createdAt: string(
+            object.created_at,
+            `pull_comments[${index}].created_at`
+          ),
+        },
+      };
+      const existing = grouped.get(rootId);
+      if (existing === undefined) grouped.set(rootId, [entry]);
+      else existing.push(entry);
+    }
+    const threads: T.RawReviewThread[] = [];
+    for (const [rootId, group] of grouped.entries()) {
+      group.sort((a, b) =>
+        a.comment.createdAt < b.comment.createdAt
+          ? -1
+          : a.comment.createdAt > b.comment.createdAt
+            ? 1
+            : a.id - b.id
+      );
+      const first = group[0];
+      const key = passKey(first.comment);
+      if (key !== null) seenPassKeys.add(key);
+      if (isBugbot(first.comment)) {
+        const inlineCommitId = first.commitId ?? first.originalCommitId;
+        if (inlineCommitId !== null && inlineCommitId.length > 0)
+          inlineBugbotCommitIds.add(inlineCommitId);
+        for (const item of group) {
+          if (item.pullRequestReviewId !== null && isBugbot(item.comment))
+            inlineBugbotReviewIds.add(item.pullRequestReviewId);
+        }
+        if (key !== null) inlineBugbotPassKeys.add(key);
+      }
+      threads.push({
+        id: `rest-thread:${rootId}`,
+        firstComment: first.comment,
+        resolved: false,
+      });
+    }
+    const decisiveReviews = new Map<string, RestDecisiveReview>();
+    const bugbotCommentReviews: {
+      readonly id: number;
+      readonly commitId: string;
+      readonly comment: T.ReviewComment;
+    }[] = [];
+    for (let index = 0; index < rawReviews.length; index += 1) {
+      const object = record(rawReviews[index], `reviews[${index}]`);
+      const id = nullableOptionalInt(object.id, `reviews[${index}].id`);
+      if (id === null) missing(`reviews[${index}].id`, object.id);
+      const commitId = nullableOptionalString(
+        object.commit_id,
+        `reviews[${index}].commit_id`
+      );
+      if (commitId !== sha) continue;
+      if (inlineBugbotReviewIds.has(id)) inlineBugbotCommitIds.add(commitId);
+      const state = string(object.state, `reviews[${index}].state`);
+      const body =
+        nullableOptionalString(object.body, `reviews[${index}].body`) ?? "";
+      const authorLogin = parseRestAuthorLogin(
+        object.user,
+        `reviews[${index}].user`
+      );
+      const createdAt =
+        nullableOptionalString(
+          object.submitted_at,
+          `reviews[${index}].submitted_at`
+        ) ?? "";
+      const comment: T.ReviewComment = {
+        authorLogin,
+        body:
+          body || (state === "CHANGES_REQUESTED" ? "Changes requested" : ""),
+        path: null,
+        line: null,
+        createdAt,
+      };
+      if (
+        state === "APPROVED" ||
+        state === "CHANGES_REQUESTED" ||
+        state === "DISMISSED"
+      ) {
+        const authorKey = authorLogin ?? `anonymous:${id}`;
+        const candidate: RestDecisiveReview = {
+          id,
+          state,
+          body,
+          submittedAt: createdAt,
+          comment,
+        };
+        const current = decisiveReviews.get(authorKey);
+        if (
+          current === undefined ||
+          candidate.submittedAt > current.submittedAt ||
+          (candidate.submittedAt === current.submittedAt &&
+            candidate.id > current.id)
+        ) {
+          decisiveReviews.set(authorKey, candidate);
+        }
+        continue;
+      }
+      if (
+        state !== "PENDING" &&
+        !inlineReviewIds.has(id) &&
+        body.trim().length > 0 &&
+        isBugbot(comment)
+      ) {
+        bugbotCommentReviews.push({ id, commitId, comment });
+      }
+    }
+    for (const review of decisiveReviews.values()) {
+      if (review.state !== "CHANGES_REQUESTED") continue;
+      if (inlineReviewIds.has(review.id) && !review.body.trim()) continue;
+      const key = passKey(review.comment);
+      if (key !== null) seenPassKeys.add(key);
+      threads.push({
+        id: `rest-review:${review.id}`,
+        firstComment: review.comment,
+        resolved: false,
+      });
+    }
+    for (const review of bugbotCommentReviews) {
+      const key = passKey(review.comment);
+      const coveredByInline =
+        inlineBugbotCommitIds.has(review.commitId) ||
+        (key !== null && inlineBugbotPassKeys.has(key));
+      if (isNonBlockingBugbotSummary(review.comment.body, coveredByInline))
+        continue;
+      if (key !== null) {
+        if (seenPassKeys.has(key)) continue;
+        seenPassKeys.add(key);
+      }
+      threads.push({
+        id: `rest-review:${review.id}`,
+        firstComment: review.comment,
+        resolved: false,
+      });
+    }
+    for (let index = 0; index < rawIssueComments.length; index += 1) {
+      const object = record(
+        rawIssueComments[index],
+        `issue_comments[${index}]`
+      );
+      const id = nullableOptionalInt(object.id, `issue_comments[${index}].id`);
+      if (id === null) missing(`issue_comments[${index}].id`, object.id);
+      const body = string(object.body, `issue_comments[${index}].body`);
+      const comment: T.ReviewComment = {
+        authorLogin: parseRestAuthorLogin(
+          object.user,
+          `issue_comments[${index}].user`
+        ),
+        body,
+        path: null,
+        line: null,
+        createdAt: string(
+          object.created_at,
+          `issue_comments[${index}].created_at`
+        ),
+      };
+      if (!isBugbot(comment)) continue;
+      const key = passKey(comment);
+      const mentionedCommit = extractReviewedCommitSha(body);
+      const coveredByInline =
+        (key !== null && inlineBugbotPassKeys.has(key)) ||
+        (mentionedCommit !== null &&
+          hasMatchingCommitId(inlineBugbotCommitIds, mentionedCommit));
+      if (isNonBlockingBugbotSummary(body, coveredByInline)) continue;
+      if (key !== null) {
+        if (seenPassKeys.has(key)) continue;
+        seenPassKeys.add(key);
+      }
+      threads.push({
+        id: `rest-issue-comment:${id}`,
+        firstComment: comment,
+        resolved: false,
+      });
+    }
+    return { threads, endCursor: null };
+  }
+
+  private async restCommitRollups(
+    context: T.PrContext
+  ): Promise<readonly T.CommitRollup[]> {
+    const rawCommits = list(
+      await this.runJson([
+        "gh",
+        "api",
+        `repos/${context.owner}/${context.repo}/pulls/${context.number}/commits?per_page=50`,
+      ]),
+      "pull.commits"
+    );
+    const oids = rawCommits.map((item, index) =>
+      string(at(item, ["sha"]), `pull.commits[${index}].sha`)
+    );
+    const headSha = await this.resolveHeadSha(context);
+    const snapshot = await this.restRollupSnapshot(context);
+    const headState = aggregateRollupState(
+      snapshot.checks,
+      snapshot.combinedStatusState,
+      snapshot.hasCommitStatuses
+    );
+    const rollups: T.CommitRollup[] = oids.map((oid) => ({
+      oid,
+      state: oid === headSha ? headState : null,
+    }));
+    if (!oids.includes(headSha))
+      rollups.push({ oid: headSha, state: headState });
+    return rollups;
+  }
+
   async originRepo(): Promise<T.Repository | null> {
-    const result = await run(["git", "remote", "get-url", "origin"]);
+    const result = await this.runner(["git", "remote", "get-url", "origin"]);
     return result.code === 0 ? parseRemote(result.stdout) : null;
   }
   async currentPr(pr: T.PrNumber | null): Promise<T.PrContext> {
     const argv: [string, ...string[]] = ["gh", "pr", "view"];
     if (pr !== null) argv.push(String(pr));
     argv.push("--json", "number,url");
-    const object = record(await runJson(argv), "current PR");
+    const object = record(await this.runJson(argv), "current PR");
     const parsed = parsePrUrl(string(object.url, "current PR.url"));
     return {
       ...parsed,
@@ -471,8 +1240,8 @@ export class GhGitHubReader implements T.GitHubReader {
     };
   }
   async pullRequest(context: T.PrContext): Promise<T.PullRequestFacts> {
-    return parsePullRequest(
-      await runJson([
+    const facts = parsePullRequest(
+      await this.runJson([
         "gh",
         "pr",
         "view",
@@ -484,11 +1253,14 @@ export class GhGitHubReader implements T.GitHubReader {
       ]),
       context
     );
+    if (facts.headRefOid !== null)
+      this.headShaCache.set(prCacheKey(context), facts.headRefOid);
+    return facts;
   }
   async openPullRequests(
     repository: T.Repository
   ): Promise<readonly T.OpenPullRequest[]> {
-    const value = await runJson([
+    const value = await this.runJson([
       "gh",
       "pr",
       "list",
@@ -520,7 +1292,7 @@ export class GhGitHubReader implements T.GitHubReader {
     });
   }
   async checksFastPath(context: T.PrContext): Promise<T.ChecksFastPath> {
-    const result = await run([
+    const result = await this.runner([
       "gh",
       "pr",
       "checks",
@@ -547,33 +1319,48 @@ export class GhGitHubReader implements T.GitHubReader {
   ): Promise<T.RollupPage> {
     const argv = graphqlArgs(PR_CHECK_ROLLUP_QUERY, context);
     if (after !== null) argv.push("-f", `after=${after}`);
-    const value = await runJson(argv);
-    const commits = list(
-      at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
-      "commits.nodes"
-    );
-    if (commits.length === 0) return { checks: [], endCursor: null };
-    const commit = record(
-      at(commits[commits.length - 1], ["commit"]),
-      "commit"
-    );
-    if (commit.statusCheckRollup === null)
-      return { checks: [], endCursor: null };
-    const contexts = record(
-      at(commit, ["statusCheckRollup", "contexts"]),
-      "contexts"
-    );
-    const checks = list(contexts.nodes, "contexts.nodes")
-      .map(mapRollupNode)
-      .filter((check): check is T.Check => check !== null);
-    const page = record(contexts.pageInfo, "contexts.pageInfo");
-    if (typeof page.hasNextPage !== "boolean")
-      missing("contexts.pageInfo.hasNextPage", page.hasNextPage);
-    const cursor = optionalString(
-      page.endCursor,
-      "contexts.pageInfo.endCursor"
-    );
-    return { checks, endCursor: page.hasNextPage && cursor ? cursor : null };
+    try {
+      const value = await this.runJson(argv);
+      if (hasGraphqlErrors(value)) {
+        if (after !== null) throw graphqlError(value.errors);
+      } else {
+        const commits = list(
+          at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
+          "commits.nodes"
+        );
+        if (commits.length === 0) return { checks: [], endCursor: null };
+        const commit = record(
+          at(commits[commits.length - 1], ["commit"]),
+          "commit"
+        );
+        if (commit.statusCheckRollup === null) {
+          if (after !== null) missing("commit.statusCheckRollup", null);
+        } else {
+          const contexts = record(
+            at(commit, ["statusCheckRollup", "contexts"]),
+            "contexts"
+          );
+          const checks = list(contexts.nodes, "contexts.nodes")
+            .map(mapRollupNode)
+            .filter((check): check is T.Check => check !== null);
+          const page = record(contexts.pageInfo, "contexts.pageInfo");
+          if (typeof page.hasNextPage !== "boolean")
+            missing("contexts.pageInfo.hasNextPage", page.hasNextPage);
+          const cursor = optionalString(
+            page.endCursor,
+            "contexts.pageInfo.endCursor"
+          );
+          return {
+            checks,
+            endCursor: page.hasNextPage && cursor ? cursor : null,
+          };
+        }
+      }
+    } catch (error) {
+      if (after !== null || !isGraphqlRejection(error, "rollup")) throw error;
+    }
+    const snapshot = await this.restRollupSnapshot(context);
+    return { checks: snapshot.checks, endCursor: null };
   }
   async reviewThreadPage(
     context: T.PrContext,
@@ -581,31 +1368,52 @@ export class GhGitHubReader implements T.GitHubReader {
   ): Promise<T.ReviewThreadPage> {
     const argv = graphqlArgs(REVIEW_THREADS_QUERY, context);
     if (after !== null) argv.push("-f", `after=${after}`);
-    return parseReviewThreadPage(await runJson(argv));
+    try {
+      const value = await this.runJson(argv);
+      if (hasGraphqlErrors(value)) {
+        if (after !== null) throw graphqlError(value.errors);
+      } else {
+        return parseReviewThreadPage(value);
+      }
+    } catch (error) {
+      if (after !== null || !isGraphqlRejection(error, "threads")) throw error;
+    }
+    return this.restReviewThreadPage(context);
   }
   async commitRollups(
     context: T.PrContext
   ): Promise<readonly T.CommitRollup[]> {
-    const value = await runJson(graphqlArgs(PR_COMMIT_STATUS_QUERY, context));
-    const commits = list(
-      at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
-      "commits.nodes"
-    );
-    return commits.map((item, index) => {
-      const commit = record(at(item, ["commit"]), `commits[${index}].commit`);
-      const rollup = commit.statusCheckRollup;
-      return {
-        oid: string(commit.oid, `commits[${index}].oid`),
-        state:
-          rollup === null
-            ? null
-            : nullableEnum(
-                at(rollup, ["state"]),
-                ROLLUP_STATES,
-                `commits[${index}].statusCheckRollup.state`
-              ),
-      };
-    });
+    try {
+      const value = await this.runJson(
+        graphqlArgs(PR_COMMIT_STATUS_QUERY, context)
+      );
+      if (!hasGraphqlErrors(value)) {
+        const commits = list(
+          at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
+          "commits.nodes"
+        );
+        const parsed = commits.map((item, index) => {
+          const commit = record(at(item, ["commit"]), `commits[${index}].commit`);
+          const rollup = commit.statusCheckRollup;
+          return {
+            oid: string(commit.oid, `commits[${index}].oid`),
+            state:
+              rollup === null
+                ? null
+                : nullableEnum(
+                    at(rollup, ["state"]),
+                    ROLLUP_STATES,
+                    `commits[${index}].statusCheckRollup.state`
+                  ),
+          };
+        });
+        if (!(parsed.length > 0 && parsed.every((commit) => commit.state === null)))
+          return parsed;
+      }
+    } catch (error) {
+      if (!isGraphqlRejection(error, "rollup")) throw error;
+    }
+    return this.restCommitRollups(context);
   }
 }
 
