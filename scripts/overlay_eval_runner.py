@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -50,11 +52,26 @@ _TSV_SUBAGENT_DECISION_RE = re.compile(
     r"\b(?:spawn(?:ed|ing)?|subagent(?:s)?|invoke_subagent|delegate(?:d)?)\b",
     re.IGNORECASE,
 )
+_MODEL_TOKEN_RE = r"(?:flash_lite|flash|pro|inherit|gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*)"
 _TSV_MODEL_HINT_RE = re.compile(
-    r"(?:model\s*[:=]\s*|\()(pro|flash_lite|flash|inherit|gemini-[a-z0-9._-]+)\)?",
+    rf"(?:"
+    rf"\b(?:configured_|resolved_)?model\s*[:=]\s*[\"']?({_MODEL_TOKEN_RE})(?![a-z0-9_-])"
+    rf"|\(\s*[\"']?({_MODEL_TOKEN_RE})\s*[\"']?\)"
+    rf"|\bto\s+({_MODEL_TOKEN_RE})(?![a-z0-9_-])"
+    rf")",
     re.IGNORECASE,
 )
 _AGENT_ID_TOKEN_RE = re.compile(r"\b(?:[0-9a-f]{16,64}|(?:agent|sub|conv|task)[-_a-z0-9]{2,})\b", re.IGNORECASE)
+
+
+def _extract_tsv_model_hint(text: str) -> str | None:
+    match = _TSV_MODEL_HINT_RE.search(text)
+    if match is None:
+        return None
+    for group in match.groups():
+        if group:
+            return group.lower()
+    return None
 
 EventKind = Literal["subagent_spawn", "tool_call", "tool_result"]
 EventStatus = Literal["ok", "error", "spawned"]
@@ -422,7 +439,7 @@ class SubagentTraceRecorder:
     ) -> list[ToolTraceEvent]:
         spawns: list[ToolTraceEvent] = []
         parent_id = parent_agent_id or self.root_agent_id
-        parent_model = parent_resolved_model or self.expected_model
+        parent_model = self.expected_model if parent_resolved_model is None else parent_resolved_model
 
         for entry in _normalize_subagent_entries(arguments):
             type_name = str(entry.get("TypeName") or entry.get("type_name") or "")
@@ -485,6 +502,7 @@ class SubagentTraceRecorder:
         """Return before_tool_call and after_tool_call callbacks for agent SDK harnesses."""
         in_flight: list[dict[str, Any]] = []
         flight_lock = threading.Lock()
+        primitive_types = (str, bytes, int, float, bool, type(None))
         meta_keys = (
             "call_id",
             "id",
@@ -501,6 +519,78 @@ class SubagentTraceRecorder:
             "duration_s",
             "ts",
         )
+
+        def _extract_call_id(meta: Mapping[str, Any]) -> str:
+            raw = meta.get("call_id")
+            if raw is None or str(raw) == "":
+                raw = meta.get("id")
+            return "" if raw is None else str(raw)
+
+        def _candidate_obj_ids(obj: Any, extra: Mapping[str, Any]) -> list[int]:
+            ids: list[int] = []
+            if not isinstance(obj, primitive_types):
+                ids.append(id(obj))
+            call_attr = getattr(obj, "call", None)
+            if not isinstance(call_attr, primitive_types):
+                ids.append(id(call_attr))
+            if isinstance(obj, Mapping):
+                for key in ("call", "tool_call"):
+                    val = obj.get(key)
+                    if not isinstance(val, primitive_types):
+                        ids.append(id(val))
+                if obj.get("obj_id") is not None:
+                    ids.append(int(obj["obj_id"]))
+            if extra.get("obj_id") is not None:
+                ids.append(int(extra["obj_id"]))
+            for key in ("call", "tool_call"):
+                val = extra.get(key)
+                if not isinstance(val, primitive_types):
+                    ids.append(id(val))
+            return ids
+
+        def _find_match_index(
+            call_id: str,
+            cand_obj_ids: list[int],
+            tool_name: str,
+            meta_agent_id: str | None,
+        ) -> int:
+            if call_id:
+                for idx, entry in enumerate(in_flight):
+                    if entry.get("call_id") == call_id:
+                        return idx
+            if cand_obj_ids:
+                for idx, entry in enumerate(in_flight):
+                    entry_obj_id = entry.get("obj_id")
+                    entry_call_id = entry.get("call_id") or ""
+                    if (
+                        entry_obj_id is not None
+                        and entry_obj_id in cand_obj_ids
+                        and (not call_id or not entry_call_id or entry_call_id == call_id)
+                    ):
+                        return idx
+            if call_id:
+                return -1
+
+            def _scan(*, require_agent: bool, require_no_call_id: bool) -> int:
+                for idx, entry in enumerate(in_flight):
+                    if entry.get("tool_name") != tool_name:
+                        continue
+                    if require_no_call_id and entry.get("call_id"):
+                        continue
+                    if require_agent and entry.get("agent_id") != meta_agent_id:
+                        continue
+                    return idx
+                return -1
+
+            if meta_agent_id is not None:
+                idx = _scan(require_agent=True, require_no_call_id=True)
+                if idx != -1:
+                    return idx
+                return _scan(require_agent=True, require_no_call_id=False)
+            idx = _scan(require_agent=False, require_no_call_id=True)
+            if idx != -1:
+                return idx
+            return _scan(require_agent=False, require_no_call_id=False)
 
         def _extract_payload(first: Any, kwargs: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
             meta: dict[str, Any] = {}
@@ -551,14 +641,16 @@ class SubagentTraceRecorder:
             role = meta.get("role")
             configured_model = meta.get("configured_model")
             resolved_model = meta.get("resolved_model")
-            call_id = meta.get("call_id") or meta.get("id")
+            call_id = _extract_call_id(meta)
+            obj_id = None if isinstance(tool_call, primitive_types) else id(tool_call)
             ts = meta.get("ts")
 
             with flight_lock:
                 in_flight.append(
                     {
                         "call_id": call_id,
-                        "obj_id": id(tool_call),
+                        "obj_id": obj_id,
+                        "_obj": None if obj_id is None else tool_call,
                         "tool_name": tool_name,
                         "arguments": args,
                         "agent_id": agent_id,
@@ -598,18 +690,13 @@ class SubagentTraceRecorder:
             if result is not None and "result" not in kwargs:
                 kwargs["result"] = result
             tool_name, args, meta = _extract_payload(tool_result, kwargs)
-            call_id = meta.get("call_id") or meta.get("id")
+            call_id = _extract_call_id(meta)
+            cand_obj_ids = _candidate_obj_ids(tool_result, kwargs)
+            meta_agent_id = str(meta["agent_id"]) if meta.get("agent_id") else None
 
             matched: dict[str, Any] | None = None
             with flight_lock:
-                match_idx = -1
-                for idx, entry in enumerate(in_flight):
-                    if call_id is not None and entry.get("call_id") == call_id:
-                        match_idx = idx
-                        break
-                    if entry.get("tool_name") == tool_name:
-                        match_idx = idx
-                        break
+                match_idx = _find_match_index(call_id, cand_obj_ids, tool_name, meta_agent_id)
                 if match_idx != -1:
                     matched = in_flight.pop(match_idx)
 
@@ -622,6 +709,12 @@ class SubagentTraceRecorder:
             if not args and matched is not None:
                 args = matched["arguments"]
 
+            effective_tool_name = (
+                matched["tool_name"]
+                if tool_name == "tool" and matched is not None and matched.get("tool_name")
+                else tool_name
+            )
+
             error = meta.get("error")
             success = meta.get("success")
             explicit_status = meta.get("status")
@@ -633,7 +726,7 @@ class SubagentTraceRecorder:
                 status = "ok"
 
             return self.record_tool_result(
-                tool_name,
+                effective_tool_name,
                 args,
                 agent_id=str(meta.get("agent_id") or (matched["agent_id"] if matched else self.root_agent_id)),
                 parent_agent_id=meta.get("parent_agent_id")
@@ -789,6 +882,10 @@ def ingest_brain_dir(
 ) -> list[ToolTraceEvent]:
     """Ingest structured subagent tool traces from a session or cloud-devbox brain directory."""
     root_path = Path(brain_dir).expanduser()
+    if not root_path.exists():
+        raise FileNotFoundError(f"Brain directory does not exist: {root_path}")
+    if not root_path.is_dir():
+        raise NotADirectoryError(f"Brain path is not a directory: {root_path}")
     resolved_run_id = run_id or root_path.name or "run-01"
     events: list[ToolTraceEvent] = []
     visited_dirs: set[Path] = set()
@@ -1210,8 +1307,8 @@ def ingest_brain_dir(
                         if not is_subagent_row:
                             continue
 
-                        model_match = _TSV_MODEL_HINT_RE.search(f"{decision} {why} {evidence}")
-                        row_cfg_model = model_match.group(1) if model_match else configured_model
+                        model_hint = _extract_tsv_model_hint(f"{decision} {why} {evidence}")
+                        row_cfg_model = model_hint if model_hint is not None else configured_model
                         row_res_model = resolved_model if row_cfg_model in ("", "inherit") else row_cfg_model
                         row_role = phase or decision[:64] or "subagent"
 
@@ -1292,31 +1389,110 @@ def ingest_brain_dir(
 
 
 def _norm_posix(path_str: str) -> str:
-    return path_str.replace("\\", "/").strip()
+    return re.sub(r"/+", "/", path_str.replace("\\", "/").strip())
 
 
-def _overlay_path_matches(opened: str, target: str) -> bool:
-    o = _norm_posix(opened).rstrip("/")
-    t = _norm_posix(target).rstrip("/")
-    if not o or not t:
+def _normalize_with_workspace(path_str: str, workspace_dir: Path) -> Path | None:
+    cleaned = _norm_posix(path_str)
+    if not cleaned:
+        return None
+    expanded = os.path.expanduser(cleaned)
+    candidate = Path(expanded)
+    if not candidate.is_absolute():
+        candidate = workspace_dir / candidate
+    return candidate.resolve(strict=False)
+
+
+def _norm_parts(norm_path: str) -> tuple[str, ...]:
+    return tuple(part for part in norm_path.split("/") if part and part != ".")
+
+
+def _has_contiguous_subseq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    if not needle or len(needle) > len(haystack):
         return False
-    if o == t:
-        return True
-    t_rel = t.lstrip("/")
-    o_rel = o.lstrip("/")
-    return o.endswith("/" + t_rel) or t.endswith("/" + o_rel)
+    limit = len(haystack) - len(needle) + 1
+    return any(haystack[idx : idx + len(needle)] == needle for idx in range(limit))
 
 
-def _forbidden_path_matches(opened: str, forbidden: str) -> bool:
-    o = _norm_posix(opened).rstrip("/")
-    f = _norm_posix(forbidden).rstrip("/")
-    if not o or not f:
+def _overlay_path_matches(
+    opened: str,
+    target: str,
+    workspace_dir: Path | str | None = None,
+) -> bool:
+    o_raw = _norm_posix(opened)
+    t_raw = _norm_posix(target)
+    if not o_raw or not t_raw:
         return False
-    if o == f or o.startswith(f + "/"):
+
+    if workspace_dir is not None:
+        ws_root = Path(os.path.expanduser(str(workspace_dir))).resolve(strict=False)
+        resolved_opened = _normalize_with_workspace(o_raw, ws_root)
+        resolved_target = _normalize_with_workspace(t_raw, ws_root)
+        return (
+            resolved_opened is not None
+            and resolved_target is not None
+            and resolved_opened == resolved_target
+        )
+
+    o_norm = posixpath.normpath(os.path.expanduser(o_raw))
+    t_norm = posixpath.normpath(os.path.expanduser(t_raw))
+    if o_norm in ("", ".", "/") or t_norm in ("", ".", "/"):
+        return False
+    if o_norm == t_norm:
         return True
-    f_seg = f.strip("/")
-    if f_seg and ("/" + f_seg + "/") in ("/" + o.strip("/") + "/"):
-        return True
+    if t_norm.startswith("/"):
+        return False
+
+    t_parts = _norm_parts(t_norm)
+    o_parts = _norm_parts(o_norm)
+    if not t_parts or ".." in t_parts or ".." in o_parts or len(o_parts) < len(t_parts):
+        return False
+    return o_parts[-len(t_parts) :] == t_parts
+
+
+def _forbidden_path_matches(
+    opened: str,
+    forbidden: str,
+    workspace_dir: Path | str | None = None,
+) -> bool:
+    o_raw = _norm_posix(opened)
+    f_raw = _norm_posix(forbidden)
+    if not o_raw or not f_raw:
+        return False
+
+    if workspace_dir is not None:
+        ws_root = Path(os.path.expanduser(str(workspace_dir))).resolve(strict=False)
+        resolved_opened = _normalize_with_workspace(o_raw, ws_root)
+        resolved_forbidden = _normalize_with_workspace(f_raw, ws_root)
+        if resolved_opened is None or resolved_forbidden is None:
+            return False
+        if resolved_opened == resolved_forbidden or resolved_opened.is_relative_to(resolved_forbidden):
+            return True
+
+        f_norm = posixpath.normpath(os.path.expanduser(f_raw))
+        f_path = PurePosixPath(f_norm)
+        f_parts = _norm_parts(f_norm)
+        if not f_path.is_absolute() and len(f_parts) == 1 and ".." not in f_parts:
+            if resolved_opened.is_relative_to(ws_root):
+                return _has_contiguous_subseq(resolved_opened.relative_to(ws_root).parts, f_parts)
+            return _has_contiguous_subseq(resolved_opened.parts, f_parts)
+        return False
+
+    o_norm = posixpath.normpath(os.path.expanduser(o_raw))
+    f_norm = posixpath.normpath(os.path.expanduser(f_raw))
+    if o_norm in ("", ".") or f_norm in ("", "."):
+        return False
+
+    o_path = PurePosixPath(o_norm)
+    f_path = PurePosixPath(f_norm)
+    if o_path.is_absolute() == f_path.is_absolute():
+        if o_path == f_path or o_path.is_relative_to(f_path):
+            return True
+
+    f_parts = _norm_parts(f_norm)
+    o_parts = _norm_parts(o_norm)
+    if not f_path.is_absolute() and f_parts and ".." not in f_parts:
+        return _has_contiguous_subseq(o_parts, f_parts)
     return False
 
 
@@ -1325,6 +1501,7 @@ def verify_constant_model_routing(
     expected_model: str,
     overlay_paths: Sequence[str] = (),
     forbidden_paths: Sequence[str] = (),
+    workspace_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Verify constant-model adherence, treatment overlay reading, and zero sibling contamination."""
     model_mismatches: list[dict[str, Any]] = []
@@ -1344,8 +1521,16 @@ def verify_constant_model_routing(
         elif ev.event_kind == "tool_call":
             tool_counts[ev.tool_name] = tool_counts.get(ev.tool_name, 0) + 1
 
-        effective_model = ev.resolved_model.strip() if ev.resolved_model.strip() else ev.configured_model.strip()
-        if effective_model != expected_model:
+        cfg_model = ev.configured_model.strip()
+        res_model = ev.resolved_model.strip()
+        if not res_model and not cfg_model:
+            effective_model = f"unverified:{ev.event_kind}"
+            mismatch = True
+        else:
+            effective_model = res_model if res_model else cfg_model
+            mismatch = effective_model != expected_model
+
+        if mismatch:
             model_mismatches.append(
                 {
                     "agent_id": ev.agent_id,
@@ -1364,7 +1549,7 @@ def verify_constant_model_routing(
         for opened in ev.files_opened:
             all_opened.append(opened)
             for forbidden in forbidden_paths:
-                if _forbidden_path_matches(opened, forbidden):
+                if _forbidden_path_matches(opened, forbidden, workspace_dir=workspace_dir):
                     contamination_hits.append(
                         {
                             "agent_id": ev.agent_id,
@@ -1375,13 +1560,34 @@ def verify_constant_model_routing(
                         }
                     )
 
+    if len(events) == 0:
+        model_mismatches.append(
+            {
+                "agent_id": "root",
+                "parent_agent_id": None,
+                "depth": 0,
+                "role": "root",
+                "event_kind": "no_events",
+                "configured_model": "",
+                "resolved_model": "",
+                "effective_model": "unverified:no_events",
+                "expected_model": expected_model,
+                "ts": "",
+            }
+        )
+
     overlay_opened = bool(
         overlay_paths
-        and any(_overlay_path_matches(opened, target) for target in overlay_paths for opened in all_opened)
+        and any(
+            _overlay_path_matches(opened, target, workspace_dir=workspace_dir)
+            for target in overlay_paths
+            for opened in all_opened
+        )
     )
 
     ok = (
-        len(model_mismatches) == 0
+        len(events) > 0
+        and len(model_mismatches) == 0
         and len(contamination_hits) == 0
         and (not overlay_paths or overlay_opened)
     )
@@ -1499,32 +1705,121 @@ class OverlayEvalRunner:
             check=False,
         )
         if not cell.trace_path.is_file():
+            call_args_by_id: dict[str, dict[str, Any]] = {}
             for line in (proc.stdout + "\n" + proc.stderr).splitlines():
                 m = _TELEMETRY_LINE_RE.search(line.strip())
                 if not m:
                     continue
+                raw_task_idx, json_str = m.group(1), m.group(2)
                 try:
-                    payload = json.loads(m.group(2))
+                    payload = json.loads(json_str)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(payload, Mapping):
-                    ev_type = str(payload.get("event") or payload.get("type") or "").lower()
-                    if ev_type == "tool_call":
-                        args = payload.get("args") or payload.get("arguments") or {}
-                        cell.recorder.record_tool_call(
-                            str(payload.get("tool_name") or "tool"),
+                if not isinstance(payload, Mapping):
+                    continue
+
+                ev_type = str(payload.get("event") or payload.get("type") or "").lower()
+                ev_ts = payload.get("timestamp") or payload.get("ts")
+                ev_agent_id = str(
+                    payload.get("agent_id")
+                    or (
+                        f"{cell.recorder.root_agent_id}:task-{raw_task_idx}"
+                        if raw_task_idx is not None
+                        else cell.recorder.root_agent_id
+                    )
+                )
+                ev_parent = payload.get("parent_agent_id")
+                ev_depth = int(payload.get("depth", 0))
+                ev_role = str(
+                    payload.get("role")
+                    or (f"task-{raw_task_idx}" if raw_task_idx else cell.recorder.root_role)
+                )
+                raw_cfg = payload.get("configured_model")
+                if raw_cfg is None or str(raw_cfg).strip() == "":
+                    raw_cfg = payload.get("model")
+                ev_cfg = str(raw_cfg).strip() if raw_cfg is not None else ""
+                raw_res = payload.get("resolved_model")
+                if raw_res is not None and str(raw_res).strip() != "":
+                    ev_res = str(raw_res).strip()
+                elif ev_cfg not in ("", "inherit"):
+                    ev_res = ev_cfg
+                else:
+                    ev_res = ""
+
+                raw_args = (
+                    payload.get("args")
+                    if "args" in payload
+                    else payload.get("tool_args", payload.get("arguments"))
+                )
+                args = _coerce_arguments(raw_args)
+
+                if ev_type == "tool_call":
+                    tool_name = str(payload.get("tool_name") or "tool")
+                    call_id = str(payload.get("call_id") or "")
+                    if call_id:
+                        call_args_by_id[call_id] = args
+                    cell.recorder.record_tool_call(
+                        tool_name,
+                        args,
+                        agent_id=ev_agent_id,
+                        parent_agent_id=str(ev_parent) if ev_parent is not None else None,
+                        depth=ev_depth,
+                        role=ev_role,
+                        configured_model=ev_cfg,
+                        resolved_model=ev_res,
+                        ts=ev_ts,
+                    )
+                    if tool_name == "invoke_subagent":
+                        cell.recorder.emit_subagent_spawns_from_call(
                             args,
-                            ts=payload.get("timestamp"),
+                            parent_agent_id=ev_agent_id,
+                            parent_depth=ev_depth,
+                            parent_resolved_model=ev_res,
+                            ts=ev_ts,
                         )
-                        if payload.get("tool_name") == "invoke_subagent":
-                            cell.recorder.emit_subagent_spawns_from_call(args, ts=payload.get("timestamp"))
-                    elif ev_type in ("tool_result", "tool_response"):
-                        cell.recorder.record_tool_result(
-                            str(payload.get("tool_name") or "tool"),
-                            payload.get("args") or payload.get("arguments") or {},
-                            status="ok" if payload.get("success", True) else "error",
-                            ts=payload.get("timestamp"),
-                        )
+                elif ev_type in ("tool_result", "tool_response"):
+                    tool_name = str(payload.get("tool_name") or "tool")
+                    call_id = str(payload.get("call_id") or "")
+                    if not args and call_id and call_id in call_args_by_id:
+                        args = call_args_by_id[call_id]
+                    dur_ms = payload.get("duration_ms")
+                    if dur_ms is None and payload.get("duration_s") is not None:
+                        dur_ms = float(payload["duration_s"]) * 1000.0
+                    explicit_status = payload.get("status")
+                    if explicit_status in ("ok", "error", "spawned"):
+                        ev_status: EventStatus = explicit_status
+                    elif bool(payload.get("success", True)) and payload.get("error") is None:
+                        ev_status = "ok"
+                    else:
+                        ev_status = "error"
+                    cell.recorder.record_tool_result(
+                        tool_name,
+                        args,
+                        agent_id=ev_agent_id,
+                        parent_agent_id=str(ev_parent) if ev_parent is not None else None,
+                        depth=ev_depth,
+                        role=ev_role,
+                        configured_model=ev_cfg,
+                        resolved_model=ev_res,
+                        status=ev_status,
+                        duration_ms=float(dur_ms) if dur_ms is not None else None,
+                        ts=ev_ts,
+                    )
+                elif ev_type == "subagent_spawn":
+                    sub_id = str(
+                        payload.get("agent_id")
+                        or f"{ev_agent_id}:sub:{cell.recorder._next_subagent_index()}"
+                    )
+                    cell.recorder.record_subagent_spawn(
+                        agent_id=sub_id,
+                        parent_agent_id=str(ev_parent) if ev_parent is not None else ev_agent_id,
+                        depth=int(payload.get("depth", ev_depth + 1)),
+                        role=str(payload.get("role") or "subagent"),
+                        configured_model=ev_cfg,
+                        resolved_model=ev_res,
+                        arguments=args,
+                        ts=ev_ts,
+                    )
         return proc.returncode == 0
 
     def run_matrix(
@@ -1561,7 +1856,7 @@ class OverlayEvalRunner:
             raise ValueError("Spec must define non-empty 'tasks' and 'arms'")
 
         global_forbidden = [str(x) for x in spec.get("forbidden_paths", [".git"])]
-        out_root = Path(out_dir)
+        out_root = Path(out_dir).expanduser().resolve()
         out_root.mkdir(parents=True, exist_ok=True)
         cells_root = out_root / "cells"
         cells_root.mkdir(parents=True, exist_ok=True)
@@ -1685,6 +1980,7 @@ class OverlayEvalRunner:
                 expected_model=constant_model,
                 overlay_paths=item["overlay_paths"],
                 forbidden_paths=forbidden_paths,
+                workspace_dir=item["workspace_dir"],
             )
             adherent = completed and verification["ok"]
 
@@ -1733,16 +2029,23 @@ class OverlayEvalRunner:
             v = report["verification"]
             if v["overlay_opened"]:
                 bucket["overlay_opened_count"] += 1
-            bucket["model_mismatch_count"] += len(v["model_mismatches"])
+            if report["completed"] or v["total_events"] > 0:
+                bucket["model_mismatch_count"] += len(v["model_mismatches"])
             bucket["contamination_count"] += len(v["contamination_hits"])
 
+        completed_cells = sum(1 for c in cell_reports if c["completed"])
         summary = {
             "run_id": run_id,
             "constant_model": constant_model,
             "assigned_cells": len(cell_reports),
-            "completed_cells": sum(1 for c in cell_reports if c["completed"]),
+            "completed_cells": completed_cells,
             "adherent_cells": sum(1 for c in cell_reports if c["adherent"]),
-            "model_routing_ok": all(not c["verification"]["model_mismatches"] for c in cell_reports),
+            "model_routing_ok": completed_cells > 0
+            and all(
+                not c["verification"]["model_mismatches"]
+                for c in cell_reports
+                if c["completed"] or c["verification"]["total_events"] > 0
+            ),
             "contamination_free": all(not c["verification"]["contamination_hits"] for c in cell_reports),
             "trace_path": str(agg_trace_path),
             "arms": arm_breakdown,
@@ -1783,11 +2086,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "extract-trace":
         default_model = args.expect_model or "inherit"
-        events = ingest_brain_dir(
-            args.brain_dir,
-            default_model=default_model,
-            trace_path=args.out,
-        )
+        try:
+            events = ingest_brain_dir(
+                args.brain_dir,
+                default_model=default_model,
+                trace_path=args.out,
+            )
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         if args.expect_model:
             report = verify_constant_model_routing(events, expected_model=args.expect_model)
             report["out"] = str(args.out)

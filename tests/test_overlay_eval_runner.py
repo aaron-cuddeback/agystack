@@ -697,3 +697,459 @@ def test_cli_run_and_extract_trace_end_to_end(tmp_path: Path) -> None:
     )
     assert mismatch_proc.returncode == 1
     assert json.loads(mismatch_proc.stdout)["ok"] is False
+
+
+def test_sdk_hooks_overlapping_same_tool_pairing(tmp_path: Path) -> None:
+    recorder = SubagentTraceRecorder(
+        trace_path=tmp_path / "overlap.jsonl",
+        run_id="run-overlap",
+        arm_label="arm-a",
+        trial_id=1,
+        expected_model="pro",
+    )
+    hooks = recorder.create_sdk_hooks()
+    before = hooks["before_tool_call"]
+    after = hooks["after_tool_call"]
+
+    before(
+        {
+            "id": "c1",
+            "name": "view_file",
+            "agent_id": "a1",
+            "resolved_model": "pro",
+            "args": {"AbsolutePath": "/ws/one.py"},
+        }
+    )
+    before(
+        {
+            "id": "c2",
+            "name": "view_file",
+            "agent_id": "a2",
+            "resolved_model": "flash",
+            "args": {"AbsolutePath": "/ws/two.py"},
+        }
+    )
+    res_c2 = after({"id": "c2", "name": "view_file", "output": "ok2"})
+    res_c1 = after({"id": "c1", "name": "view_file", "output": "ok1"})
+
+    assert res_c2.agent_id == "a2"
+    assert res_c2.resolved_model == "flash"
+    assert res_c2.files_opened == ["/ws/two.py"]
+    assert res_c2.arguments == {"AbsolutePath": "/ws/two.py"}
+    assert res_c1.agent_id == "a1"
+    assert res_c1.resolved_model == "pro"
+    assert res_c1.files_opened == ["/ws/one.py"]
+
+    tc1 = SimpleNamespace(name="read_file", agent_id="obj-1", args={"path": "/ws/first.py"})
+    tc2 = SimpleNamespace(name="read_file", agent_id="obj-2", args={"path": "/ws/second.py"})
+    before(tc1)
+    before(tc2)
+    res_tc2 = after(SimpleNamespace(call=tc2, output="ok2"))
+    res_tc1 = after(tc1, result="ok1")
+
+    assert res_tc2.agent_id == "obj-2"
+    assert res_tc2.files_opened == ["/ws/second.py"]
+    assert res_tc1.agent_id == "obj-1"
+    assert res_tc1.files_opened == ["/ws/first.py"]
+
+    before("view_file", agent_id="worker-1", args={"AbsolutePath": "/ws/w1.py"})
+    before("view_file", agent_id="worker-2", args={"AbsolutePath": "/ws/w2.py"})
+    res_w2 = after("view_file", agent_id="worker-2")
+    res_w1 = after("view_file", agent_id="worker-1")
+    assert res_w2.agent_id == "worker-2"
+    assert res_w2.files_opened == ["/ws/w2.py"]
+    assert res_w1.agent_id == "worker-1"
+    assert res_w1.files_opened == ["/ws/w1.py"]
+
+    before(
+        {
+            "id": "still-open",
+            "name": "view_file",
+            "agent_id": "a-open",
+            "args": {"AbsolutePath": "/ws/open.py"},
+        }
+    )
+    res_unknown = after({"id": "unknown-id", "name": "view_file", "output": "late"})
+    res_open = after({"id": "still-open", "name": "view_file", "output": "done"})
+    assert res_unknown.files_opened == []
+    assert res_open.agent_id == "a-open"
+    assert res_open.files_opened == ["/ws/open.py"]
+
+
+def test_verify_constant_model_routing_relative_and_dotdot_contamination(tmp_path: Path) -> None:
+    cells_dir = tmp_path / "cells"
+    ws_ctrl = cells_dir / "ctrl"
+    ws_sibling = cells_dir / "sibling-treat"
+    ws_ctrl.mkdir(parents=True)
+    ws_sibling.mkdir(parents=True)
+
+    def _ev(opened: list[str]) -> ToolTraceEvent:
+        return ToolTraceEvent(
+            ts="2026-12-10T22:00:00Z",
+            run_id="run-1",
+            arm_label="ctrl",
+            trial_id=1,
+            agent_id="root",
+            parent_agent_id=None,
+            depth=0,
+            role="root",
+            configured_model="pro",
+            resolved_model="pro",
+            event_kind="tool_call",
+            tool_name="view_file",
+            arguments={"AbsolutePath": opened[0]},
+            status="ok",
+            duration_ms=1.0,
+            files_opened=opened,
+        )
+
+    rel_escape = verify_constant_model_routing(
+        [_ev(["../sibling-treat/skills/notes/SKILL.md"])],
+        expected_model="pro",
+        forbidden_paths=(str(ws_sibling), ".git"),
+        workspace_dir=ws_ctrl,
+    )
+    assert rel_escape["ok"] is False
+    assert len(rel_escape["contamination_hits"]) == 1
+
+    abs_dotdot = verify_constant_model_routing(
+        [_ev([f"{ws_ctrl}/../sibling-treat/notes.md"])],
+        expected_model="pro",
+        forbidden_paths=(str(ws_sibling),),
+        workspace_dir=ws_ctrl,
+    )
+    assert abs_dotdot["ok"] is False
+    assert len(abs_dotdot["contamination_hits"]) == 1
+
+    git_dotdot = verify_constant_model_routing(
+        [_ev(["./sub/../.git/HEAD"])],
+        expected_model="pro",
+        forbidden_paths=(".git",),
+        workspace_dir=ws_ctrl,
+    )
+    assert git_dotdot["ok"] is False
+    assert len(git_dotdot["contamination_hits"]) == 1
+
+    prefix_neighbor = verify_constant_model_routing(
+        [_ev([str(cells_dir / "sibling-treat-other" / "README.md")])],
+        expected_model="pro",
+        forbidden_paths=(str(ws_sibling), ".git"),
+        workspace_dir=ws_ctrl,
+    )
+    assert prefix_neighbor["ok"] is True
+    assert prefix_neighbor["contamination_hits"] == []
+
+    standalone_rel = verify_constant_model_routing(
+        [_ev(["../sibling-treat/a.py"])],
+        expected_model="pro",
+        forbidden_paths=("../sibling-treat",),
+    )
+    assert standalone_rel["ok"] is False
+    assert len(standalone_rel["contamination_hits"]) == 1
+
+    standalone_escaped_back = verify_constant_model_routing(
+        [_ev(["/ws/skills/../README.md"])],
+        expected_model="pro",
+        forbidden_paths=("/ws/skills",),
+    )
+    assert standalone_escaped_back["ok"] is True
+    assert standalone_escaped_back["contamination_hits"] == []
+
+
+def test_verify_constant_model_routing_rejects_ambiguous_or_outside_overlay(tmp_path: Path) -> None:
+    ws = tmp_path / "cell-ws"
+    other_ws = tmp_path / "other-ws"
+    ws.mkdir()
+    other_ws.mkdir()
+
+    def _ev(opened: str) -> list[ToolTraceEvent]:
+        return [
+            ToolTraceEvent(
+                ts="2026-12-10T22:00:00Z",
+                run_id="run-1",
+                arm_label="treat",
+                trial_id=1,
+                agent_id="root",
+                parent_agent_id=None,
+                depth=0,
+                role="root",
+                configured_model="pro",
+                resolved_model="pro",
+                event_kind="tool_call",
+                tool_name="view_file",
+                arguments={"AbsolutePath": opened},
+                status="ok",
+                duration_ms=1.0,
+                files_opened=[opened],
+            )
+        ]
+
+    for bad_path in (
+        "SKILL.md",
+        "~/.gemini/skills/desk-notes/SKILL.md",
+        str(other_ws / "skills" / "desk-notes" / "SKILL.md"),
+        str(ws / "vendor" / "skills" / "desk-notes" / "SKILL.md"),
+    ):
+        report = verify_constant_model_routing(
+            _ev(bad_path),
+            expected_model="pro",
+            overlay_paths=("skills/desk-notes/SKILL.md",),
+            workspace_dir=ws,
+        )
+        assert report["overlay_opened"] is False, bad_path
+        assert report["ok"] is False, bad_path
+
+    for good_path in (
+        "skills/desk-notes/SKILL.md",
+        "./skills/sub/../desk-notes/SKILL.md",
+        str(ws / "skills" / "desk-notes" / "SKILL.md"),
+    ):
+        report = verify_constant_model_routing(
+            _ev(good_path),
+            expected_model="pro",
+            overlay_paths=("skills/desk-notes/SKILL.md",),
+            workspace_dir=ws,
+        )
+        assert report["overlay_opened"] is True, good_path
+        assert report["ok"] is True, good_path
+
+    for bad_standalone in ("SKILL.md", "my_skills/desk-notes/SKILL.md"):
+        report = verify_constant_model_routing(
+            _ev(bad_standalone),
+            expected_model="pro",
+            overlay_paths=("skills/desk-notes/SKILL.md",),
+        )
+        assert report["overlay_opened"] is False, bad_standalone
+        assert report["ok"] is False, bad_standalone
+
+
+def test_subprocess_telemetry_missing_or_wrong_model_fails_closed(tmp_path: Path) -> None:
+    empty_report = verify_constant_model_routing([], expected_model="pro")
+    assert empty_report["ok"] is False
+    assert empty_report["model_mismatches"][0]["effective_model"].startswith("unverified:")
+
+    unverified_spawn = ToolTraceEvent(
+        ts="2026-12-10T22:00:00Z",
+        run_id="run-1",
+        arm_label="arm-a",
+        trial_id=1,
+        agent_id="sub-1",
+        parent_agent_id="root",
+        depth=1,
+        role="worker",
+        configured_model="",
+        resolved_model="",
+        event_kind="subagent_spawn",
+        tool_name="invoke_subagent",
+        arguments={},
+        status="spawned",
+        duration_ms=None,
+        files_opened=[],
+    )
+    spawn_report = verify_constant_model_routing([unverified_spawn], expected_model="pro")
+    assert spawn_report["ok"] is False
+    assert spawn_report["model_mismatches"][0]["effective_model"] == "unverified:subagent_spawn"
+
+    missing_model_script = tmp_path / "emit_no_model.py"
+    missing_model_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "print('[TELEMETRY] ' + json.dumps({'event': 'tool_call', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}}))",
+                "print('[TELEMETRY] ' + json.dumps({'event': 'tool_result', 'tool_name': 'view_file', 'success': True}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec_base = {
+        "run_id": "telemetry-fail-closed",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [{"id": "t1", "prompt": "Check readme.", "workspace_files": {"README.md": "# Hi\n"}}],
+        "arms": [{"label": "ctrl", "kind": "control", "overlay_files": {}}],
+    }
+
+    runner = OverlayEvalRunner()
+    summary_missing = runner.run_matrix(
+        spec_base,
+        tmp_path / "out_missing",
+        executor_cmd=f"{sys.executable} {missing_model_script}",
+    )
+    assert summary_missing["model_routing_ok"] is False
+    assert summary_missing["adherent_cells"] == 0
+    cell_verif = summary_missing["cells"][0]["verification"]
+    assert cell_verif["ok"] is False
+    assert any(m["effective_model"].startswith("unverified:") for m in cell_verif["model_mismatches"])
+
+    wrong_model_script = tmp_path / "emit_wrong_model.py"
+    wrong_model_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "print('[TELEMETRY] ' + json.dumps({'event': 'tool_call', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'flash'}))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary_wrong = runner.run_matrix(
+        spec_base,
+        tmp_path / "out_wrong",
+        executor_cmd=f"{sys.executable} {wrong_model_script}",
+    )
+    assert summary_wrong["model_routing_ok"] is False
+    assert summary_wrong["adherent_cells"] == 0
+    assert summary_wrong["cells"][0]["verification"]["model_mismatches"][0]["effective_model"] == "flash"
+
+
+def test_ingest_brain_dir_tsv_model_hint_ignores_prose(tmp_path: Path) -> None:
+    brain_dir = tmp_path / "brain-tsv-prose"
+    brain_dir.mkdir()
+    (brain_dir / "decisions.tsv").write_text(
+        "\n".join(
+            [
+                "ts\tphase\tdecision\twhy\tevidence\tresult",
+                "2026-12-10T21:40:10Z\texplore\tSpawned researcher\tmodel: problem statement check\tagent-a1\tok",
+                "2026-12-10T21:40:12Z\texplore\tSpawned researcher (provide context)\tCheck files\tagent-a2\tok",
+                "2026-12-10T21:40:14Z\tdelegate\tDelegated to process queue\tHandle backlog\tagent-a3\tok",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    events = ingest_brain_dir(brain_dir, default_model="flash")
+    assert len(events) == 3
+    assert all(ev.resolved_model == "flash" for ev in events)
+    report = verify_constant_model_routing(events, expected_model="flash")
+    assert report["ok"] is True
+
+    explicit_dir = tmp_path / "brain-tsv-explicit"
+    explicit_dir.mkdir()
+    (explicit_dir / "decisions.tsv").write_text(
+        "\n".join(
+            [
+                "ts\tphase\tdecision\twhy\tevidence\tresult",
+                "2026-12-10T21:41:00Z\texplore\tSpawned reviewer (gemini-4-carbon-high to flash)\tCheck diff\tagent-b1\tok",
+                "2026-12-10T21:41:02Z\texplore\tSpawned worker (model: 'flash_lite')\tQuick check\tagent-b2\tok",
+                "2026-12-10T21:41:04Z\texplore\tSpawned helper (inherit)\tUse default\tagent-b3\tok",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    explicit_events = ingest_brain_dir(explicit_dir, default_model="pro")
+    assert [ev.resolved_model for ev in explicit_events] == ["flash", "flash_lite", "pro"]
+
+
+def test_ingest_and_cli_extract_trace_fail_on_missing_non_dir_or_empty_brain_dir(tmp_path: Path) -> None:
+    missing_dir = tmp_path / "does-not-exist"
+    with pytest.raises(FileNotFoundError):
+        ingest_brain_dir(missing_dir)
+
+    not_a_dir = tmp_path / "not_a_dir.txt"
+    not_a_dir.write_text("hello\n", encoding="utf-8")
+    with pytest.raises(NotADirectoryError):
+        ingest_brain_dir(not_a_dir)
+
+    out_trace = tmp_path / "out.jsonl"
+    missing_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(missing_dir),
+            "--out",
+            str(out_trace),
+            "--expect-model",
+            "pro",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_proc.returncode == 2
+    assert missing_proc.stderr.strip() != ""
+    assert not out_trace.exists()
+
+    file_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(not_a_dir),
+            "--out",
+            str(out_trace),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert file_proc.returncode == 2
+    assert file_proc.stderr.strip() != ""
+
+    empty_dir = tmp_path / "empty_brain"
+    empty_dir.mkdir()
+    empty_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(empty_dir),
+            "--out",
+            str(out_trace),
+            "--expect-model",
+            "pro",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert empty_proc.returncode == 1
+    assert json.loads(empty_proc.stdout)["ok"] is False
+
+
+def test_runner_matrix_catches_dotdot_contamination_and_bare_overlay_suffix(tmp_path: Path) -> None:
+    spec = {
+        "run_id": "matrix-path-checks",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [
+            {
+                "id": "notes",
+                "prompt": "Build a small todo CLI.",
+                "workspace_files": {"README.md": "# Notes\n", "SKILL.md": "# Unrelated\n"},
+            }
+        ],
+        "arms": [
+            {"label": "ctrl", "kind": "control", "overlay_files": {}},
+            {
+                "label": "treat",
+                "kind": "treatment",
+                "overlay_files": {"skills/desk-notes/SKILL.md": "# Real Overlay\n"},
+            },
+        ],
+    }
+
+    def bad_executor(cell: CellContext) -> bool:
+        hooks = cell.recorder.create_sdk_hooks()
+        before = hooks["before_tool_call"]
+        if cell.arm_kind == "control":
+            sibling = [p for p in cell.forbidden_paths if "treat" in p][0]
+            rel_escape = f"../../{Path(sibling).parent.name}/{Path(sibling).name}/skills/desk-notes/SKILL.md"
+            before({"id": "1", "name": "view_file", "args": {"AbsolutePath": rel_escape}})
+        else:
+            before({"id": "1", "name": "view_file", "args": {"AbsolutePath": "SKILL.md"}})
+        return True
+
+    summary = OverlayEvalRunner().run_matrix(spec, tmp_path / "out", executor=bad_executor)
+    assert summary["contamination_free"] is False
+    assert summary["adherent_cells"] == 0
+    assert summary["arms"]["treat"]["overlay_opened_count"] == 0
+    assert summary["arms"]["ctrl"]["contamination_count"] == 1
+
+
