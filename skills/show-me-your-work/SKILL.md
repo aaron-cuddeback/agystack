@@ -37,7 +37,7 @@ Write each entry the way you'd tell a teammate what you did. Plain words, concre
 
 Use the helper so rows stay well-formed: `$(find ~/.gemini/config/plugins/agystack .agents/plugins/agystack skills/show-me-your-work -name "log.sh" -type f 2>/dev/null | head -1) <logfile> <phase> <decision> <why> <evidence> <result>` (or `scripts/log.sh`). It stamps `ts`, writes the header on first use, strips stray tabs/newlines, and prefixes any cell starting with `=`, `+`, `-`, or `@` with a single quote so a reviewer opening the log in a spreadsheet doesn't trigger formula execution. A bare `printf` appending a row works too, but mind those same bytes if cells come from generated or user-supplied text.
 
-Log decision points and checkpoints, not every action: a fork chosen, a unit completed with its verification result, a pivot or revert with its trigger, a blocker surfaced, a gate fixed. For loop runs, one row per iteration. Skip the trivial and self-evident. Keep an active `decisions.tsv` open across interactive follow-up phases, such as live cutover, and append phase rows to the same log until session closeout.
+Log decision points and checkpoints, not every action: a fork chosen, a unit completed with its verification result, a pivot or revert with its trigger, a blocker surfaced, a gate fixed. For loop runs, one row per iteration. Skip the trivial and self-evident.
 
 ## Where it lives
 
@@ -74,7 +74,7 @@ Before handing back, you must spawn a subagent on a distinct model tier (`pro`, 
 - Choices that look risky in hindsight (premature, scope-creeping, papering over a symptom).
 - Gaps the user would otherwise miss on a casual skim.
 
-Every reply for a run that produced a trail ends with an "Attention" section. Lead with the resolved reviewer model name/slug on its own line (`reviewed by <model>`, e.g., `reviewed by pro` or `reviewed by gemini-3.1-pro`). Record the resolved reviewer model name/slug on the `reviewed by <model>` line and in audit notes within the `decision_trail.md` artifact. Then list each flag pointing to specific rows or moments. "No flags" is a valid value; the model name is not. The self-audit asks if the log told the truth; this asks what the user should still scrutinize even when it did. When work spans interactive follow-up phases such as live cutover, keep the trail open until those phases conclude, then finish `decision_trail.md` and run this cross-model review over the full log before session closeout.
+Every reply for a run that produced a trail ends with an "Attention" section. Lead with the resolved reviewer model name/slug on its own line (`reviewed by <model>`, e.g., `reviewed by pro` or `reviewed by gemini-3.1-pro`). Record the resolved reviewer model name/slug on the `reviewed by <model>` line and in audit notes within the `decision_trail.md` artifact. Then list each flag pointing to specific rows or moments. "No flags" is a valid value; the model name is not. The self-audit asks if the log told the truth; this asks what the user should still scrutinize even when it did.
 
 ## Reviewing the trail
 
