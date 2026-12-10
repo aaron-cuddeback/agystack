@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts"))
 import cloud_worker
 from cloud_dispatch import (
+    _build_vertex_probe_spec,
     _urlopen_with_backoff,
     build_gcloud_command,
     format_monitored_line,
@@ -2443,6 +2444,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         env_vars = payload["env_vars"]
         self.assertEqual(env_vars.get("USE_VERTEX_AI"), "1")
         self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "us-central1")
+        self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
         self.assertNotIn("GEMINI_API_KEY", env_vars)
 
         res_global_reg = subprocess.run(
@@ -2469,6 +2471,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         )
         payload_global = json.loads(res_global_reg.stdout)
         self.assertEqual(payload_global["env_vars"].get("VERTEXAI_LOCATION"), "us-east5")
+        self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", payload_global["env_vars"])
 
     def test_per_task_deepseek_only_updates_vertex_location_to_global(self):
         dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
@@ -2506,6 +2509,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
                 env_vars = payload["env_vars"]
                 self.assertEqual(env_vars.get("USE_VERTEX_AI"), "1")
                 self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "global")
+                self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
 
     def test_explicit_vertex_location_preserved_with_per_task_models(self):
         dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
@@ -2541,6 +2545,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         )
         payload = json.loads(res.stdout)
         self.assertEqual(payload["env_vars"].get("VERTEXAI_LOCATION"), "europe-west1")
+        self.assertEqual(payload["env_vars"].get("VERTEXAI_LOCATION_EXPLICIT"), "1")
 
         # Also verify runtime_cfg["vertex_location"] is preserved when not passed on CLI
         (self.temp_dir / "agystack-runtime.json").write_text(
@@ -2571,6 +2576,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         )
         payload_cfg = json.loads(res_cfg.stdout)
         self.assertEqual(payload_cfg["env_vars"].get("VERTEXAI_LOCATION"), "asia-southeast1")
+        self.assertEqual(payload_cfg["env_vars"].get("VERTEXAI_LOCATION_EXPLICIT"), "1")
 
     @patch("urllib.request.urlopen")
     @patch("subprocess.run")
@@ -2643,7 +2649,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         self.assertIn("claude-3-7-sonnet", str(ctx.exception))
         self.assertIn("Model Garden", str(ctx.exception))
 
-        # 3. Top-level regional partner + per-task DeepSeek probes DeepSeek against global
+        # 3. Top-level regional partner + per-task DeepSeek (non-explicit) probes DeepSeek against global
         mock_urlopen.reset_mock()
         mock_urlopen.side_effect = None
         mock_urlopen.return_value = ok_resp
@@ -2657,6 +2663,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             region="us-central1",
             model="claude-3-7-sonnet",
             vertex_location="us-central1",
+            explicit_vertex_location=False,
             dry_run=False,
             gcs_bucket="test-bucket",
             tasks=[{"type": "agent", "brief": "t0", "model": "deepseek-v4.1-flash"}],
@@ -2668,6 +2675,35 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             [
                 "https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict",
                 "https://aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/global/publishers/deepseek-ai/models/deepseek-v4.1-flash-maas:generateContent",
+            ],
+        )
+
+        # 4. Explicit vertex_location probes both top-level and per-task DeepSeek at explicit location
+        mock_urlopen.reset_mock()
+        mock_urlopen.side_effect = None
+        mock_urlopen.return_value = ok_resp
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=True,
+            gemini_api_key="",
+            project="my-gcp-project",
+            region="us-central1",
+            model="claude-3-7-sonnet",
+            vertex_location="us-central1",
+            explicit_vertex_location=True,
+            dry_run=False,
+            gcs_bucket="test-bucket",
+            tasks=[{"type": "agent", "brief": "t0", "model": "deepseek-v4.1-flash"}],
+        )
+        self.assertEqual(mock_urlopen.call_count, 2)
+        probed_urls_explicit = [c.args[0].full_url for c in mock_urlopen.call_args_list]
+        self.assertEqual(
+            probed_urls_explicit,
+            [
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict",
+                "https://us-central1-aiplatform.googleapis.com/v1/projects/my-gcp-project/locations/us-central1/publishers/deepseek-ai/models/deepseek-v4.1-flash-maas:generateContent",
             ],
         )
 
@@ -2757,7 +2793,8 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
                     region="us-east5",
                 )
 
-        # 2. DeepSeek task with regional VERTEXAI_LOCATION="us-east5" forces "global" and restores env
+        # 2. DeepSeek task with regional VERTEXAI_LOCATION="us-east5" forces "global" when non-explicit,
+        # and honors explicit location when VERTEXAI_LOCATION_EXPLICIT="1".
         mock_genai = MagicMock()
         mock_ds_client = MagicMock()
         mock_ds_resp = MagicMock()
@@ -2787,7 +2824,29 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             self.assertEqual(mock_genai.Client.call_args[1].get("location"), "global")
             self.assertEqual(os.environ.get("VERTEXAI_LOCATION"), "us-east5")
 
-        # 3. Gemini 4 task with regional VERTEXAI_LOCATION="us-east5" uses "global"
+        mock_genai.Client.reset_mock()
+        with patch.dict(sys.modules, {"google.genai": mock_genai}), patch.dict(
+            os.environ,
+            {"VERTEXAI_LOCATION": "us-east5", "VERTEXAI_LOCATION_EXPLICIT": "1"},
+            clear=False,
+        ):
+            st_ds_exp, _ = execute_task(
+                task_item={"model": "deepseek-v4.1-flash"},
+                task_brief="DeepSeek explicit task",
+                repo_dir=self.temp_dir,
+                model_override="claude-3-7-sonnet",
+                api_key="",
+                use_vertex=True,
+                project="my-proj",
+                location="us-east5",
+            )
+            self.assertEqual(st_ds_exp, "PASS")
+            mock_genai.Client.assert_called_once()
+            self.assertEqual(mock_genai.Client.call_args[1].get("location"), "us-east5")
+            self.assertEqual(os.environ.get("VERTEXAI_LOCATION"), "us-east5")
+
+        # 3. Gemini 4 task with regional VERTEXAI_LOCATION="us-east5" uses "global" when non-explicit,
+        # and honors explicit location when VERTEXAI_LOCATION_EXPLICIT="1".
         mock_ag = MagicMock()
         mock_config = MagicMock()
         mock_ag.LocalAgentConfig = mock_config
@@ -2820,6 +2879,26 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             self.assertEqual(st_gem, "PASS")
             mock_config.assert_called_once()
             self.assertEqual(mock_config.call_args[1].get("location"), "global")
+
+        mock_config.reset_mock()
+        with patch.dict(sys.modules, {"google": MagicMock(), "google.antigravity": mock_ag}), patch.dict(
+            os.environ,
+            {"VERTEXAI_LOCATION": "us-east5", "VERTEXAI_LOCATION_EXPLICIT": "1"},
+            clear=False,
+        ):
+            st_gem_exp, _ = execute_task(
+                task_item={"model": "gemini-4-hydrogen"},
+                task_brief="Gemini 4 explicit task",
+                repo_dir=self.temp_dir,
+                model_override="claude-3-7-sonnet",
+                api_key="",
+                use_vertex=True,
+                project="my-proj",
+                location="us-east5",
+            )
+            self.assertEqual(st_gem_exp, "PASS")
+            mock_config.assert_called_once()
+            self.assertEqual(mock_config.call_args[1].get("location"), "us-east5")
 
     def test_mixed_manifest_dry_run_forwards_gcp_region_for_partner_fallback(self):
         dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
@@ -2859,6 +2938,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         self.assertEqual(env_vars.get("USE_VERTEX_AI"), "1")
         self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "global")
         self.assertEqual(env_vars.get("GCP_REGION"), "europe-west1")
+        self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
 
     def test_main_preflight_auto_partner_location_still_probes_top_gemini_on_global(self):
         import cloud_dispatch
@@ -2919,6 +2999,260 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
                 "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/publishers/anthropic/models/claude-3-7-sonnet@20250219:rawPredict",
             ],
         )
+
+    def test_preflight_and_worker_vertex_location_parity_matrix(self):
+        import cloud_dispatch
+
+        model_families = (
+            "claude-3-7-sonnet",
+            "deepseek-v4.1-flash",
+            "gemini-4-neon",
+            "gemini-2.0-flash",
+        )
+        explicit_modes = (
+            (None, "europe-west1"),
+            (None, "global"),
+            ("us-central1", "europe-west1"),
+            ("global", "europe-west1"),
+        )
+
+        def expected_for(model_name: str, explicit_loc: str, region_name: str, resolved_vloc: str) -> str:
+            non_global_reg = region_name if region_name != "global" else ""
+            if model_name == "claude-3-7-sonnet":
+                if explicit_loc and explicit_loc != "global":
+                    return explicit_loc
+                if not explicit_loc and resolved_vloc and resolved_vloc != "global":
+                    return resolved_vloc
+                return non_global_reg or "us-east5"
+            if model_name in ("deepseek-v4.1-flash", "gemini-4-neon"):
+                return explicit_loc if explicit_loc else "global"
+            if explicit_loc:
+                return explicit_loc
+            if resolved_vloc and resolved_vloc != "global":
+                return resolved_vloc
+            return non_global_reg or "us-central1"
+
+        def assert_probe_url_matches(spec: dict, expected_loc: str) -> None:
+            expected_host = (
+                "https://aiplatform.googleapis.com/"
+                if expected_loc == "global"
+                else f"https://{expected_loc}-aiplatform.googleapis.com/"
+            )
+            self.assertTrue(spec["probe_url"].startswith(expected_host), spec["probe_url"])
+            self.assertIn(f"/locations/{expected_loc}/", spec["probe_url"])
+
+        def run_dry_dispatch(top_model: str, manifest_tasks, region_name: str, explicit_loc):
+            manifest_path = self.temp_dir / "matrix_manifest.json"
+            manifest_path.write_text(json.dumps(manifest_tasks), encoding="utf-8")
+            argv = [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--vertex",
+                "--model",
+                top_model,
+                "--region",
+                region_name,
+                "--project",
+                "matrix-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ]
+            if explicit_loc is not None:
+                argv.extend(["--vertex-location", explicit_loc])
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(self.temp_dir)
+                with patch.dict(
+                    os.environ,
+                    {"GH_TOKEN": "gh-tok", "GEMINI_API_KEY": ""},
+                    clear=False,
+                ), patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO) as out:
+                    cloud_dispatch.main()
+                    return json.loads(out.getvalue())["env_vars"]
+            finally:
+                os.chdir(orig_cwd)
+
+        def run_worker_capture_location(task_model: str, top_model: str, env_vars: dict) -> str:
+            mock_anthropic = MagicMock()
+            mock_claude_client = MagicMock()
+            mock_block = MagicMock()
+            mock_block.text = "Done.\n[STATUS: PASS]"
+            mock_claude_client.messages.create.return_value = MagicMock(content=[mock_block])
+            mock_anthropic.AnthropicVertex.return_value = mock_claude_client
+
+            mock_genai = MagicMock()
+            mock_ds_client = MagicMock()
+            mock_ds_resp = MagicMock()
+            mock_ds_resp.text = "DeepSeek done.\n[STATUS: PASS]"
+            mock_ds_resp.function_calls = []
+            mock_ds_resp.candidates = []
+            mock_ds_client.models.generate_content.return_value = mock_ds_resp
+            mock_genai.Client.return_value = mock_ds_client
+
+            mock_ag = MagicMock()
+            mock_config = MagicMock()
+            mock_ag.LocalAgentConfig = mock_config
+            mock_ag.CapabilitiesConfig = MagicMock()
+            mock_ag.policy.allow_all = MagicMock()
+            mock_agent_instance = MagicMock()
+            mock_ag_resp = MagicMock()
+            mock_ag_resp.text = AsyncMock(return_value="Gemini done\n[STATUS: PASS]")
+            mock_agent_instance.chat = AsyncMock(return_value=mock_ag_resp)
+            mock_agent_cm = MagicMock()
+            mock_agent_cm.__aenter__ = AsyncMock(return_value=mock_agent_instance)
+            mock_agent_cm.__aexit__ = AsyncMock(return_value=None)
+            mock_ag.Agent = MagicMock(return_value=mock_agent_cm)
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("VERTEXAI_LOCATION", "VERTEXAI_LOCATION_EXPLICIT", "GCP_REGION", "REGION")
+            }
+            for k in ("VERTEXAI_LOCATION", "VERTEXAI_LOCATION_EXPLICIT", "GCP_REGION", "REGION"):
+                if k in env_vars:
+                    clean_env[k] = env_vars[k]
+
+            modules_patch = {
+                "anthropic": mock_anthropic,
+                "google": MagicMock(),
+                "google.genai": mock_genai,
+                "google.antigravity": mock_ag,
+            }
+            worker_loc = (
+                clean_env.get("VERTEXAI_LOCATION")
+                or clean_env.get("GCP_REGION")
+                or clean_env.get("REGION")
+            )
+            with patch.dict(sys.modules, modules_patch), patch.dict(os.environ, clean_env, clear=True):
+                st, _ = execute_task(
+                    task_item={"model": task_model} if task_model else {"brief": "default"},
+                    task_brief="Matrix parity task",
+                    repo_dir=self.temp_dir,
+                    model_override=top_model,
+                    api_key="",
+                    use_vertex=True,
+                    project="matrix-proj",
+                    location=worker_loc,
+                )
+                self.assertEqual(st, "PASS")
+
+            resolved = cloud_worker.resolve_worker_model(raw_model=top_model, task_item={"model": task_model})
+            if cloud_worker.is_deepseek_model(resolved):
+                return mock_genai.Client.call_args[1]["location"]
+            if cloud_worker.is_partner_model(resolved):
+                return mock_anthropic.AnthropicVertex.call_args[1]["region"]
+            return mock_config.call_args[1]["location"]
+
+        mixed_tasks = [{"type": "agent", "brief": f"t-{m}", "model": m} for m in model_families]
+
+        for explicit_loc, region_name in explicit_modes:
+            for target_model in model_families:
+                # A. Top-level model in a mixed manifest
+                with self.subTest(
+                    scope="top_level",
+                    explicit_loc=explicit_loc,
+                    region=region_name,
+                    model=target_model,
+                ):
+                    top_manifest = [{"type": "agent", "brief": "default-top"}] + [
+                        {"type": "agent", "brief": f"t-{m}", "model": m}
+                        for m in model_families
+                        if m != target_model
+                    ]
+                    env_vars = run_dry_dispatch(target_model, top_manifest, region_name, explicit_loc)
+                    expected_loc = expected_for(
+                        target_model, explicit_loc or "", region_name, env_vars["VERTEXAI_LOCATION"]
+                    )
+                    spec = _build_vertex_probe_spec(
+                        probe_model=target_model,
+                        project="matrix-proj",
+                        region=region_name,
+                        vertex_location=env_vars["VERTEXAI_LOCATION"],
+                        is_top_model=True,
+                        explicit_vertex_location=(explicit_loc is not None),
+                    )
+                    worker_loc = run_worker_capture_location(target_model, target_model, env_vars)
+                    self.assertEqual(spec["target_loc"], expected_loc)
+                    self.assertEqual(worker_loc, spec["target_loc"])
+                    assert_probe_url_matches(spec, expected_loc)
+
+                # B. Per-task model in mixed manifests across different top-level models
+                for top_model in ("gemini-4-neon", "claude-3-7-sonnet", "gemini-2.0-flash"):
+                    with self.subTest(
+                        scope="per_task",
+                        explicit_loc=explicit_loc,
+                        region=region_name,
+                        top_model=top_model,
+                        task_model=target_model,
+                    ):
+                        env_vars = run_dry_dispatch(top_model, mixed_tasks, region_name, explicit_loc)
+                        expected_loc = expected_for(
+                            target_model, explicit_loc or "", region_name, env_vars["VERTEXAI_LOCATION"]
+                        )
+                        spec = _build_vertex_probe_spec(
+                            probe_model=target_model,
+                            project="matrix-proj",
+                            region=region_name,
+                            vertex_location=env_vars["VERTEXAI_LOCATION"],
+                            is_top_model=False,
+                            explicit_vertex_location=(explicit_loc is not None),
+                        )
+                        worker_loc = run_worker_capture_location(target_model, top_model, env_vars)
+                        self.assertEqual(spec["target_loc"], expected_loc)
+                        self.assertEqual(worker_loc, spec["target_loc"])
+                        assert_probe_url_matches(spec, expected_loc)
+
+        # C. Consensus-global manifest with top-level gemini-2.0-flash (Finding 2 regression guard)
+        for explicit_loc, expected_20_loc in ((None, "europe-west1"), ("global", "global")):
+            with self.subTest(scope="consensus_global_top_20", explicit_loc=explicit_loc):
+                env_vars = run_dry_dispatch(
+                    "gemini-2.0-flash",
+                    [{"type": "agent", "brief": "g4", "model": "gemini-4-neon"}],
+                    "europe-west1",
+                    explicit_loc,
+                )
+                self.assertEqual(env_vars["VERTEXAI_LOCATION"], "global")
+                spec = _build_vertex_probe_spec(
+                    probe_model="gemini-2.0-flash",
+                    project="matrix-proj",
+                    region="europe-west1",
+                    vertex_location=env_vars["VERTEXAI_LOCATION"],
+                    is_top_model=True,
+                    explicit_vertex_location=(explicit_loc is not None),
+                )
+                worker_loc = run_worker_capture_location("gemini-2.0-flash", "gemini-2.0-flash", env_vars)
+                self.assertEqual(spec["target_loc"], expected_20_loc)
+                self.assertEqual(worker_loc, expected_20_loc)
+
+        # D. Explicit regional vertex_location on gemini-3.8-flash preserves 404 regional probe & worker parity
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="token-xyz\n")), patch(
+            "urllib.request.urlopen",
+            side_effect=urllib.error.HTTPError(
+                url="https://us-central1-aiplatform.googleapis.com",
+                code=404,
+                msg="Not Found",
+                hdrs={},
+                fp=io.BytesIO(b'{"error": {"code": 404, "message": "Not found"}}'),
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_404:
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=True,
+                    gemini_api_key="",
+                    project="my-proj",
+                    region="us-central1",
+                    model="gemini-3.8-flash",
+                    vertex_location="us-central1",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                )
+            self.assertIn("us-central1", str(ctx_404.exception))
+            self.assertIn("404 Not Found", str(ctx_404.exception))
 
     def test_preflight_rejects_per_task_tier3_dedicated_model(self):
         with self.assertRaises(RuntimeError) as ctx:

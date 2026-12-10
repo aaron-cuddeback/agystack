@@ -953,11 +953,41 @@ def _urlopen_with_backoff(
 
 def _default_location_for_model(model_name: Optional[str], region: str) -> str:
     cleaned = model_name.strip() if isinstance(model_name, str) else ""
+    reg = region.strip() if isinstance(region, str) else ""
+    non_global_region = reg if (reg and reg != "global") else ""
     if is_partner_model and is_partner_model(cleaned):
-        return region if region and region != "global" else "us-east5"
-    if cleaned and (cleaned.startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in cleaned.lower()):
+        return non_global_region or "us-east5"
+    if cleaned and (cleaned.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in cleaned.lower()):
         return "global"
-    return region
+    return non_global_region or "us-central1"
+
+
+def _resolve_vertex_target_location(
+    model_name: Optional[str],
+    region: str,
+    vertex_location: Optional[str],
+    explicit_vertex_location: bool,
+) -> str:
+    cleaned = model_name.strip() if isinstance(model_name, str) else ""
+    vloc = vertex_location.strip() if isinstance(vertex_location, str) else ""
+    reg = region.strip() if isinstance(region, str) else ""
+    non_global_region = reg if (reg and reg != "global") else ""
+
+    if is_partner_model and is_partner_model(cleaned):
+        if vloc and vloc != "global":
+            return vloc
+        return non_global_region or "us-east5"
+
+    if cleaned and (cleaned.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in cleaned.lower()):
+        if explicit_vertex_location and vloc:
+            return vloc
+        return "global"
+
+    if explicit_vertex_location and vloc:
+        return vloc
+    if vloc and vloc != "global":
+        return vloc
+    return non_global_region or "us-central1"
 
 
 def _resolve_manifest_vertex_location(
@@ -995,16 +1025,18 @@ def _build_vertex_probe_spec(
     project: str,
     region: str,
     vertex_location: Optional[str],
-    is_top_model: bool,
-    explicit_vertex_location: bool,
+    is_top_model: bool = True,
+    explicit_vertex_location: bool = False,
 ) -> Dict[str, Any]:
+    target_loc = _resolve_vertex_target_location(
+        model_name=probe_model,
+        region=region,
+        vertex_location=vertex_location,
+        explicit_vertex_location=explicit_vertex_location,
+    )
+
     if is_partner_model and is_partner_model(probe_model) and "fable" not in probe_model.lower():
         resolved_model = PARTNER_MODEL_ALIASES.get(probe_model.lower(), probe_model)
-        target_loc = (
-            vertex_location
-            if vertex_location and vertex_location != "global"
-            else (region if region and region != "global" else "us-east5")
-        )
         probe_url = f"https://{target_loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/anthropic/models/{resolved_model}:rawPredict"
         req_data = json.dumps({
             "anthropic_version": "vertex-2023-10-16",
@@ -1022,11 +1054,6 @@ def _build_vertex_probe_spec(
 
     if is_partner_model and is_partner_model(probe_model):
         resolved_model = PARTNER_MODEL_ALIASES.get(probe_model.lower(), probe_model)
-        target_loc = (
-            vertex_location
-            if vertex_location and vertex_location != "global"
-            else (region if region and region != "global" else "us-east5")
-        )
         probe_url = f"https://{target_loc}-aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/google/models/{resolved_model}:generateContent"
         req_data = json.dumps({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
@@ -1042,17 +1069,13 @@ def _build_vertex_probe_spec(
         }
 
     if probe_model and "deepseek" in probe_model.lower():
-        target_loc = (
-            vertex_location
-            if (explicit_vertex_location and is_top_model and vertex_location)
-            else "global"
-        )
+        host_prefix = "" if target_loc == "global" else f"{target_loc}-"
         if probe_model.startswith("publishers/"):
             resolved_model = probe_model.split("/")[-1]
-            probe_url = f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/{probe_model}:generateContent"
+            probe_url = f"https://{host_prefix}aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/{probe_model}:generateContent"
         else:
             resolved_model = "deepseek-v4.1-flash-maas"
-            probe_url = f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/deepseek-ai/models/{resolved_model}:generateContent"
+            probe_url = f"https://{host_prefix}aiplatform.googleapis.com/v1/projects/{project}/locations/{target_loc}/publishers/deepseek-ai/models/{resolved_model}:generateContent"
         req_data = json.dumps({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
             "generationConfig": {"maxOutputTokens": 1},
@@ -1065,19 +1088,6 @@ def _build_vertex_probe_spec(
             "probe_url": probe_url,
             "req_data": req_data,
         }
-
-    if probe_model and probe_model.startswith(("gemini-2.5", "gemini-3", "gemini-4")):
-        target_loc = (
-            vertex_location
-            if (explicit_vertex_location and is_top_model and vertex_location)
-            else "global"
-        )
-    elif is_top_model and vertex_location:
-        target_loc = vertex_location
-    elif vertex_location and vertex_location != "global":
-        target_loc = vertex_location
-    else:
-        target_loc = region if region and region != "global" else "us-central1"
 
     if target_loc == "global":
         probe_url = f"https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models/{probe_model}:generateContent"
@@ -1117,7 +1127,9 @@ def run_preflight(
     print("[PRE-FLIGHT] Verifying cloud swarm credentials, quota tiers, repository access, and GCS bucket...", flush=True)
 
     explicit_loc_flag = (
-        explicit_vertex_location if explicit_vertex_location is not None else (vertex_location is not None)
+        explicit_vertex_location
+        if explicit_vertex_location is not None
+        else bool(vertex_location and str(vertex_location).strip())
     )
     has_top_model = isinstance(model, str) and bool(model.strip())
     candidate_models: List[str] = []
@@ -1152,8 +1164,8 @@ def run_preflight(
             "Please specify --gcs-bucket <name> or configure 'gcs_bucket' in agystack-runtime.json."
         )
 
-    if not vertex_location:
-        vertex_location = "global" if (model and (model.startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in model.lower())) else region
+    if not vertex_location or not str(vertex_location).strip():
+        vertex_location = _default_location_for_model(model, region)
 
     # 1. Git Authentication & Repository Accessibility Check
     if not repo_url:
@@ -1740,13 +1752,16 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         runtime_model=runtime_cfg.get("model"),
         parent_model=getattr(args, "parent_model", None),
     )
-    explicit_vertex_loc = args.vertex_location or runtime_cfg.get("vertex_location")
+    raw_explicit_loc = args.vertex_location or runtime_cfg.get("vertex_location")
+    explicit_vertex_loc = (
+        raw_explicit_loc.strip()
+        if isinstance(raw_explicit_loc, str) and raw_explicit_loc.strip()
+        else None
+    )
     if explicit_vertex_loc:
         vertex_location = explicit_vertex_loc
-    elif model and (model.startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in model.lower()):
-        vertex_location = "global"
     else:
-        vertex_location = region
+        vertex_location = _default_location_for_model(model, region)
 
     if args.no_vertex:
         try:
@@ -1758,12 +1773,8 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
         if is_partner_model and is_partner_model(model):
             use_vertex = True
-            if not explicit_vertex_loc and vertex_location == "global":
-                vertex_location = region if region and region != "global" else "us-east5"
         elif model and "deepseek" in model.lower():
             use_vertex = True
-            if not explicit_vertex_loc:
-                vertex_location = "global"
 
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if not gemini_api_key and (project or _is_vertex_only_model(model)):
@@ -2020,6 +2031,8 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         if project:
             env_vars["VERTEXAI_PROJECT"] = project
         env_vars["VERTEXAI_LOCATION"] = vertex_location
+        if explicit_vertex_loc:
+            env_vars["VERTEXAI_LOCATION_EXPLICIT"] = "1"
         if region and region != "global":
             env_vars["GCP_REGION"] = region
     else:
