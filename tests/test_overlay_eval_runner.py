@@ -1153,3 +1153,306 @@ def test_runner_matrix_catches_dotdot_contamination_and_bare_overlay_suffix(tmp_
     assert summary["arms"]["ctrl"]["contamination_count"] == 1
 
 
+def test_subprocess_telemetry_resolves_explicit_inherit_and_keeps_omitted_unverified(tmp_path: Path) -> None:
+    runner = OverlayEvalRunner()
+    spec = {
+        "run_id": "inherit-subproc",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [{"id": "t1", "prompt": "Check readme.", "workspace_files": {"README.md": "# Hi\n"}}],
+        "arms": [{"label": "ctrl", "kind": "control", "overlay_files": {}}],
+    }
+
+    inherit_ok_script = tmp_path / "emit_inherit_ok.py"
+    inherit_ok_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'tool_call', 'call_id': 'c1', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'inherit'},",
+                "    {'event': 'tool_result', 'call_id': 'c1', 'tool_name': 'view_file', 'model': 'inherit', 'success': True},",
+                "    {'event': 'tool_call', 'call_id': 'c2', 'tool_name': 'invoke_subagent', 'args': {'Subagents': [{'TypeName': 'research', 'Role': 'Explorer', 'Model': 'inherit', 'agent_id': 'sub-1'}]}, 'configured_model': 'inherit'},",
+                "    {'event': 'tool_call', 'call_id': 'c3', 'agent_id': 'sub-1', 'parent_agent_id': 'root', 'depth': 1, 'role': 'Explorer', 'tool_name': 'grep_search', 'args': {'Query': 'Hi'}, 'model': 'inherit'},",
+                "    {'event': 'subagent_spawn', 'agent_id': 'sub-2', 'parent_agent_id': 'sub-1', 'role': 'Helper', 'model': 'auto'},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary_ok = runner.run_matrix(
+        spec,
+        tmp_path / "out_ok",
+        executor_cmd=f"{sys.executable} {inherit_ok_script}",
+    )
+    assert summary_ok["model_routing_ok"] is True
+    assert summary_ok["adherent_cells"] == 1
+    assert summary_ok["cells"][0]["verification"]["model_mismatches"] == []
+
+    trace_ok = [
+        ToolTraceEvent.from_dict(json.loads(line))
+        for line in Path(summary_ok["cells"][0]["trace_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert all(ev.resolved_model == "pro" for ev in trace_ok)
+    spawns_ok = [ev for ev in trace_ok if ev.event_kind == "subagent_spawn"]
+    assert [(s.agent_id, s.configured_model, s.resolved_model) for s in spawns_ok] == [
+        ("sub-1", "inherit", "pro"),
+        ("sub-2", "auto", "pro"),
+    ]
+
+    parent_flash_script = tmp_path / "emit_parent_flash.py"
+    parent_flash_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'tool_call', 'call_id': 'p1', 'tool_name': 'invoke_subagent', 'args': {'Subagents': [{'TypeName': 'research', 'Role': 'Explorer', 'Model': 'inherit', 'agent_id': 'sub-f'}]}, 'model': 'flash'},",
+                "    {'event': 'tool_call', 'call_id': 'p2', 'agent_id': 'sub-f', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'inherit'},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary_flash = runner.run_matrix(
+        spec,
+        tmp_path / "out_flash",
+        executor_cmd=f"{sys.executable} {parent_flash_script}",
+    )
+    assert summary_flash["model_routing_ok"] is False
+    mismatches_flash = summary_flash["cells"][0]["verification"]["model_mismatches"]
+    assert len(mismatches_flash) == 3
+    assert all(m["effective_model"] == "flash" for m in mismatches_flash)
+
+    seeded_then_omitted_script = tmp_path / "emit_seeded_then_omitted.py"
+    seeded_then_omitted_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'tool_call', 'call_id': 'ok1', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'inherit'},",
+                "    {'event': 'tool_call', 'call_id': 'bad1', 'tool_name': 'grep_search', 'args': {'Query': 'Hi'}},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary_omitted = runner.run_matrix(
+        spec,
+        tmp_path / "out_omitted",
+        executor_cmd=f"{sys.executable} {seeded_then_omitted_script}",
+    )
+    assert summary_omitted["model_routing_ok"] is False
+    mismatches_omitted = summary_omitted["cells"][0]["verification"]["model_mismatches"]
+    assert len(mismatches_omitted) == 1
+    assert mismatches_omitted[0]["effective_model"] == "unverified:tool_call"
+
+
+def test_subprocess_telemetry_and_ingest_pair_tool_result_models(tmp_path: Path) -> None:
+    runner = OverlayEvalRunner()
+    spec = {
+        "run_id": "pair-result-models",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [{"id": "t1", "prompt": "Check readme.", "workspace_files": {"README.md": "# Hi\n"}}],
+        "arms": [{"label": "ctrl", "kind": "control", "overlay_files": {}}],
+    }
+
+    pair_ok_script = tmp_path / "emit_pair_ok.py"
+    pair_ok_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'tool_call', 'call_id': 'tc-1', 'agent_id': 'sub-1', 'parent_agent_id': 'root', 'depth': 1, 'role': 'worker', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'pro'},",
+                "    {'event': 'tool_result', 'call_id': 'tc-1', 'tool_name': 'view_file', 'success': True},",
+                "    {'event': 'tool_call', 'agent_id': 'root', 'tool_name': 'run_command', 'args': {'CommandLine': 'echo 1'}, 'configured_model': 'inherit', 'resolved_model': 'pro'},",
+                "    {'event': 'tool_call', 'agent_id': 'root', 'tool_name': 'run_command', 'args': {'CommandLine': 'echo 2'}, 'model': 'pro'},",
+                "    {'event': 'tool_result', 'agent_id': 'root', 'tool_name': 'run_command', 'success': True},",
+                "    {'event': 'tool_result', 'agent_id': 'root', 'tool_name': 'run_command', 'success': True},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary_ok = runner.run_matrix(
+        spec,
+        tmp_path / "out_pair_ok",
+        executor_cmd=f"{sys.executable} {pair_ok_script}",
+    )
+    assert summary_ok["model_routing_ok"] is True
+    assert summary_ok["adherent_cells"] == 1
+
+    trace_ok = [
+        ToolTraceEvent.from_dict(json.loads(line))
+        for line in Path(summary_ok["cells"][0]["trace_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    results_ok = [ev for ev in trace_ok if ev.event_kind == "tool_result"]
+    assert len(results_ok) == 3
+    assert results_ok[0].agent_id == "sub-1"
+    assert results_ok[0].parent_agent_id == "root"
+    assert results_ok[0].depth == 1
+    assert results_ok[0].role == "worker"
+    assert results_ok[0].resolved_model == "pro"
+    assert results_ok[0].files_opened == ["README.md"]
+    assert results_ok[1].arguments == {"CommandLine": "echo 2"}
+    assert results_ok[1].resolved_model == "pro"
+    assert results_ok[2].arguments == {"CommandLine": "echo 1"}
+    assert results_ok[2].configured_model == "inherit"
+    assert results_ok[2].resolved_model == "pro"
+
+    pair_flash_script = tmp_path / "emit_pair_flash.py"
+    pair_flash_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'tool_call', 'call_id': 'tc-f', 'tool_name': 'view_file', 'args': {'AbsolutePath': 'README.md'}, 'model': 'flash'},",
+                "    {'event': 'tool_result', 'call_id': 'tc-f', 'tool_name': 'view_file', 'success': True},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary_flash = runner.run_matrix(
+        spec,
+        tmp_path / "out_pair_flash",
+        executor_cmd=f"{sys.executable} {pair_flash_script}",
+    )
+    assert summary_flash["model_routing_ok"] is False
+    mismatches_flash = summary_flash["cells"][0]["verification"]["model_mismatches"]
+    assert len(mismatches_flash) == 2
+    assert [m["effective_model"] for m in mismatches_flash] == ["flash", "flash"]
+
+    brain_tasks = tmp_path / "brain_pair_tasks"
+    (brain_tasks / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_tasks / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t1", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "flash"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "t1", "tool_name": "view_file", "success": true}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    task_events = ingest_brain_dir(brain_tasks, default_model="pro")
+    task_results = [ev for ev in task_events if ev.event_kind == "tool_result"]
+    assert len(task_results) == 1
+    assert task_results[0].resolved_model == "flash"
+
+    brain_transcript = tmp_path / "brain_pair_transcript"
+    (brain_transcript / ".system_generated" / "logs").mkdir(parents=True)
+    (brain_transcript / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:00Z",
+                        "model": "flash",
+                        "tool_calls": [{"id": "tr1", "name": "view_file", "args": {"AbsolutePath": "README.md"}}],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "TOOL_RESPONSE",
+                        "created_at": "2026-12-10T22:00:01Z",
+                        "tool_name": "view_file",
+                        "call_id": "tr1",
+                        "success": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tr_events = ingest_brain_dir(brain_transcript, default_model="pro")
+    tr_results = [ev for ev in tr_events if ev.event_kind == "tool_result"]
+    assert len(tr_results) == 1
+    assert tr_results[0].resolved_model == "flash"
+
+
+def test_subprocess_telemetry_subagent_spawn_parent_never_collapses_to_child(tmp_path: Path) -> None:
+    runner = OverlayEvalRunner()
+    spec = {
+        "run_id": "spawn-parent",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [{"id": "t1", "prompt": "Check readme.", "workspace_files": {"README.md": "# Hi\n"}}],
+        "arms": [{"label": "ctrl", "kind": "control", "overlay_files": {}}],
+    }
+
+    spawn_script = tmp_path / "emit_spawns.py"
+    spawn_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'subagent_spawn', 'agent_id': 'sub-1', 'role': 'researcher', 'model': 'pro'},",
+                "    {'event': 'subagent_spawn', 'agent_id': 'sub-2', 'caller_agent_id': 'sub-1', 'role': 'checker', 'model': 'inherit'},",
+                "    {'event': 'subagent_spawn', 'subagent_id': 'sub-3', 'spawner_id': 'sub-2', 'role': 'auditor', 'model': 'inherit'},",
+                "    {'event': 'subagent_spawn', 'child_agent_id': 'sub-4', 'agent_id': 'sub-3', 'role': 'leaf', 'model': 'inherit'},",
+                "    {'event': 'subagent_spawn', 'agent_id': 'root', 'role': 'root', 'model': 'pro'},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    summary = runner.run_matrix(
+        spec,
+        tmp_path / "out_spawns",
+        executor_cmd=f"{sys.executable} {spawn_script}",
+    )
+    assert summary["model_routing_ok"] is True
+    assert summary["adherent_cells"] == 1
+
+    trace = [
+        ToolTraceEvent.from_dict(json.loads(line))
+        for line in Path(summary["cells"][0]["trace_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    spawns = [ev for ev in trace if ev.event_kind == "subagent_spawn"]
+    assert len(spawns) == 5
+    assert all(s.parent_agent_id != s.agent_id for s in spawns)
+    assert [(s.agent_id, s.parent_agent_id, s.depth, s.resolved_model) for s in spawns] == [
+        ("sub-1", "root", 1, "pro"),
+        ("sub-2", "sub-1", 2, "pro"),
+        ("sub-3", "sub-2", 3, "pro"),
+        ("sub-4", "sub-3", 4, "pro"),
+        ("root", None, 0, "pro"),
+    ]
+
+    brain_dir = tmp_path / "brain_spawn"
+    (brain_dir / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_dir / ".system_generated" / "tasks" / "task-1.log").write_text(
+        '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "sub-1", "role": "worker", "model": "pro"}\n',
+        encoding="utf-8",
+    )
+    brain_events = ingest_brain_dir(brain_dir, default_model="pro")
+    brain_spawns = [ev for ev in brain_events if ev.event_kind == "subagent_spawn"]
+    assert len(brain_spawns) == 1
+    assert brain_spawns[0].agent_id == "sub-1"
+    assert brain_spawns[0].parent_agent_id == "root"
+    assert brain_spawns[0].parent_agent_id != brain_spawns[0].agent_id
+
+
