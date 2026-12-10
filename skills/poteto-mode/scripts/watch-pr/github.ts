@@ -498,6 +498,7 @@ const RESOLUTION_MARKER_RE =
   /<!--\s*(?:resolved|status:\s*resolved)\s*-->|\b(?:status\s*:\s*resolved|marked\s+(?:as\s+)?resolved)\b|(?:^|\n)\s*(?:resolved|fixed(?:\s+in\s+[0-9a-f]{7,40})?|done|addressed|dismissed)\s*[.!]?\s*$|(?:^|\n)\s*\[x\]\b/im;
 const CLEAN_BOT_SUMMARY_RE =
   /\b(?:no\s+(?:bugs?|issues?|findings?|vulnerabilities)\s+found|didn't\s+find\s+any\s+(?:bugs?|issues?)|0\s+(?:bugs?|issues?|findings?)\s+found)\b/i;
+const INFORMATIONAL_BOT_SUMMARY_RE = /<!--\s*CURSOR_SUMMARY\s*-->/i;
 
 function hasGraphqlErrors(value: unknown): boolean {
   return isRecord(value) && Array.isArray(value.errors) && value.errors.length > 0;
@@ -873,7 +874,15 @@ export class GhGitHubReader implements T.GitHubReader {
         createdAt,
       };
       const isBot = isBotReviewComment(comment);
-      if (!isChangesRequested && !(state !== "DISMISSED" && isBot && body.trim()))
+      if (
+        !isChangesRequested &&
+        !(
+          state !== "DISMISSED" &&
+          isBot &&
+          body.trim() &&
+          !INFORMATIONAL_BOT_SUMMARY_RE.test(body)
+        )
+      )
         continue;
       if (isChangesRequested && inlineReviewIds.has(id) && !body.trim())
         continue;
@@ -912,7 +921,8 @@ export class GhGitHubReader implements T.GitHubReader {
           `issue_comments[${index}].created_at`
         ),
       };
-      if (!isBotReviewComment(comment)) continue;
+      if (!isBotReviewComment(comment) || INFORMATIONAL_BOT_SUMMARY_RE.test(body))
+        continue;
       const key = passKey(comment);
       if (key !== null) {
         if (seenPassKeys.has(key)) continue;

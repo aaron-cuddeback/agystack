@@ -1185,6 +1185,12 @@ describe("scoped-token REST fallbacks", () => {
               created_at: "2026-01-01T00:07:00Z",
               user: { login: "carol" },
             },
+            {
+              id: 304,
+              body: "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\nReviewed by Cursor Bugbot",
+              created_at: "2026-01-01T00:08:00Z",
+              user: { login: "cursor[bot]" },
+            },
           ],
         }),
       },
