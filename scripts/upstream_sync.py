@@ -21,8 +21,10 @@ from typing import Any, Sequence
 FORK_ONLY_PATHS = (
     ".agystack-sync/",
     "scripts/upstream_sync.py",
+    "scripts/check_upstream_purity.py",
     ".github/workflows/upstream-sync.yml",
     "tests/test_upstream_sync.py",
+    "tests/test_upstream_purity.py",
 )
 
 SYNC_COMMIT_PREFIX = "chore(sync): reconcile manifest"

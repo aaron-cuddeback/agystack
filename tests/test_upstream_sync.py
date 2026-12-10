@@ -500,8 +500,10 @@ def test_branch_hygiene_rejects_fork_only_files_and_accepts_clean_port():
             [
                 ".agystack-sync/manifest.json",
                 "scripts/upstream_sync.py",
+                "scripts/check_upstream_purity.py",
                 ".github/workflows/upstream-sync.yml",
                 "tests/test_upstream_sync.py",
+                "tests/test_upstream_purity.py",
             ]
         ):
             _git(repo, "checkout", "-b", f"port/dirty-{idx}", "upstream-main")
