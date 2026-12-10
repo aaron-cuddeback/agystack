@@ -1456,3 +1456,239 @@ def test_subprocess_telemetry_subagent_spawn_parent_never_collapses_to_child(tmp
     assert brain_spawns[0].parent_agent_id != brain_spawns[0].agent_id
 
 
+def test_ingest_brain_dir_honors_inherited_resolved_model_without_directory_default_override(
+    tmp_path: Path,
+) -> None:
+    brain_tasks = tmp_path / "brain_inherit_tasks"
+    (brain_tasks / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_tasks / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "c1", "tool_name": "invoke_subagent", "args": {"Subagents": [{"TypeName": "research", "Role": "Explorer", "Model": "flash", "agent_id": "sub-flash"}]}, "model": "pro"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "c2", "agent_id": "sub-flash", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "resolved_model": "inherit"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "c2b", "agent_id": "sub-flash", "tool_name": "read_file", "args": {"path": "app.py"}, "configured_model": "pro", "resolved_model": "inherit"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "c3", "agent_id": "sub-grandchild", "parent_agent_id": "sub-flash", "depth": 2, "tool_name": "grep_search", "args": {"Query": "x"}, "resolved_model": "auto"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "c4-unpaired", "agent_id": "sub-grandchild", "parent_agent_id": "sub-flash", "tool_name": "grep_search", "resolved_model": "inherit", "success": true}',
+                '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "sub-child-3", "parent_agent_id": "sub-flash", "role": "auditor", "resolved_model": "auto"}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    events = ingest_brain_dir(brain_tasks, default_model="pro")
+    c2 = next(
+        e for e in events if e.event_kind == "tool_call" and e.agent_id == "sub-flash" and e.tool_name == "view_file"
+    )
+    c2b = next(
+        e for e in events if e.event_kind == "tool_call" and e.agent_id == "sub-flash" and e.tool_name == "read_file"
+    )
+    c3 = next(e for e in events if e.event_kind == "tool_call" and e.agent_id == "sub-grandchild")
+    c4 = next(e for e in events if e.event_kind == "tool_result" and e.agent_id == "sub-grandchild")
+    s3 = next(e for e in events if e.event_kind == "subagent_spawn" and e.agent_id == "sub-child-3")
+
+    assert (c2.configured_model, c2.resolved_model) == ("inherit", "flash")
+    assert (c2b.configured_model, c2b.resolved_model) == ("pro", "flash")
+    assert (c3.configured_model, c3.resolved_model) == ("auto", "flash")
+    assert (c4.configured_model, c4.resolved_model) == ("inherit", "flash")
+    assert (s3.configured_model, s3.resolved_model) == ("auto", "flash")
+
+    report = verify_constant_model_routing(events, expected_model="pro")
+    assert report["ok"] is False
+    assert {m["agent_id"] for m in report["model_mismatches"]} >= {
+        "sub-flash",
+        "sub-grandchild",
+        "sub-child-3",
+    }
+
+    brain_tr = tmp_path / "brain_inherit_transcript"
+    (brain_tr / ".system_generated" / "logs").mkdir(parents=True)
+    (brain_tr / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "SUBAGENT_SPAWN",
+                "created_at": "2026-12-10T22:00:00Z",
+                "agent_id": "child-tr",
+                "role": "worker",
+                "configured_model": "pro",
+                "resolved_model": "flash",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    child_tr_logs = brain_tr / "subagents" / "child-tr" / ".system_generated" / "logs"
+    child_tr_logs.mkdir(parents=True)
+    (child_tr_logs / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:05Z",
+                        "resolved_model": "inherit",
+                        "tool_calls": [
+                            {
+                                "id": "ct1",
+                                "name": "view_file",
+                                "args": {"AbsolutePath": "README.md"},
+                            }
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:06Z",
+                        "configured_model": "pro",
+                        "resolved_model": "inherit",
+                        "tool_calls": [
+                            {
+                                "id": "ct2",
+                                "name": "read_file",
+                                "args": {"path": "app.py"},
+                            }
+                        ],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tr_events = ingest_brain_dir(brain_tr, default_model="pro")
+    tr_calls = [e for e in tr_events if e.event_kind == "tool_call" and e.agent_id == "child-tr"]
+    assert [(e.configured_model, e.resolved_model) for e in tr_calls] == [
+        ("inherit", "flash"),
+        ("pro", "flash"),
+    ]
+
+
+def test_ingest_and_subprocess_preserve_nested_spawn_parent_without_root_collapse(
+    tmp_path: Path,
+) -> None:
+    brain_root = tmp_path / "brain_nested"
+    (brain_root / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_root / ".system_generated" / "tasks" / "task-1.log").write_text(
+        '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "child-1", "role": "planner", "model": "pro"}\n',
+        encoding="utf-8",
+    )
+
+    child1_dir = brain_root / "subagents" / "child-1"
+    (child1_dir / ".system_generated" / "tasks").mkdir(parents=True)
+    (child1_dir / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "child-2", "role": "worker", "model": "flash"}',
+                '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "child-2t", "role": "worker", "model": "flash"}',
+                '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "child-3b", "parent_agent_id": "child-2", "role": "leaf", "model": "inherit"}',
+                '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "child-3b", "parent_agent_id": "child-3b", "role": "leaf", "model": "inherit"}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    child2_dir = child1_dir / "subagents" / "child-2"
+    (child2_dir / ".system_generated" / "tasks").mkdir(parents=True)
+    (child2_dir / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "child-2", "role": "worker", "model": "inherit"}',
+                '[TELEMETRY] [TASK 1] {"event": "subagent_spawn", "agent_id": "child-3", "parent_agent_id": "child-3", "role": "leaf", "model": "inherit"}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    child2t_dir = child1_dir / "subagents" / "child-2t"
+    (child2t_dir / ".system_generated" / "logs").mkdir(parents=True)
+    (child2t_dir / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "SUBAGENT_SPAWN",
+                "created_at": "2026-12-10T22:02:00Z",
+                "agent_id": "child-2t",
+                "role": "worker",
+                "model": "inherit",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    events = ingest_brain_dir(brain_root, default_model="pro")
+    spawns = [e for e in events if e.event_kind == "subagent_spawn"]
+    self_child2 = [e for e in spawns if e.agent_id == "child-2"]
+    assert len(self_child2) == 2
+    assert all(
+        (e.parent_agent_id, e.depth, e.resolved_model) == ("child-1", 2, "flash")
+        for e in self_child2
+    )
+
+    nested_child3 = next(e for e in spawns if e.agent_id == "child-3")
+    assert (nested_child3.parent_agent_id, nested_child3.depth, nested_child3.resolved_model) == (
+        "child-2",
+        3,
+        "flash",
+    )
+
+    nested_child3b = [e for e in spawns if e.agent_id == "child-3b"]
+    assert len(nested_child3b) == 2
+    assert all(
+        (e.parent_agent_id, e.depth, e.resolved_model) == ("child-2", 3, "flash")
+        for e in nested_child3b
+    )
+
+    self_child2t = [e for e in spawns if e.agent_id == "child-2t"]
+    assert len(self_child2t) == 2
+    assert all(
+        (e.parent_agent_id, e.depth, e.resolved_model) == ("child-1", 2, "flash")
+        for e in self_child2t
+    )
+
+    spawn_script = tmp_path / "emit_nested_spawns.py"
+    spawn_script.write_text(
+        "\n".join(
+            [
+                "import json",
+                "events = [",
+                "    {'event': 'subagent_spawn', 'agent_id': 'sub-1', 'role': 'planner', 'model': 'flash'},",
+                "    {'event': 'subagent_spawn', 'agent_id': 'sub-2', 'parent_agent_id': 'sub-1', 'role': 'worker', 'model': 'inherit'},",
+                "    {'event': 'subagent_spawn', 'agent_id': 'sub-2', 'parent_agent_id': 'sub-2', 'role': 'worker', 'model': 'inherit'},",
+                "    {'event': 'subagent_spawn', 'agent_id': 'sub-2', 'role': 'worker', 'model': 'inherit'},",
+                "]",
+                "for ev in events:",
+                "    print('[TELEMETRY] ' + json.dumps(ev))",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec = {
+        "run_id": "nested-spawn-subproc",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [{"id": "t1", "prompt": "Check readme.", "workspace_files": {"README.md": "# Hi\n"}}],
+        "arms": [{"label": "ctrl", "kind": "control", "overlay_files": {}}],
+    }
+    summary = OverlayEvalRunner().run_matrix(
+        spec,
+        tmp_path / "out_nested_subproc",
+        executor_cmd=f"{sys.executable} {spawn_script}",
+    )
+    assert summary["model_routing_ok"] is False
+    subproc_trace = [
+        ToolTraceEvent.from_dict(json.loads(line))
+        for line in Path(summary["cells"][0]["trace_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    subproc_spawns = [e for e in subproc_trace if e.event_kind == "subagent_spawn"]
+    assert [(s.agent_id, s.parent_agent_id, s.depth, s.resolved_model) for s in subproc_spawns] == [
+        ("sub-1", "root", 1, "flash"),
+        ("sub-2", "sub-1", 2, "flash"),
+        ("sub-2", "sub-1", 2, "flash"),
+        ("sub-2", "sub-1", 2, "flash"),
+    ]
+
