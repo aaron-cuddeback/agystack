@@ -833,12 +833,9 @@ describe("scoped-token REST fallbacks", () => {
 
     const reader = new GhGitHubReader(runner);
     const page1 = await reader.checkRollupPage(context, null);
-    expect(page1.endCursor).toBe("rest-page:2");
-    expect(page1.checks).toHaveLength(100);
-
-    const page2 = await reader.checkRollupPage(context, page1.endCursor);
-    expect(page2.endCursor).toBeNull();
-    expect(page2.checks.map((c) => c.name)).toEqual(["check-101"]);
+    expect(page1.endCursor).toBeNull();
+    expect(page1.checks).toHaveLength(101);
+    expect(page1.checks[100]?.name).toBe("check-101");
 
     const resolved = await resolveChecks(reader, context);
     expect(resolved.checks).toHaveLength(101);
@@ -941,6 +938,7 @@ describe("scoped-token REST fallbacks", () => {
       readonly label: string;
       readonly checkRuns: readonly unknown[];
       readonly workflowRuns: readonly unknown[];
+      readonly statusState: string;
       readonly statuses: readonly unknown[];
       readonly expected: "FAILURE" | "PENDING" | "SUCCESS";
     }[] = [
@@ -951,6 +949,7 @@ describe("scoped-token REST fallbacks", () => {
           { name: "test", status: "completed", conclusion: "failure" },
         ],
         workflowRuns: [],
+        statusState: "pending",
         statuses: [],
         expected: "FAILURE",
       },
@@ -962,6 +961,7 @@ describe("scoped-token REST fallbacks", () => {
         workflowRuns: [
           { id: 90, name: "Deploy", status: "in_progress", conclusion: null },
         ],
+        statusState: "pending",
         statuses: [],
         expected: "PENDING",
       },
@@ -971,6 +971,7 @@ describe("scoped-token REST fallbacks", () => {
           { name: "lint", status: "completed", conclusion: "success" },
         ],
         workflowRuns: [],
+        statusState: "success",
         statuses: [{ context: "gate", state: "success" }],
         expected: "SUCCESS",
       },
@@ -1025,7 +1026,7 @@ describe("scoped-token REST fallbacks", () => {
             restEndpoint(argv) ===
             "repos/owner/repo/commits/sha-head/status?per_page=100",
           reply: () => ({
-            stdout: { state: "pending", statuses: scenario.statuses },
+            stdout: { state: scenario.statusState, statuses: scenario.statuses },
           }),
         },
       ]);
@@ -1199,6 +1200,18 @@ describe("scoped-token REST fallbacks", () => {
     const threads = await resolveReviewThreads(new GhGitHubReader(runner), context);
     expect(threads).toEqual([
       {
+        id: "rest-thread:101",
+        firstComment: {
+          authorLogin: "cursor[bot]",
+          body: "Possible null deref\nRUN_ID: run-1",
+          path: "src/a.ts",
+          line: 10,
+          createdAt: "2026-01-01T00:01:00Z",
+        },
+        isBugbot: true,
+        bugbotReviewPasses: 2,
+      },
+      {
         id: "rest-thread:103",
         firstComment: {
           authorLogin: "bob",
@@ -1238,4 +1251,888 @@ describe("scoped-token REST fallbacks", () => {
   });
 });
 
+describe("Bugbot REST fallback fixes", () => {
+  it("deduplicates workflow runs across pages and drops superseded cancelled/stale runs", async () => {
+    const page1CheckRuns = Array.from({ length: 100 }, (_, index) => ({
+      id: index + 1,
+      name: `check-${index + 1}`,
+      status: "completed",
+      conclusion: "success",
+      html_url: `https://github.com/owner/repo/runs/${index + 1}`,
+    }));
+    const page1WorkflowRuns = [
+      {
+        id: 500,
+        workflow_id: 10,
+        name: "CI",
+        run_number: 1,
+        run_attempt: 1,
+        status: "completed",
+        conclusion: "cancelled",
+        html_url: "https://github.com/owner/repo/actions/runs/500",
+        check_suite_id: 2000,
+      },
+      {
+        id: 501,
+        workflow_id: 10,
+        name: "CI",
+        run_number: 2,
+        run_attempt: 1,
+        status: "completed",
+        conclusion: "stale",
+        html_url: "https://github.com/owner/repo/actions/runs/501",
+        check_suite_id: 2001,
+      },
+      {
+        id: 600,
+        workflow_id: 20,
+        name: "Lint",
+        run_number: 1,
+        run_attempt: 1,
+        status: "completed",
+        conclusion: "cancelled",
+        html_url: "https://github.com/owner/repo/actions/runs/600",
+        check_suite_id: 3000,
+      },
+      ...Array.from({ length: 97 }, (_, index) => ({
+        id: 1000 + index,
+        workflow_id: 10,
+        name: "CI",
+        run_number: index + 3,
+        run_attempt: 1,
+        status: "completed",
+        conclusion: "cancelled",
+        html_url: `https://github.com/owner/repo/actions/runs/${1000 + index}`,
+        check_suite_id: 5000 + index,
+      })),
+    ];
+
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "pr" && argv[2] === "checks",
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCheckRollup"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCommitStatuses"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-bug1" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+        reply: () => ({ stdout: [{ sha: "sha-bug1" }] }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-bug1/check-runs?per_page=100&page=1",
+        reply: () => ({ stdout: { check_runs: page1CheckRuns } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-bug1/check-runs?per_page=100&page=2",
+        reply: () => ({
+          stdout: {
+            check_runs: [
+              {
+                id: 101,
+                name: "test (3.12)",
+                status: "completed",
+                conclusion: "success",
+                details_url: "https://github.com/owner/repo/actions/runs/502/job/10",
+                html_url: "https://github.com/owner/repo/actions/runs/502/job/10",
+                app: { name: "GitHub Actions", slug: "github-actions" },
+                check_suite: { id: 2002 },
+              },
+              {
+                id: 102,
+                name: "Lint",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/runs/102",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-bug1&per_page=100&page=1",
+        reply: () => ({ stdout: { workflow_runs: page1WorkflowRuns } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-bug1&per_page=100&page=2",
+        reply: () => ({
+          stdout: {
+            workflow_runs: [
+              {
+                id: 502,
+                workflow_id: 10,
+                name: "CI",
+                run_number: 100,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/502",
+                check_suite_id: 2002,
+              },
+              {
+                id: 700,
+                workflow_id: 30,
+                name: "Deploy",
+                run_number: 1,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "cancelled",
+                html_url: "https://github.com/owner/repo/actions/runs/700",
+                check_suite_id: 4001,
+              },
+              {
+                id: 700,
+                workflow_id: 30,
+                name: "Deploy",
+                run_number: 1,
+                run_attempt: 2,
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/700",
+                check_suite_id: 4001,
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-bug1/status?per_page=100",
+        reply: () => ({ stdout: { state: "pending", statuses: [] } }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    const page = await reader.checkRollupPage(context, null);
+    expect(page.endCursor).toBeNull();
+    expect(page.checks.some((check) => check.kind === "failed")).toBe(false);
+    expect(page.checks.filter((check) => check.name === "CI")).toHaveLength(0);
+    expect(page.checks.filter((check) => check.name === "Lint")).toHaveLength(1);
+    expect(page.checks.filter((check) => check.name === "Deploy")).toEqual([
+      {
+        name: "Deploy",
+        description: "",
+        link: "https://github.com/owner/repo/actions/runs/700",
+        workflow: "Deploy",
+        kind: "passed",
+        reportedState: "SUCCESS",
+      },
+    ]);
+    expect(await reader.commitRollups(context)).toEqual([
+      { oid: "sha-bug1", state: "SUCCESS" },
+    ]);
+  });
+
+  it("keeps outdated and file-level REST inline review threads unresolved (fail closed)", async () => {
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => isGraphqlQuery(argv, "ReviewThreads"),
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-bug2" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/comments?per_page=100",
+        reply: () => ({
+          stdout: [
+            {
+              id: 11,
+              in_reply_to_id: null,
+              body: "Fix race condition",
+              path: "src/a.ts",
+              line: null,
+              original_line: 15,
+              position: null,
+              created_at: "2026-01-01T00:01:00Z",
+              user: { login: "alice" },
+            },
+            {
+              id: 12,
+              in_reply_to_id: 11,
+              body: "Looks done\ndone",
+              path: "src/a.ts",
+              line: null,
+              original_line: 15,
+              position: null,
+              created_at: "2026-01-01T00:02:00Z",
+              user: { login: "dev" },
+            },
+            {
+              id: 13,
+              in_reply_to_id: null,
+              body: "File-level concern\nChecklist:\n[x] checked locally\nfixed",
+              path: "src/file.ts",
+              line: null,
+              original_line: null,
+              position: null,
+              created_at: "2026-01-01T00:03:00Z",
+              user: { login: "bob" },
+            },
+          ],
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/reviews?per_page=100",
+        reply: () => ({ stdout: [] }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/issues/42/comments?per_page=100",
+        reply: () => ({ stdout: [] }),
+      },
+    ]);
+
+    const threads = await resolveReviewThreads(new GhGitHubReader(runner), context);
+    expect(threads.map((thread) => thread.id)).toEqual([
+      "rest-thread:11",
+      "rest-thread:13",
+    ]);
+  });
+
+  it("ignores non-Bugbot security discussions, tracks latest decisive review state, and skips clean Bugbot summaries", async () => {
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => isGraphqlQuery(argv, "ReviewThreads"),
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-bug3" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/comments?per_page=100",
+        reply: () => ({ stdout: [] }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/reviews?per_page=100",
+        reply: () => ({
+          stdout: [
+            {
+              id: 201,
+              state: "CHANGES_REQUESTED",
+              body: "Fix issue",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:01:00Z",
+              user: { login: "alice" },
+            },
+            {
+              id: 202,
+              state: "APPROVED",
+              body: "LGTM now",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:02:00Z",
+              user: { login: "alice" },
+            },
+            {
+              id: 203,
+              state: "CHANGES_REQUESTED",
+              body: "Old block",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:01:00Z",
+              user: { login: "bob" },
+            },
+            {
+              id: 204,
+              state: "DISMISSED",
+              body: "Dismissed",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:02:00Z",
+              user: { login: "bob" },
+            },
+            {
+              id: 205,
+              state: "CHANGES_REQUESTED",
+              body: "Still needs fix",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:01:00Z",
+              user: { login: "carol" },
+            },
+            {
+              id: 206,
+              state: "COMMENTED",
+              body: "Following up on thread",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:02:00Z",
+              user: { login: "carol" },
+            },
+            {
+              id: 207,
+              state: "COMMENTED",
+              body: "Security note from human reviewer",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:03:00Z",
+              user: { login: "security-lead" },
+            },
+            {
+              id: 208,
+              state: "COMMENTED",
+              body: "Cursor Bugbot reviewed your changes and found 0 issues.",
+              commit_id: "sha-bug3",
+              submitted_at: "2026-01-01T00:04:00Z",
+              user: { login: "cursor[bot]" },
+            },
+          ],
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/issues/42/comments?per_page=100",
+        reply: () => ({
+          stdout: [
+            {
+              id: 301,
+              body: "Reviewed the security implications and looks good.",
+              created_at: "2026-01-01T00:05:00Z",
+              user: { login: "security-engineer" },
+            },
+            {
+              id: 302,
+              body: "Automated security review dependency notice.",
+              created_at: "2026-01-01T00:06:00Z",
+              user: { login: "dependabot[bot]" },
+            },
+            {
+              id: 303,
+              body: "Cursor Bugbot found no potential issues.",
+              created_at: "2026-01-01T00:07:00Z",
+              user: { login: "cursor[bot]" },
+            },
+          ],
+        }),
+      },
+    ]);
+
+    const threads = await resolveReviewThreads(new GhGitHubReader(runner), context);
+    expect(threads.map((thread) => thread.id)).toEqual(["rest-review:205"]);
+  });
+
+  it("skips non-blocking Bugbot summary reviews when inline threads exist", async () => {
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => isGraphqlQuery(argv, "ReviewThreads"),
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-summary" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/comments?per_page=100",
+        reply: () => ({
+          stdout: [
+            {
+              id: 501,
+              pull_request_review_id: 901,
+              in_reply_to_id: null,
+              body: "Bug here\nRUN_ID: run-inline",
+              path: "src/a.ts",
+              line: 10,
+              original_line: 10,
+              position: 1,
+              created_at: "2026-01-01T00:01:00Z",
+              user: { login: "cursor[bot]" },
+            },
+          ],
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/reviews?per_page=100",
+        reply: () => ({
+          stdout: [
+            {
+              id: 901,
+              state: "COMMENTED",
+              body: "Cursor Bugbot reviewed your changes and left 1 inline comment.",
+              commit_id: "sha-summary",
+              submitted_at: "2026-01-01T00:01:05Z",
+              user: { login: "cursor[bot]" },
+            },
+            {
+              id: 902,
+              state: "COMMENTED",
+              body: "Cursor Bugbot has reviewed this commit.",
+              commit_id: "sha-summary",
+              submitted_at: "2026-01-01T00:02:00Z",
+              user: { login: "cursor[bot]" },
+            },
+          ],
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/issues/42/comments?per_page=100",
+        reply: () => ({ stdout: [] }),
+      },
+    ]);
+
+    const threads = await resolveReviewThreads(new GhGitHubReader(runner), context);
+    expect(threads.map((thread) => thread.id)).toEqual(["rest-thread:501"]);
+  });
+
+  it("throws retryable WatcherQueryError on mid-pagination GraphQL errors instead of mixing REST", async () => {
+    const { runner, calls } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "pr" && argv[2] === "checks",
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) =>
+          isGraphqlQuery(argv, "PrCheckRollup") &&
+          !argv.some((arg) => arg.startsWith("after=")),
+        reply: () => ({
+          stdout: {
+            data: {
+              repository: {
+                pullRequest: {
+                  commits: {
+                    nodes: [
+                      {
+                        commit: {
+                          statusCheckRollup: {
+                            contexts: {
+                              pageInfo: { hasNextPage: true, endCursor: "gql-c1" },
+                              nodes: [
+                                {
+                                  __typename: "CheckRun",
+                                  name: "page1-check",
+                                  status: "COMPLETED",
+                                  conclusion: "SUCCESS",
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          isGraphqlQuery(argv, "PrCheckRollup") &&
+          argv.includes("after=gql-c1"),
+        reply: () => ({
+          stdout: {
+            errors: [{ message: "Internal GraphQL error on page 2" }],
+            data: null,
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          isGraphqlQuery(argv, "ReviewThreads") &&
+          !argv.some((arg) => arg.startsWith("after=")),
+        reply: () => ({
+          stdout: {
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: true, endCursor: "gql-t1" },
+                    nodes: [],
+                  },
+                },
+              },
+            },
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          isGraphqlQuery(argv, "ReviewThreads") &&
+          argv.includes("after=gql-t1"),
+        reply: () => ({
+          stdout: {
+            errors: [{ message: "Internal GraphQL error on page 2" }],
+            data: null,
+          },
+        }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    await expect(resolveChecks(reader, context)).rejects.toMatchObject({
+      failure: { retryable: true },
+    });
+    await expect(resolveReviewThreads(reader, context)).rejects.toMatchObject({
+      failure: { retryable: true },
+    });
+    expect(calls.some((call) => call.includes("check-runs"))).toBe(false);
+    expect(calls.some((call) => call.includes("pulls/42/comments"))).toBe(false);
+  });
+
+  it("paginates commit statuses, reviews, comments, and factors combined status state into aggregateRollupState", async () => {
+    const page1Statuses = Array.from({ length: 100 }, (_, index) => ({
+      context: `status-${index + 1}`,
+      state: "success",
+    }));
+    const page1Comments = Array.from({ length: 100 }, (_, index) => ({
+      id: index + 1,
+      in_reply_to_id: null,
+      body: `comment-${index + 1}`,
+      path: "src/a.ts",
+      line: index + 1,
+      original_line: index + 1,
+      position: 1,
+      created_at: "2026-01-01T00:00:00Z",
+      user: { login: "alice" },
+    }));
+    const page1Reviews = Array.from({ length: 100 }, (_, index) => ({
+      id: 1000 + index,
+      state: "COMMENTED",
+      body: "note",
+      commit_id: "sha-bug5",
+      submitted_at: "2026-01-01T00:00:00Z",
+      user: { login: `commenter-${index}` },
+    }));
+    const page1IssueComments = Array.from({ length: 100 }, (_, index) => ({
+      id: 2000 + index,
+      body: "discussion",
+      created_at: "2026-01-01T00:00:00Z",
+      user: { login: `human-${index}` },
+    }));
+
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "pr" && argv[2] === "checks",
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCheckRollup"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCommitStatuses"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "ReviewThreads"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-bug5" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+        reply: () => ({ stdout: [{ sha: "sha-bug5" }] }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-bug5/check-runs?per_page=100&page=1",
+        reply: () => ({ stdout: { check_runs: [] } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-bug5&per_page=100&page=1",
+        reply: () => ({ stdout: { workflow_runs: [] } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-bug5/status?per_page=100",
+        reply: () => ({ stdout: { state: "failure", statuses: page1Statuses } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-bug5/status?per_page=100&page=2",
+        reply: () => ({
+          stdout: {
+            state: "failure",
+            statuses: [{ context: "ci/page-2", state: "failure" }],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/comments?per_page=100",
+        reply: () => ({ stdout: page1Comments }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/comments?per_page=100&page=2",
+        reply: () => ({
+          stdout: [
+            {
+              id: 101,
+              in_reply_to_id: null,
+              body: "late inline comment",
+              path: "src/b.ts",
+              line: 5,
+              original_line: 5,
+              position: 1,
+              created_at: "2026-01-01T00:01:00Z",
+              user: { login: "bob" },
+            },
+          ],
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/reviews?per_page=100",
+        reply: () => ({ stdout: page1Reviews }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/reviews?per_page=100&page=2",
+        reply: () => ({
+          stdout: [
+            {
+              id: 1101,
+              state: "CHANGES_REQUESTED",
+              body: "late review block",
+              commit_id: "sha-bug5",
+              submitted_at: "2026-01-01T00:02:00Z",
+              user: { login: "reviewer-101" },
+            },
+          ],
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/issues/42/comments?per_page=100",
+        reply: () => ({ stdout: page1IssueComments }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/issues/42/comments?per_page=100&page=2",
+        reply: () => ({
+          stdout: [
+            {
+              id: 2101,
+              body: "Late Bugbot finding\nCURSOR_AUTOMATION_ID: run-101",
+              created_at: "2026-01-01T00:03:00Z",
+              user: { login: "cursor[bot]" },
+            },
+          ],
+        }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    const checks = await resolveChecks(reader, context);
+    expect(checks.checks.some((check) => check.name === "ci/page-2" && check.kind === "failed")).toBe(true);
+    expect(await reader.commitRollups(context)).toEqual([
+      { oid: "sha-bug5", state: "FAILURE" },
+    ]);
+
+    const threads = await resolveReviewThreads(reader, context);
+    expect(threads).toHaveLength(103);
+    expect(threads.some((thread) => thread.id === "rest-thread:101")).toBe(true);
+    expect(threads.some((thread) => thread.id === "rest-review:1101")).toBe(true);
+    expect(threads.some((thread) => thread.id === "rest-issue-comment:2101")).toBe(true);
+  });
+
+  it("factors top-level combined status state into commitRollups even when page 1 statuses are passing", async () => {
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCommitStatuses"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-combined" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+        reply: () => ({ stdout: [{ sha: "sha-combined" }] }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-combined/check-runs?per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            check_runs: [
+              { name: "lint", status: "completed", conclusion: "success" },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-combined&per_page=100&page=1",
+        reply: () => ({ stdout: { workflow_runs: [] } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-combined/status?per_page=100",
+        reply: () => ({
+          stdout: {
+            state: "error",
+            statuses: [{ context: "ci/one", state: "success" }],
+          },
+        }),
+      },
+    ]);
+
+    expect(await new GhGitHubReader(runner).commitRollups(context)).toEqual([
+      { oid: "sha-combined", state: "ERROR" },
+    ]);
+  });
+
+  it("groups workflow runs by path or name when workflow_id is omitted and uses id tie-breaking", async () => {
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCheckRollup"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-key" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-key/check-runs?per_page=100&page=1",
+        reply: () => ({ stdout: { check_runs: [] } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-key&per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            workflow_runs: [
+              {
+                id: 10,
+                path: ".github/workflows/release.yml",
+                name: "Release",
+                status: "completed",
+                conclusion: "cancelled",
+                html_url: "https://github.com/owner/repo/actions/runs/10",
+              },
+              {
+                id: 11,
+                path: ".github/workflows/release.yml",
+                name: "Release",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/11",
+              },
+              {
+                id: 20,
+                name: "Smoke",
+                status: "completed",
+                conclusion: "stale",
+                html_url: "https://github.com/owner/repo/actions/runs/20",
+              },
+              {
+                id: 21,
+                name: "Smoke",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/21",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-key/status?per_page=100",
+        reply: () => ({ stdout: { state: "pending", statuses: [] } }),
+      },
+    ]);
+
+    const page = await new GhGitHubReader(runner).checkRollupPage(context, null);
+    expect(page.checks.map((check) => [check.name, check.kind])).toEqual([
+      ["Release", "passed"],
+      ["Smoke", "passed"],
+    ]);
+  });
+
+  it("throws retryable WatcherQueryError when mid-pagination GraphQL returns 403 or null statusCheckRollup", async () => {
+    const { runner, calls } = createFakeRunner([
+      {
+        match: (argv) =>
+          isGraphqlQuery(argv, "PrCheckRollup") &&
+          argv.includes("after=cursor-null"),
+        reply: () => ({
+          stdout: {
+            data: {
+              repository: {
+                pullRequest: {
+                  commits: { nodes: [{ commit: { statusCheckRollup: null } }] },
+                },
+              },
+            },
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          isGraphqlQuery(argv, "ReviewThreads") &&
+          argv.includes("after=cursor-403"),
+        reply: () => ({
+          code: 1,
+          stderr: "Resource not accessible by integration (HTTP 403)",
+        }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    await expect(
+      reader.checkRollupPage(context, "cursor-null")
+    ).rejects.toMatchObject({ failure: { retryable: true } });
+    await expect(
+      reader.reviewThreadPage(context, "cursor-403")
+    ).rejects.toMatchObject({ failure: { retryable: true } });
+    expect(calls.some((call) => call.includes("pulls/42"))).toBe(false);
+  });
+});
 
