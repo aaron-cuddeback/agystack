@@ -51,6 +51,76 @@ LEGACY_TOOL_ARG_RE = re.compile(
     r"|readonly:\s*(?:true|false)"
 )
 
+ANTIGRAVITY_TOOL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "view_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "view_file_outline",
+        "view_code_item",
+        "run_command",
+        "manage_task",
+        "command_status",
+        "send_command_input",
+        "read_terminal",
+        "invoke_subagent",
+        "manage_subagents",
+        "define_subagent",
+        "send_message",
+        "swarm",
+        "ask_question",
+        "generate_image",
+        "google_search",
+        "browse",
+        "read_url_content",
+        "view_content_chunk",
+        "browser_subagent",
+        "run_workflow",
+        "create_trigger",
+        "delete_trigger",
+        "get_trigger",
+        "list_triggers",
+        "update_trigger",
+        "list_skills",
+        "lookup_skill",
+        "lookup_skills",
+        "get_skill_resources",
+        "save_skill",
+        "update_skill",
+        "delete_skill",
+        "create_github_repository",
+        "fork_github_repository",
+        "detach_github_repository",
+        "attach_project_resource",
+        "list_resources",
+        "read_resource",
+    }
+)
+
+BANNED_ANTIGRAVITY_TOOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("phantom_schedule_call", re.compile(r"(?<!/)\bschedule\(")),
+    (
+        "phantom_schedule_spaced_call",
+        re.compile(r"(?<!/)\bschedule\s+\(\s*(?:\)|[A-Za-z_][A-Za-z0-9_]*\s*[:=])"),
+    ),
+    ("phantom_schedule_backtick", re.compile(r"(?<!/)`schedule`")),
+    (
+        "deprecated_schedule_arg",
+        re.compile(r"\b(?:TimerCondition|DurationSeconds|CronExpression)\b"),
+    ),
+    (
+        "legacy_file_or_search_tool",
+        re.compile(
+            r"\b(?:edit_file|write_file|search_web|multi_edit|apply_patch|todo_write|str_replace_editor|bash_tool)\b"
+        ),
+    ),
+    ("legacy_read_file_tool", re.compile(r"\bread_file\b")),
+)
+
 
 class CheckStatus(str, Enum):
     PASS = "pass"
@@ -567,6 +637,252 @@ def check_cursor_leakage(
     )
 
 
+_AGENT_FRONTMATTER_RE = re.compile(
+    r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL
+)
+
+
+def _strip_yaml_inline_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and (
+        (value.startswith('"') and value.endswith('"'))
+        or (value.startswith("'") and value.endswith("'"))
+    ):
+        return value[1:-1]
+    return value
+
+
+def _extract_agent_tools(
+    content: str,
+) -> tuple[list[tuple[int, str]], set[int], str | None]:
+    match = _AGENT_FRONTMATTER_RE.match(content)
+    if match is None:
+        return [], set(), None
+
+    fm_lines = match.group(1).splitlines()
+    tools_with_lines: list[tuple[int, str]] = []
+    tools_line_numbers: set[int] = set()
+    mode: str | None = None  # "flow" | "block"
+    saw_tools_key = False
+    tools_key_lineno = 0
+
+    for idx, raw_line in enumerate(fm_lines):
+        lineno = idx + 2
+        cleaned = _strip_yaml_inline_comment(raw_line)
+        stripped = cleaned.strip()
+        if not stripped:
+            if mode is not None:
+                tools_line_numbers.add(lineno)
+            continue
+
+        if mode == "flow":
+            tools_line_numbers.add(lineno)
+            closing = stripped.endswith("]")
+            chunk = stripped[:-1] if closing else stripped
+            for piece in chunk.split(","):
+                item = _strip_yaml_quotes(piece.strip())
+                if item:
+                    tools_with_lines.append((lineno, item))
+            if closing:
+                mode = None
+                if not tools_with_lines:
+                    return (
+                        [],
+                        tools_line_numbers,
+                        f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list",
+                    )
+                return tools_with_lines, tools_line_numbers, None
+            continue
+
+        if mode == "block":
+            if stripped == "-" or stripped.startswith("- "):
+                tools_line_numbers.add(lineno)
+                item = _strip_yaml_quotes(stripped[1:])
+                if item:
+                    tools_with_lines.append((lineno, item))
+                continue
+            mode = None
+            if not tools_with_lines:
+                return (
+                    [],
+                    tools_line_numbers,
+                    f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list",
+                )
+            return tools_with_lines, tools_line_numbers, None
+
+        if ":" in cleaned:
+            key, val = cleaned.split(":", 1)
+            if key.strip() == "tools":
+                saw_tools_key = True
+                tools_key_lineno = lineno
+                tools_line_numbers.add(lineno)
+                val_s = val.strip()
+                if val_s.startswith("["):
+                    if val_s.endswith("]"):
+                        inner = val_s[1:-1].strip()
+                        for piece in inner.split(","):
+                            item = _strip_yaml_quotes(piece.strip())
+                            if item:
+                                tools_with_lines.append((lineno, item))
+                        if not tools_with_lines:
+                            return (
+                                [],
+                                tools_line_numbers,
+                                f"{lineno}: agent frontmatter 'tools' must be a non-empty list",
+                            )
+                        return tools_with_lines, tools_line_numbers, None
+                    inner = val_s[1:].strip()
+                    for piece in inner.split(","):
+                        item = _strip_yaml_quotes(piece.strip())
+                        if item:
+                            tools_with_lines.append((lineno, item))
+                    mode = "flow"
+                elif not val_s:
+                    mode = "block"
+                else:
+                    return (
+                        [],
+                        tools_line_numbers,
+                        f"{lineno}: agent frontmatter 'tools' must be a list",
+                    )
+
+    if mode == "flow":
+        return (
+            [],
+            tools_line_numbers,
+            f"{tools_key_lineno}: unclosed flow list for agent frontmatter 'tools'",
+        )
+    if saw_tools_key and not tools_with_lines:
+        return (
+            [],
+            tools_line_numbers,
+            f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list",
+        )
+    return tools_with_lines, tools_line_numbers, None
+
+
+def _iter_layer2_markdown_docs(
+    repo_root: Path, target_ref: str | None
+) -> list[tuple[str, str]]:
+    docs: list[tuple[str, str]] = []
+    if target_ref is None:
+        for top_dir in ("rules", "agents", "docs", "skills"):
+            root = repo_root / top_dir
+            if not root.is_dir():
+                continue
+            for md_path in sorted(root.rglob("*.md")):
+                rel_path = md_path.relative_to(repo_root)
+                if _is_excluded_doc(rel_path):
+                    continue
+                rel_posix = rel_path.as_posix()
+                if top_dir == "skills" and not is_exempt_skill_path(rel_posix):
+                    continue
+                docs.append((rel_posix, md_path.read_text(encoding="utf-8")))
+        return docs
+
+    proc = _run_git(
+        repo_root,
+        [
+            "ls-tree",
+            "-r",
+            "--name-only",
+            target_ref,
+            "--",
+            "rules",
+            "agents",
+            "docs",
+            "skills",
+        ],
+        check=False,
+    )
+    if proc.returncode != 0:
+        return docs
+    for raw in sorted(proc.stdout.splitlines()):
+        rel_posix = raw.strip()
+        if not rel_posix.endswith(".md"):
+            continue
+        if _is_excluded_doc(Path(rel_posix)):
+            continue
+        if rel_posix.startswith("skills/") and not is_exempt_skill_path(rel_posix):
+            continue
+        blob = _git_show_bytes(repo_root, target_ref, rel_posix)
+        if blob is not None:
+            docs.append((rel_posix, blob.decode("utf-8")))
+    return docs
+
+
+def check_antigravity_tool_allowlist(
+    *, repo_root: Path, target_ref: str | None = None
+) -> CheckResult:
+    """Check 4: Enforce live Antigravity tool allowlist across Layer-2 docs and agents."""
+    docs = _iter_layer2_markdown_docs(repo_root, target_ref)
+    violations: list[str] = []
+
+    for rel_posix, content in docs:
+        tools_line_numbers: set[int] = set()
+        if rel_posix.startswith("agents/"):
+            tools_with_lines, tools_line_numbers, parse_err = _extract_agent_tools(
+                content
+            )
+            if parse_err is not None:
+                violations.append(f"{rel_posix}:{parse_err}")
+                tools_line_numbers = set()
+            else:
+                for lineno, tool_name in tools_with_lines:
+                    if tool_name not in ANTIGRAVITY_TOOL_ALLOWLIST:
+                        violations.append(
+                            f"{rel_posix}:{lineno}: agent frontmatter tool {tool_name!r} "
+                            f"is not in ANTIGRAVITY_TOOL_ALLOWLIST"
+                        )
+
+        for lineno, line in enumerate(content.splitlines(), 1):
+            if lineno in tools_line_numbers:
+                continue
+            if _is_allowed_legacy_mapping_row(rel_posix, line):
+                continue
+            for pattern_name, pattern in BANNED_ANTIGRAVITY_TOOL_PATTERNS:
+                match = pattern.search(line)
+                if not match:
+                    continue
+                if pattern_name == "legacy_read_file_tool" and "browser_sandbox" in line:
+                    continue
+                violations.append(
+                    f"{rel_posix}:{lineno}: disallowed {pattern_name} ({match.group(0)!r})"
+                )
+                break
+
+    if violations:
+        return CheckResult(
+            name="antigravity_tool_allowlist",
+            status=CheckStatus.FAIL,
+            summary=f"{len(violations)} Antigravity tool allowlist violation(s)",
+            violations=violations,
+        )
+
+    return CheckResult(
+        name="antigravity_tool_allowlist",
+        status=CheckStatus.PASS,
+        summary=(
+            f"Verified {len(docs)} Layer-2 markdown files against "
+            f"{len(ANTIGRAVITY_TOOL_ALLOWLIST)} allowlisted Antigravity tools"
+        ),
+    )
+
+
 def run_purity_checks(
     *,
     repo_root: Path,
@@ -609,6 +925,7 @@ def run_purity_checks(
             target_ref=target_ref,
         ),
         check_cursor_leakage(repo_root=repo_root, target_ref=target_ref),
+        check_antigravity_tool_allowlist(repo_root=repo_root, target_ref=target_ref),
     ]
     return PurityReport(checks=checks)
 

@@ -10,7 +10,7 @@ Here is what you will learn.
 4. [Design the change](./04-design.md). `/architect`, `/arena`, `/cloud-swarm`, `/interrogate`, prototypes, and plans before code locks in a shape.
 5. [Build and clean the change](./05-build-and-clean.md). The build playbooks, `/tdd`, `/deslop`, `/unslop`, and `/no-comments`.
 6. [Verify and ship](./06-verify-and-ship.md). Prove behavior on the real app, formally verify what tests rarely reach, vet numbers with `/benchmark-checklist`, then open a focused PR and drive it to merged.
-7. [Run work while you sleep](./07-overnight.md). Trust before loops, an overnight contract using `/goal` and `schedule`, a decision log you can audit, and playbooks that scale past one agent.
+7. [Run work while you sleep](./07-overnight.md). Trust before loops, an overnight contract using `/goal` and `/schedule` (`create_trigger`), a decision log you can audit, and playbooks that scale past one agent.
 8. [Steer with principle names](./08-principles.md). The 24 names that redirect an agent mid-task.
 9. [Make it yours](./09-make-it-yours.md). Your own mode, `/correct` for repeated mistakes, and how to test a skill change.
 10. [Recipes and pitfalls](./10-recipes-and-pitfalls.md). Prompts to copy and mistakes to skip.

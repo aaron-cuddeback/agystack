@@ -15,7 +15,13 @@ PSTACK_LIVE_DIR = Path("/tmp/rearch_cursor_plugins/pstack")
 PRE_REVERT_SHA = "329240ce301b217d7269ce3d65cc5e2bbab78a4c"
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from check_upstream_purity import CheckStatus, check_fork_pollution, main
+from check_upstream_purity import (
+    ANTIGRAVITY_TOOL_ALLOWLIST,
+    CheckStatus,
+    check_antigravity_tool_allowlist,
+    check_fork_pollution,
+    main,
+)
 
 
 def _run_purity(
@@ -192,6 +198,7 @@ def test_clean_branch_head_passes_all_purity_checks():
     assert by_name["pstack_base_parity"]["status"] == "pass"
     assert by_name["fork_pollution_guard"]["status"] == "pass"
     assert by_name["cursor_token_leakage"]["status"] == "pass"
+    assert by_name["antigravity_tool_allowlist"]["status"] == "pass"
 
     if PSTACK_LIVE_DIR.is_dir():
         live_proc = _run_purity("--pstack-dir", str(PSTACK_LIVE_DIR), "--json")
@@ -310,6 +317,7 @@ def test_skips_history_check_when_base_sha_absent_and_catches_cursor_leakage():
         assert by_name["pstack_base_parity"]["status"] == "pass"
         assert by_name["fork_pollution_guard"]["status"] == "skip"
         assert by_name["cursor_token_leakage"]["status"] == "pass"
+        assert by_name["antigravity_tool_allowlist"]["status"] == "pass"
 
         # Inject Cursor token leakage in an adapter skill -> Check 3 fails.
         leaked = repo / "skills" / "agystack" / "SKILL.md"
@@ -384,3 +392,105 @@ def test_merge_commit_pollution_rejected_even_after_approved_port(
     assert result.status == CheckStatus.FAIL
     assert any("unattributed merge edit" in v for v in result.violations)
     assert main(["--repo", str(repo)]) == 1
+
+
+def test_check_antigravity_tool_allowlist_passes_on_repo() -> None:
+    result = check_antigravity_tool_allowlist(repo_root=REPO_ROOT)
+    assert result.status == CheckStatus.PASS, result.violations
+    assert result.violations == []
+
+
+def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_allowances(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+
+    # Allowed patterns: /schedule slash command, plain-English schedule prose, browser_sandbox read_file,
+    # valid agent frontmatter tools, and frozen Layer-1 skill prose.
+    (repo / "docs" / "guide").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "guide" / "07-overnight.md").write_text(
+        "Use `/goal` with `/schedule` (`create_trigger`).\n"
+        "Maintain an active heartbeat schedule (every 60-120s).\n"
+        "Stage files in `browser_sandbox/references/mock.png` for `read_file` inspection.\n",
+        encoding="utf-8",
+    )
+    (repo / "agents" / "poteto-agent.md").write_text(
+        "---\n"
+        "name: poteto-agent\n"
+        "tools: [view_file, replace_file_content, create_trigger, delete_trigger]\n"
+        "---\n"
+        "Use `create_trigger` and `delete_trigger`.\n",
+        encoding="utf-8",
+    )
+    (repo / "skills" / "why").mkdir(parents=True, exist_ok=True)
+    (repo / "skills" / "why" / "SKILL.md").write_text(
+        'Frozen Layer-1 file with TimerCondition: "never" and `schedule`.\n',
+        encoding="utf-8",
+    )
+
+    clean_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert clean_res.status == CheckStatus.PASS, clean_res.violations
+
+    # Reject phantom schedule(DurationSeconds: 300), TimerCondition, backticked `schedule`, `edit_file`,
+    # bare `read_file`, and unknown tools in agents/poteto-agent.md frontmatter.
+    (repo / "rules" / "AGENTS.md").write_text(
+        'Arm schedule(DurationSeconds: 300, TimerCondition: "never").\n',
+        encoding="utf-8",
+    )
+    (repo / "skills" / "agystack" / "SKILL.md").write_text(
+        "Pair `/goal` with `schedule` and CronExpression.\n"
+        "Call `edit_file` and `read_file` directly.\n",
+        encoding="utf-8",
+    )
+    (repo / "agents" / "poteto-agent.md").write_text(
+        "---\n"
+        "name: poteto-agent\n"
+        "tools: [view_file, phantom_tool]\n"
+        "---\n"
+        "Body.\n",
+        encoding="utf-8",
+    )
+
+    bad_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert bad_res.status == CheckStatus.FAIL
+    joined = "\n".join(bad_res.violations)
+    assert "rules/AGENTS.md:1" in joined
+    assert "skills/agystack/SKILL.md:1" in joined
+    assert "skills/agystack/SKILL.md:2" in joined
+    assert "agents/poteto-agent.md:3" in joined
+    assert "phantom_tool" in joined
+    assert "skills/why/SKILL.md" not in joined
+
+    # Also test TimerCondition alone, CronExpression alone, multiline frontmatter tools, and git target_ref mode.
+    assert "view_file" in ANTIGRAVITY_TOOL_ALLOWLIST
+    (repo / "rules" / "AGENTS.md").write_text('TimerCondition: "never"\n', encoding="utf-8")
+    (repo / "skills" / "agystack" / "SKILL.md").write_text("CronExpression\n", encoding="utf-8")
+    (repo / "agents" / "poteto-agent.md").write_text(
+        "---\n"
+        "name: poteto-agent\n"
+        "tools:\n"
+        "  - view_file\n"
+        "  - bogus_agent_tool\n"
+        "---\n"
+        "Body.\n",
+        encoding="utf-8",
+    )
+    sha = _commit_files(
+        repo,
+        {
+            "rules/AGENTS.md": 'TimerCondition: "never"\n',
+            "skills/agystack/SKILL.md": "CronExpression\n",
+            "agents/poteto-agent.md": (repo / "agents" / "poteto-agent.md").read_text(
+                encoding="utf-8"
+            ),
+        },
+        "test: inject check 4 violations",
+    )
+    ref_res = check_antigravity_tool_allowlist(repo_root=repo, target_ref=sha)
+    assert ref_res.status == CheckStatus.FAIL
+    ref_joined = "\n".join(ref_res.violations)
+    assert "rules/AGENTS.md:1" in ref_joined
+    assert "skills/agystack/SKILL.md:1" in ref_joined
+    assert "bogus_agent_tool" in ref_joined
+    assert _run_purity("--repo", str(repo), "--target-ref", sha, "--json").returncode != 0
+

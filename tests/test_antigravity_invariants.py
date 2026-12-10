@@ -455,6 +455,73 @@ class TestAntigravityInvariants(unittest.TestCase):
             self.assertTrue(any("bad-bypass/SKILL.md:2" in v for v in violations))
             self.assertTrue(any("bad-bypass/SKILL.md:3" in v for v in violations))
 
+    def test_antigravity_tools_runtime_fixes_a1_to_a5(self):
+        tools_ref = _read_repo_file("skills/poteto-mode/references/antigravity-tools.md")
+        # A1: Non-empty status sentence on tool_calls: [] yield
+        self.assertIn("brief non-empty status sentence", tools_ref)
+        self.assertIn("tool_calls: []", tools_ref)
+        self.assertIn("empty output text with zero tool calls fails model output validation", tools_ref)
+
+        # A2: Explicit temporary git worktree with Workspace: "inherit" when Workspace: "branch" is blocked
+        self.assertIn("git worktree", tools_ref)
+        self.assertIn('Workspace: "inherit"', tools_ref)
+        self.assertIn('blocks `Workspace: "branch"`', tools_ref)
+
+        # A3: W >= nproc single-process pytest -n 0 per worktree
+        self.assertIn("W >= nproc", tools_ref)
+        self.assertIn("pytest -n 0", tools_ref)
+        self.assertIn("-n auto", tools_ref)
+
+        # A4: Live Antigravity tool names and fallbacks
+        self.assertIn('TypeName: "self"', tools_ref)
+        self.assertIn('TypeName: "research"', tools_ref)
+        self.assertIn("create_trigger", tools_ref)
+        self.assertIn("delete_trigger", tools_ref)
+        self.assertIn("without calling `create_trigger`", tools_ref)
+        self.assertIn("strictly for background `run_command` OS processes", tools_ref)
+        self.assertIn("where Dynamic Workflows are enabled", tools_ref)
+        for removed in ("schedule(", "`schedule`", "TimerCondition", "DurationSeconds", "CronExpression"):
+            self.assertNotIn(removed, tools_ref, f"antigravity-tools.md still has {removed!r}")
+
+        # A5: ~/.gemini/jetski/brain/ discovery and fallbacks
+        self.assertIn("~/.gemini/jetski/brain/", tools_ref)
+        self.assertIn("~/.gemini/antigravity/brain/", tools_ref)
+        self.assertIn("~/.gemini/antigravity-ide/brain/", tools_ref)
+        self.assertIn(".system_generated/tasks/task-*.log", tools_ref)
+        self.assertIn("decisions.tsv", tools_ref)
+        self.assertIn("scratch/", tools_ref)
+
+    def test_setup_agystack_a8_and_rule1_rule3_alignment(self):
+        setup_skill = _read_repo_file("skills/setup-agystack/SKILL.md")
+
+        # A8: Project and ADC quota-project setup after headless login
+        req_match = re.search(
+            r"2\. \*\*Check Requirements\*\*:(.*?)3\. \*\*Select Project\*\*:",
+            setup_skill,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(req_match, "setup-agystack/SKILL.md missing Check Requirements block")
+        req_block = req_match.group(1)
+        self.assertIn("--no-browser --update-adc", req_block)
+        self.assertIn("--no-launch-browser --update-adc", req_block)
+        self.assertIn("gcloud config set project <PROJECT_ID>", req_block)
+        self.assertIn("gcloud auth application-default set-quota-project <PROJECT_ID>", req_block)
+
+        # Rule 1 & Rule 3 alignment after Preset 2 code block in Step 5
+        step5_tail = re.search(
+            r"\*\*Preset 2:.*?```[^\n]*\n.*?```(.*?)### 6\. Confirm",
+            setup_skill,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(step5_tail, "setup-agystack/SKILL.md missing Preset 2 tail before Step 6")
+        tail_text = step5_tail.group(1)
+        self.assertIn("create_trigger", tail_text)
+        self.assertIn("delete_trigger", tail_text)
+        self.assertIn("without `create_trigger`", tail_text)
+        self.assertIn('Action: "kill"', tail_text)
+        self.assertIn('Model: "inherit"', tail_text)
+        self.assertIn("300", tail_text)
+
 
 if __name__ == "__main__":
     unittest.main()

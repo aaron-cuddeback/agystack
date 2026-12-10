@@ -32,8 +32,8 @@ Walk through what each line buys you.
 - `"done means..."` turns the goal into checks every iteration can run.
 - `"fresh worktree off <base>"` keeps the run from colliding with anything else you have open.
 - `"don't ask me before committing"` pre-answers the permission the agent would otherwise block on.
-- `/goal` paired with Antigravity's `schedule` tool drives overnight runs and periodic audit ticks under the [Autonomous run playbook](../../skills/poteto-mode/playbooks/autonomous-run.md), delivering `walkthrough.md` and `decisions.tsv` as receipts.
-- Keep [`/loop`](../../skills/loop/SKILL.md) strictly for inner-loop verification hillclimbs (`--verify "<command>"`, 10 iterations by default, stopping when the command exits `0`). Do not send standing overnight runs or PR audit ticks through `/loop`; those belong on `/goal` plus `schedule`.
+- `/goal` paired with Antigravity's `/schedule` command and `create_trigger` drives overnight runs and periodic audit ticks under the [Autonomous run playbook](../../skills/poteto-mode/playbooks/autonomous-run.md), delivering `walkthrough.md` and `decisions.tsv` as receipts. On ephemeral cloud devboxes without offline OAuth for `create_trigger`, subagent orchestration uses native reactive `invoke_subagent` wakeups instead.
+- Keep [`/loop`](../../skills/loop/SKILL.md) strictly for inner-loop verification hillclimbs (`--verify "<command>"`, 10 iterations by default, stopping when the command exits `0`). Do not send standing overnight runs or PR audit ticks through `/loop`. Those belong on `/goal` plus `/schedule` (`create_trigger`).
 - The escape hatch lets the agent stop at a genuine dead end and write up why, which beats eight hours of creative goal reinterpretation.
 
 Because you will review this work after stepping away, `/poteto-mode` routes it through [`/figure-it-out`](../../skills/figure-it-out/SKILL.md), which designs the run's phases before any code and wires in the decision log.
@@ -92,7 +92,7 @@ The contract above drives one task to one finish condition. Some nights hold mor
 /poteto-mode orchestrate the store migration. own it until every package is converted and merged. i'll check in twice a day.
 ```
 
-When you automate staged triage, repro, and fix passes on a recurring `schedule`, keep two rules intact. Every stage can stop the line when a report fails to reproduce or looks too risky, and every stage hands over concrete evidence (screenshots, logs, and before-and-after proof) so a human can check intent before reading code.
+When you automate staged triage, repro, and fix passes on a recurring `cron` trigger via `create_trigger` (or `/schedule`), keep two rules intact. Every stage can stop the line when a report fails to reproduce or looks too risky, and every stage hands over concrete evidence (screenshots, logs, and before-and-after proof) so a human can check intent before reading code.
 
 **Pitfall.** A duration is not a finish condition. `"work on this for 4 hours"` gives the agent nothing to check, and you will wake up to motion instead of a result. Give `/goal` a checkable predicate or artifact, and give `/loop` a `--verify` command that exits `0` on success.
 

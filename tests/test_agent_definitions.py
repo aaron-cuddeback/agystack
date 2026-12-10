@@ -1,49 +1,43 @@
 import re
+import sys
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AGENTS_DIR = REPO_ROOT / "agents"
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from check_upstream_purity import ANTIGRAVITY_TOOL_ALLOWLIST
 
 FRONTMATTER_RE = re.compile(
     r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL
 )
 
-VALID_ONEHARNESS_AGENT_TOOLS = frozenset(
-    {
-        "read_file",
-        "edit_file",
-        "write_file",
-        "run_command",
-        "manage_task",
-        "send_message",
-        "schedule",
-        "invoke_subagent",
-        "manage_subagents",
-        "define_subagent",
-        "ask_question",
-        "search_web",
-        "generate_image",
-        "finish",
-    }
-)
 DYNAMIC_CORTEX_MCP_TOOLS = frozenset(
     {"call_mcp_tool", "list_resources", "read_resource"}
 )
+VALID_ONEHARNESS_AGENT_TOOLS = ANTIGRAVITY_TOOL_ALLOWLIST - DYNAMIC_CORTEX_MCP_TOOLS
 REQUIRED_POTETO_AGENT_TOOLS = frozenset(
     {
-        "read_file",
-        "edit_file",
-        "write_file",
+        "view_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
         "run_command",
         "manage_task",
         "send_message",
-        "schedule",
+        "create_trigger",
+        "delete_trigger",
+        "list_triggers",
+        "get_trigger",
+        "update_trigger",
         "invoke_subagent",
         "manage_subagents",
         "define_subagent",
         "ask_question",
-        "search_web",
+        "google_search",
         "generate_image",
     }
 )
@@ -298,6 +292,11 @@ body
             missing_tools,
             f"poteto-agent.md missing required tools: {sorted(missing_tools)}",
         )
+        content = poteto_file.read_text(encoding="utf-8")
+        self.assertIn("create_trigger", content)
+        self.assertIn("delete_trigger", content)
+        for legacy in ("schedule", "read_file", "edit_file", "write_file", "search_web"):
+            self.assertNotIn(legacy, content, f"poteto-agent.md still contains legacy tool {legacy!r}")
 
     def test_custom_agents_only_declare_registered_oneharness_tools(self):
         agent_files = sorted(AGENTS_DIR.glob("*.md"))

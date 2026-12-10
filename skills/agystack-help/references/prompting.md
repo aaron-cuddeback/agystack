@@ -38,7 +38,7 @@ A prompt states the intent and the check for done. The playbook supplies the ste
 ## Before stepping away
 
 - Say `"im going to bed"` or `"im stepping away"` so the agent pauses only on irreversible actions.
-- Pair `/goal` with `schedule` for overnight runs, or use `/loop <goal> --verify "<command>"` for inner-loop verification hillclimbs where one command exit code defines success.
+- Pair `/goal` with `/schedule` (`create_trigger`) for overnight runs where offline OAuth is available, or use `/loop <goal> --verify "<command>"` for inner-loop verification hillclimbs where one command exit code defines success.
 - Ask for a fresh git worktree (or `Workspace: "branch"`) off a named base.
 - Pre-answer blocking questions such as `"don't ask me before committing"`.
 - Ask for a `decisions.tsv` trail via `/show-me-your-work` so you can audit decisions in the morning.

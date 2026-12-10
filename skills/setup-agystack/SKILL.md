@@ -42,7 +42,7 @@ If Cloud Run is selected:
    - **Google AI Studio API Key:** If using `GEMINI_API_KEY`, verify that paid billing (Pay-as-you-go / Tier 1+) is enabled on the AI Studio project. Free-tier API keys (capped at 5 requests per minute) are strictly prohibited for swarms because parallel workers will hit immediate rate limits.
    - **Vertex AI Mode:** If using Vertex AI mode, verify that the GCP project has the Vertex AI API enabled (`aiplatform.googleapis.com`) and that the active user or service account has the Vertex AI User role (`roles/aiplatform.user`).
    - **Model Availability:** Gemini 3 series models (`gemini-3.8-flash`) require global routing (`aiplatform.googleapis.com` with `locations/global`). Regional endpoints return HTTP 404 for Gemini 3.x.
-2. **Check Requirements**: Run `python3 "$SETUP_RUNTIME" --check` to verify `gcloud` is available and authenticated. In headless or remote-VM sessions where `gcloud` is unauthenticated, sign in with `gcloud auth login --no-browser --update-adc`, warn the user upfront that the `localhost` redirect will show "connection refused", and paste the full address-bar redirect URL back into the prompt.
+2. **Check Requirements**: Run `python3 "$SETUP_RUNTIME" --check` to verify `gcloud` is available and authenticated. In headless or remote-VM sessions where `gcloud` is unauthenticated, sign in with `gcloud auth login --no-browser --update-adc` (or `gcloud auth login --no-launch-browser --update-adc`), warn the user upfront that the `localhost` redirect will show "connection refused", and paste the full address-bar redirect URL back into the prompt. Immediately after headless login completes and before running Vertex AI preflight checks, run `gcloud config set project <PROJECT_ID>` and `gcloud auth application-default set-quota-project <PROJECT_ID>`.
 3. **Select Project**:
    - Query available projects by running `python3 "$SETUP_RUNTIME" --list-projects`.
    - Ask the user which project they want to use, or if they want you to create a new one.
@@ -145,6 +145,8 @@ arena cross-judge pool: gemini-4-neon-high, gemini-4-carbon-high, gemini-4-hydro
 swarm workers: gemini-4-hydrogen-medium
 interrogate reviewers: gemini-4-neon-high, gemini-4-carbon-high, gemini-4-hydrogen-medium
 ```
+
+When writing Preset 2 operator overlays (`GEMINI.md`), keep the 300-second single-`pro` watchdog rule aligned with Rule 1 and Rule 3. In persistent sessions where scheduled triggers are available, pair single `pro` subagent calls with a 300-second `create_trigger` watchdog and cancel it via `delete_trigger` on arrival. In ephemeral cloud devboxes where `create_trigger` offline OAuth is unavailable, use native reactive `invoke_subagent` wakeup without `create_trigger` and inspect elapsed wall-clock progress on wakeups, canceling via `manage_subagents` (`Action: "kill"`) and respawning on `Model: "inherit"` only if `pro` creates zero output files or brain directory state after 300 seconds.
 
 ### 6. Confirm
 
