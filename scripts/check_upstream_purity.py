@@ -417,15 +417,26 @@ def check_fork_pollution(
                 unapproved.clear()
             else:
                 unapproved.append(commit_sha[:12])
-        if unapproved:
+        final_blob = _git_show_bytes(repo_root, target_sha, rel_posix)
+        if final_blob == clean_blob:
+            unapproved.clear()
+        elif unapproved:
             violations.append(
                 f"{rel_posix}: modified in commit(s) {', '.join(unapproved)} without "
                 f"matching Upstream-Pstack-Commit trailer"
+            )
+        else:
+            violations.append(
+                f"{rel_posix}: blob at {target_sha[:12]} diverges from approved "
+                f"watermark (unattributed merge edit)"
             )
 
     if target_ref is None:
         wt_diff = _run_git(
             repo_root, ["diff", "-z", "--name-only", "HEAD", "--", "skills"]
+        )
+        wt_cached = _run_git(
+            repo_root, ["diff", "-z", "--cached", "--name-only", "HEAD", "--", "skills"]
         )
         wt_untracked = _run_git(
             repo_root,
@@ -433,7 +444,11 @@ def check_fork_pollution(
         )
         dirty_paths = {
             p
-            for p in (*wt_diff.stdout.split("\x00"), *wt_untracked.stdout.split("\x00"))
+            for p in (
+                *wt_diff.stdout.split("\x00"),
+                *wt_cached.stdout.split("\x00"),
+                *wt_untracked.stdout.split("\x00"),
+            )
             if p
         }
         for rel_posix in sorted(dirty_paths):

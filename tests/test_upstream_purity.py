@@ -14,6 +14,9 @@ SCRIPT_PATH = REPO_ROOT / "scripts" / "check_upstream_purity.py"
 PSTACK_LIVE_DIR = Path("/tmp/rearch_cursor_plugins/pstack")
 PRE_REVERT_SHA = "329240ce301b217d7269ce3d65cc5e2bbab78a4c"
 
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from check_upstream_purity import CheckStatus, check_fork_pollution, main
+
 
 def _run_purity(
     *args: str, cwd: Path | None = None
@@ -352,3 +355,32 @@ def test_reverted_fork_commit_does_not_block_subsequent_approved_pstack_port():
         proc = _run_purity("--repo", str(repo), "--json")
         assert proc.returncode == 0, f"Future approved port blocked by reverted history:\n{proc.stdout}\n{proc.stderr}"
 
+
+def test_merge_commit_pollution_rejected_even_after_approved_port(
+    tmp_path: Path,
+) -> None:
+    repo, base_sha, _ = _build_synthetic_repo(tmp_path)
+    manifest = json.loads(
+        (repo / ".agystack-sync" / "manifest.json").read_text(encoding="utf-8")
+    )
+    ported_sha = manifest["ported_pstack_commits"][0]["sha"]
+    target = repo / "skills" / "poteto-mode" / "SKILL.md"
+    approved_content = target.read_text(encoding="utf-8") + "\n<!-- legit port -->\n"
+    _commit_files(
+        repo,
+        {"skills/poteto-mode/SKILL.md": approved_content},
+        f"feat(poteto-mode): port upstream\n\nUpstream-Pstack-Commit: {ported_sha}\n",
+    )
+
+    _git(repo, "checkout", "-b", "side-branch", base_sha)
+    _commit_files(repo, {"README.md": "# Side branch\n"}, "docs: side branch edit")
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "--no-commit", "side-branch")
+    target.write_text(approved_content + "\nsneaky merge edit\n", encoding="utf-8")
+    _git(repo, "add", "skills/poteto-mode/SKILL.md")
+    _git(repo, "commit", "-m", "Merge side branch with sneaky edit")
+
+    result = check_fork_pollution(repo_root=repo, manifest=manifest)
+    assert result.status == CheckStatus.FAIL
+    assert any("unattributed merge edit" in v for v in result.violations)
+    assert main(["--repo", str(repo)]) == 1
