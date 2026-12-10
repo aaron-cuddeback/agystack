@@ -1957,3 +1957,428 @@ def test_tool_result_inherit_preserves_paired_call_model_across_all_ingestors(
         ("pro", "flash"),
         ("pro", "flash_lite"),
     ]
+
+
+def test_extract_trace_and_ingest_fail_closed_when_models_omitted(tmp_path: Path) -> None:
+    brain_tasks = tmp_path / "brain_omitted_tasks"
+    (brain_tasks / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_tasks / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "c1", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "c1", "tool_name": "view_file", "success": true}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_tasks = tmp_path / "out_tasks.jsonl"
+    tasks_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(brain_tasks),
+            "--out",
+            str(out_tasks),
+            "--expect-model",
+            "pro",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tasks_proc.returncode == 1
+    tasks_report = json.loads(tasks_proc.stdout)
+    assert tasks_report["ok"] is False
+    assert [m["effective_model"] for m in tasks_report["model_mismatches"]] == [
+        "unverified:tool_call",
+        "unverified:tool_result",
+    ]
+
+    direct_events = ingest_brain_dir(brain_tasks)
+    assert [(e.configured_model, e.resolved_model) for e in direct_events] == [("", ""), ("", "")]
+
+    brain_seeded_then_omitted = tmp_path / "brain_seeded_then_omitted"
+    (brain_seeded_then_omitted / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_seeded_then_omitted / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "s1", "tool_name": "view_file", "args": {"AbsolutePath": "README.md"}, "model": "pro"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "s2", "tool_name": "grep_search", "args": {"Query": "x"}}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_seeded = tmp_path / "out_seeded.jsonl"
+    seeded_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(brain_seeded_then_omitted),
+            "--out",
+            str(out_seeded),
+            "--expect-model",
+            "pro",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert seeded_proc.returncode == 1
+    seeded_report = json.loads(seeded_proc.stdout)
+    assert seeded_report["ok"] is False
+    assert [m["effective_model"] for m in seeded_report["model_mismatches"]] == ["unverified:tool_call"]
+
+    brain_tr = tmp_path / "brain_omitted_tr"
+    (brain_tr / ".system_generated" / "logs").mkdir(parents=True)
+    (brain_tr / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:00Z",
+                        "tool_calls": [
+                            {"id": "tc1", "name": "view_file", "args": {"AbsolutePath": "README.md"}},
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "TOOL_RESPONSE",
+                        "created_at": "2026-12-10T22:00:01Z",
+                        "tool_name": "view_file",
+                        "call_id": "tc1",
+                        "success": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    out_tr = tmp_path / "out_tr.jsonl"
+    tr_fail_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(brain_tr),
+            "--out",
+            str(out_tr),
+            "--expect-model",
+            "pro",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tr_fail_proc.returncode == 1
+    tr_fail_report = json.loads(tr_fail_proc.stdout)
+    assert tr_fail_report["ok"] is False
+    assert [m["effective_model"] for m in tr_fail_report["model_mismatches"]] == [
+        "unverified:tool_call",
+        "unverified:tool_result",
+    ]
+
+    tr_default_ok_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(brain_tr),
+            "--out",
+            str(out_tr),
+            "--expect-model",
+            "pro",
+            "--default-model",
+            "pro",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tr_default_ok_proc.returncode == 0
+    assert json.loads(tr_default_ok_proc.stdout)["ok"] is True
+
+    tr_default_mismatch_proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "extract-trace",
+            "--brain-dir",
+            str(brain_tr),
+            "--out",
+            str(out_tr),
+            "--expect-model",
+            "pro",
+            "--default-model",
+            "flash",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tr_default_mismatch_proc.returncode == 1
+    mismatch_report = json.loads(tr_default_mismatch_proc.stdout)
+    assert mismatch_report["ok"] is False
+    assert mismatch_report["model_mismatches"][0]["effective_model"] == "flash"
+
+
+def test_ingest_links_invoke_subagent_result_conversation_ids_to_spawn_models(tmp_path: Path) -> None:
+    brain_tr = tmp_path / "brain_tr_result_cids"
+    (brain_tr / ".system_generated" / "logs").mkdir(parents=True)
+    (brain_tr / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T22:00:00Z",
+                        "model": "pro",
+                        "tool_calls": [
+                            {
+                                "id": "sub_batch",
+                                "name": "invoke_subagent",
+                                "args": {
+                                    "Subagents": [
+                                        {
+                                            "TypeName": "research",
+                                            "Role": "Explorer",
+                                            "Model": "flash",
+                                            "Workspace": "inherit",
+                                        },
+                                        {
+                                            "TypeName": "poteto-agent",
+                                            "Role": "Worker",
+                                            "Model": "inherit",
+                                            "Workspace": "inherit",
+                                        },
+                                    ]
+                                },
+                            }
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "TOOL_RESPONSE",
+                        "created_at": "2026-12-10T22:00:02Z",
+                        "tool_name": "invoke_subagent",
+                        "call_id": "sub_batch",
+                        "output": {
+                            "subagents": [
+                                {"conversationId": "conv-child-flash"},
+                                {"conversationId": "conv-child-inherit"},
+                            ]
+                        },
+                        "success": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    flash_child_logs = brain_tr / "subagents" / "conv-child-flash" / ".system_generated" / "logs"
+    flash_child_logs.mkdir(parents=True)
+    (flash_child_logs / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-10T22:00:03Z",
+                "tool_calls": [{"id": "fc1", "name": "view_file", "args": {"AbsolutePath": "README.md"}}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    inherit_child_logs = brain_tr / "subagents" / "conv-child-inherit" / ".system_generated" / "logs"
+    inherit_child_logs.mkdir(parents=True)
+    (inherit_child_logs / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-10T22:00:04Z",
+                "resolved_model": "inherit",
+                "tool_calls": [{"id": "ic1", "name": "read_file", "args": {"path": "app.py"}}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    unlinked_child_logs = brain_tr / "subagents" / "conv-unlinked" / ".system_generated" / "logs"
+    unlinked_child_logs.mkdir(parents=True)
+    (unlinked_child_logs / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-10T22:00:05Z",
+                "tool_calls": [{"id": "uc1", "name": "grep_search", "args": {"Query": "x"}}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    tr_events = ingest_brain_dir(brain_tr, default_model="")
+    flash_calls = [e for e in tr_events if e.event_kind == "tool_call" and e.agent_id == "conv-child-flash"]
+    assert len(flash_calls) == 1
+    assert (flash_calls[0].role, flash_calls[0].depth, flash_calls[0].resolved_model) == ("Explorer", 1, "flash")
+
+    inherit_calls = [e for e in tr_events if e.event_kind == "tool_call" and e.agent_id == "conv-child-inherit"]
+    assert len(inherit_calls) == 1
+    assert (inherit_calls[0].role, inherit_calls[0].depth, inherit_calls[0].resolved_model) == ("Worker", 1, "pro")
+
+    unlinked_calls = [e for e in tr_events if e.event_kind == "tool_call" and e.agent_id == "conv-unlinked"]
+    assert len(unlinked_calls) == 1
+    assert (unlinked_calls[0].configured_model, unlinked_calls[0].resolved_model) == ("", "")
+
+    tr_spawns = [e for e in tr_events if e.event_kind == "subagent_spawn"]
+    assert {(s.agent_id, s.role, s.resolved_model) for s in tr_spawns} == {
+        ("conv-child-flash", "Explorer", "flash"),
+        ("conv-child-inherit", "Worker", "pro"),
+    }
+
+    tr_report = verify_constant_model_routing(tr_events, expected_model="pro")
+    assert tr_report["ok"] is False
+    mismatch_by_agent = {m["agent_id"]: m["effective_model"] for m in tr_report["model_mismatches"]}
+    assert mismatch_by_agent["conv-child-flash"] == "flash"
+    assert mismatch_by_agent["conv-unlinked"] == "unverified:tool_call"
+    assert "conv-child-inherit" not in mismatch_by_agent
+
+    brain_tasks = tmp_path / "brain_tasks_result_cids"
+    (brain_tasks / ".system_generated" / "tasks").mkdir(parents=True)
+    (brain_tasks / ".system_generated" / "tasks" / "task-1.log").write_text(
+        "\n".join(
+            [
+                '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "t_sub", "tool_name": "invoke_subagent", "args": {"Subagents": [{"TypeName": "research", "Role": "TaskExplorer", "Model": "flash"}]}, "model": "pro"}',
+                '[TELEMETRY] [TASK 1] {"event": "tool_result", "call_id": "t_sub", "tool_name": "invoke_subagent", "output": {"conversationId": "task-child-flash"}, "success": true}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    task_child_dir = brain_tasks / "subagents" / "task-child-flash" / ".system_generated" / "tasks"
+    task_child_dir.mkdir(parents=True)
+    (task_child_dir / "task-1.log").write_text(
+        '[TELEMETRY] [TASK 1] {"event": "tool_call", "call_id": "tc_sub", "tool_name": "grep_search", "args": {"Query": "x"}, "resolved_model": "inherit"}\n',
+        encoding="utf-8",
+    )
+
+    task_events = ingest_brain_dir(brain_tasks, default_model="pro")
+    task_child_calls = [e for e in task_events if e.event_kind == "tool_call" and e.agent_id == "task-child-flash"]
+    assert len(task_child_calls) == 1
+    assert (task_child_calls[0].role, task_child_calls[0].depth, task_child_calls[0].resolved_model) == (
+        "TaskExplorer",
+        1,
+        "flash",
+    )
+    task_report = verify_constant_model_routing(task_events, expected_model="pro")
+    assert task_report["ok"] is False
+    assert any(
+        m["agent_id"] == "task-child-flash" and m["effective_model"] == "flash"
+        for m in task_report["model_mismatches"]
+    )
+
+    brain_tr_tc = tmp_path / "brain_tr_tool_call_cids"
+    (brain_tr_tc / ".system_generated" / "logs").mkdir(parents=True)
+    (brain_tr_tc / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "TOOL_CALL",
+                        "call_id": "tc_sub",
+                        "tool_name": "invoke_subagent",
+                        "model": "pro",
+                        "args": {"Subagents": [{"TypeName": "research", "Role": "TCExplorer", "Model": "flash"}]},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "TOOL_RESPONSE",
+                        "call_id": "tc_sub",
+                        "tool_name": "invoke_subagent",
+                        "output": {"conversationId": "tc-child-flash"},
+                        "success": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tc_child_logs = brain_tr_tc / "subagents" / "tc-child-flash" / ".system_generated" / "logs"
+    tc_child_logs.mkdir(parents=True)
+    (tc_child_logs / "transcript.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "TOOL_CALL",
+                "call_id": "tc_leaf",
+                "tool_name": "view_file",
+                "args": {"AbsolutePath": "README.md"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tc_events = ingest_brain_dir(brain_tr_tc)
+    tc_leaf = next(e for e in tc_events if e.event_kind == "tool_call" and e.agent_id == "tc-child-flash")
+    assert (tc_leaf.role, tc_leaf.depth, tc_leaf.resolved_model) == ("TCExplorer", 1, "flash")
+
+
+def test_sdk_hooks_unkeyed_pairing_is_lifo_and_prefers_root_agent(tmp_path: Path) -> None:
+    recorder = SubagentTraceRecorder(
+        trace_path=tmp_path / "hooks_lifo.jsonl",
+        run_id="run-lifo",
+        arm_label="arm-a",
+        trial_id=1,
+        expected_model="pro",
+    )
+    hooks = recorder.create_sdk_hooks()
+    before = hooks["before_tool_call"]
+    after = hooks["after_tool_call"]
+
+    before("view_file", args={"AbsolutePath": "/ws/first.py"}, resolved_model="flash")
+    before("view_file", args={"AbsolutePath": "/ws/second.py"}, resolved_model="pro")
+    res_latest = after("view_file")
+    res_older = after("view_file")
+    assert res_latest.files_opened == ["/ws/second.py"]
+    assert res_latest.resolved_model == "pro"
+    assert res_older.files_opened == ["/ws/first.py"]
+    assert res_older.resolved_model == "flash"
+
+    before("read_file", args={"path": "/ws/root.py"}, resolved_model="pro")
+    before("read_file", agent_id="sub-1", args={"path": "/ws/sub.py"}, resolved_model="flash")
+    res_root = after("read_file")
+    res_sub = after("read_file")
+    assert res_root.agent_id == "root"
+    assert res_root.files_opened == ["/ws/root.py"]
+    assert res_root.resolved_model == "pro"
+    assert res_sub.agent_id == "sub-1"
+    assert res_sub.files_opened == ["/ws/sub.py"]
+    assert res_sub.resolved_model == "flash"
+
+    before("grep_search", agent_id="sub-2", args={"Query": "sub"}, resolved_model="flash")
+    before("grep_search", args={"Query": "root"}, resolved_model="pro")
+    res_root_first = after("grep_search")
+    res_sub_second = after("grep_search")
+    assert res_root_first.agent_id == "root"
+    assert res_root_first.arguments == {"Query": "root"}
+    assert res_root_first.resolved_model == "pro"
+    assert res_sub_second.agent_id == "sub-2"
+    assert res_sub_second.arguments == {"Query": "sub"}
+    assert res_sub_second.resolved_model == "flash"

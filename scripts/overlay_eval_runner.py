@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -314,11 +314,26 @@ def _resolve_agent_event_model(
     root_id: str,
     root_seed_model: str,
 ) -> tuple[str, str]:
-    eff_cfg = (
-        cfg_val
-        or (res_val if _is_inherit_model(res_val) else "")
-        or configured_model
+    concrete_cfg = (
+        configured_model
+        if configured_model and not _is_inherit_model(configured_model)
+        else ""
     )
+    concrete_res = (
+        resolved_model
+        if resolved_model and not _is_inherit_model(resolved_model)
+        else ""
+    )
+    if not cfg_val and not res_val:
+        if not concrete_cfg and not concrete_res:
+            return "", ""
+        eff_cfg = configured_model or concrete_res
+    else:
+        eff_cfg = (
+            cfg_val
+            or (res_val if _is_inherit_model(res_val) else "")
+            or configured_model
+        )
     if res_val and not _is_inherit_model(res_val):
         return eff_cfg, res_val
     if cfg_val and not _is_inherit_model(cfg_val) and not _is_inherit_model(res_val):
@@ -335,7 +350,9 @@ def _resolve_agent_event_model(
         return eff_cfg, inherited
     if eff_cfg and not _is_inherit_model(eff_cfg):
         return eff_cfg, eff_cfg
-    return eff_cfg, resolved_model
+    if concrete_res:
+        return eff_cfg, concrete_res
+    return eff_cfg, ""
 
 
 def _paired_result_model(
@@ -444,20 +461,21 @@ class _InFlightCallTracker:
         configured_model: str,
         resolved_model: str,
         arguments: dict[str, Any],
-    ) -> None:
-        self._entries.append(
-            {
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "agent_id": agent_id,
-                "parent_agent_id": parent_agent_id,
-                "depth": depth,
-                "role": role,
-                "configured_model": configured_model,
-                "resolved_model": resolved_model,
-                "arguments": arguments,
-            }
-        )
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "call_id": call_id,
+            "tool_name": tool_name,
+            "agent_id": agent_id,
+            "parent_agent_id": parent_agent_id,
+            "depth": depth,
+            "role": role,
+            "configured_model": configured_model,
+            "resolved_model": resolved_model,
+            "arguments": arguments,
+            "spawn_entries": [],
+        }
+        self._entries.append(entry)
+        return entry
 
     def pop_match(self, *, call_id: str, tool_name: str, agent_id: str) -> dict[str, Any] | None:
         if call_id:
@@ -790,11 +808,12 @@ class SubagentTraceRecorder:
             meta_agent_id: str | None,
         ) -> int:
             if call_id:
-                for idx, entry in enumerate(in_flight):
-                    if entry.get("call_id") == call_id:
+                for idx in range(len(in_flight) - 1, -1, -1):
+                    if in_flight[idx].get("call_id") == call_id:
                         return idx
             if cand_obj_ids:
-                for idx, entry in enumerate(in_flight):
+                for idx in range(len(in_flight) - 1, -1, -1):
+                    entry = in_flight[idx]
                     entry_obj_id = entry.get("obj_id")
                     entry_call_id = entry.get("call_id") or ""
                     if (
@@ -806,26 +825,31 @@ class SubagentTraceRecorder:
             if call_id:
                 return -1
 
-            def _scan(*, require_agent: bool, require_no_call_id: bool) -> int:
-                for idx, entry in enumerate(in_flight):
+            def _scan(*, target_agent_id: str | None, require_no_call_id: bool) -> int:
+                for idx in range(len(in_flight) - 1, -1, -1):
+                    entry = in_flight[idx]
                     if entry.get("tool_name") != tool_name:
                         continue
                     if require_no_call_id and entry.get("call_id"):
                         continue
-                    if require_agent and entry.get("agent_id") != meta_agent_id:
+                    if target_agent_id is not None and entry.get("agent_id") != target_agent_id:
                         continue
                     return idx
                 return -1
 
             if meta_agent_id is not None:
-                idx = _scan(require_agent=True, require_no_call_id=True)
-                if idx != -1:
-                    return idx
-                return _scan(require_agent=True, require_no_call_id=False)
-            idx = _scan(require_agent=False, require_no_call_id=True)
-            if idx != -1:
-                return idx
-            return _scan(require_agent=False, require_no_call_id=False)
+                for require_no_call_id in (True, False):
+                    idx = _scan(target_agent_id=meta_agent_id, require_no_call_id=require_no_call_id)
+                    if idx != -1:
+                        return idx
+                return -1
+
+            for require_no_call_id in (True, False):
+                for target_agent in (self.root_agent_id, None):
+                    idx = _scan(target_agent_id=target_agent, require_no_call_id=require_no_call_id)
+                    if idx != -1:
+                        return idx
+            return -1
 
         def _extract_payload(first: Any, kwargs: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
             meta: dict[str, Any] = {}
@@ -1014,6 +1038,12 @@ def _find_transcript_file(brain_path: Path) -> Path | None:
     return None
 
 
+_CONV_URL_RE = re.compile(r"conversation://([a-zA-Z0-9_-]+)")
+_CONV_KEY_TEXT_RE = re.compile(
+    r"\b(?:conversationId|conversation_id|subagent_id|child_id)\s*[:=]\s*[\"']?([a-zA-Z0-9_-]+)"
+)
+
+
 def _extract_child_conversation_ids(payload: Any) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
@@ -1030,6 +1060,11 @@ def _extract_child_conversation_ids(payload: Any) -> list[str]:
             for key in ("conversationId", "conversation_id", "subagent_id", "child_id"):
                 if key in obj:
                     _add(obj[key])
+            for list_key in ("conversationIds", "conversation_ids", "subagent_ids", "child_ids"):
+                raw_list = obj.get(list_key)
+                if isinstance(raw_list, (list, tuple)):
+                    for item in raw_list:
+                        _add(item)
             for val in obj.values():
                 _walk(val)
         elif isinstance(obj, (list, tuple)):
@@ -1040,11 +1075,36 @@ def _extract_child_conversation_ids(payload: Any) -> list[str]:
             if stripped.startswith("{") or stripped.startswith("["):
                 try:
                     _walk(json.loads(stripped))
+                    return
                 except json.JSONDecodeError:
                     pass
+            for pattern in (_CONV_URL_RE, _CONV_KEY_TEXT_RE):
+                for match in pattern.finditer(stripped):
+                    _add(match.group(1))
 
     _walk(payload)
     return found
+
+
+def _extract_result_payload(record: Mapping[str, Any]) -> Any:
+    parts = [
+        record[key]
+        for key in (
+            "output",
+            "result",
+            "content",
+            "response",
+            "subagents",
+            "conversationIds",
+            "conversation_ids",
+            "subagent_id",
+            "child_id",
+        )
+        if record.get(key) is not None
+    ]
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else parts
 
 
 def _resolve_child_brain_dir(parent_brain_dir: Path, child_id: str) -> Path | None:
@@ -1114,7 +1174,7 @@ def ingest_brain_dir(
     run_id: str | None = None,
     arm_label: str = "session",
     trial_id: int = 1,
-    default_model: str = "inherit",
+    default_model: str = "",
     root_agent_id: str = "root",
     root_role: str = "root",
     trace_path: Path | str | None = None,
@@ -1152,6 +1212,225 @@ def ingest_brain_dir(
 
         child_spawn_meta: dict[str, dict[str, Any]] = {}
         discovered_children: list[str] = []
+
+        def _record_invoke_subagent_spawns(
+            in_flight_entry: dict[str, Any],
+            *,
+            args: Mapping[str, Any],
+            caller_agent_id: str,
+            caller_depth: int,
+            caller_res_model: str,
+            ts: str,
+            parents_map: dict[str, str | None],
+            depths_map: dict[str, int],
+            resolved_models_map: dict[str, str],
+        ) -> None:
+            for sub in _normalize_subagent_entries(args):
+                sub_type = str(sub.get("TypeName") or sub.get("type_name") or "")
+                sub_role = str(sub.get("Role") or sub.get("role") or sub_type or "subagent")
+                sub_cfg = str(sub.get("Model") or sub.get("model") or "inherit")
+                sub_ws = str(sub.get("Workspace") or sub.get("workspace") or "inherit")
+                explicit_sub_res = str(sub.get("resolved_model") or "").strip()
+                sub_res = (
+                    explicit_sub_res
+                    if explicit_sub_res and not _is_inherit_model(explicit_sub_res)
+                    else (
+                        caller_res_model
+                        if not sub_cfg.strip() or _is_inherit_model(sub_cfg)
+                        else sub_cfg
+                    )
+                )
+                explicit_id = sub.get("agent_id") or sub.get("conversation_id") or sub.get("conversationId")
+                has_explicit_id = bool(explicit_id)
+                child_id = (
+                    str(explicit_id)
+                    if has_explicit_id
+                    else f"{caller_agent_id}:sub:{_next_seq()}:{sub_type or 'agent'}"
+                )
+                parents_map[child_id] = caller_agent_id
+                depths_map[child_id] = caller_depth + 1
+                if sub_res and not _is_inherit_model(sub_res):
+                    resolved_models_map[child_id] = sub_res
+                events.append(
+                    ToolTraceEvent(
+                        ts=ts,
+                        run_id=resolved_run_id,
+                        arm_label=arm_label,
+                        trial_id=trial_id,
+                        agent_id=child_id,
+                        parent_agent_id=caller_agent_id,
+                        depth=caller_depth + 1,
+                        role=sub_role,
+                        configured_model=sub_cfg,
+                        resolved_model=sub_res,
+                        event_kind="subagent_spawn",
+                        tool_name="invoke_subagent",
+                        arguments={
+                            "TypeName": sub_type,
+                            "Role": sub_role,
+                            "Model": sub_cfg,
+                            "Workspace": sub_ws,
+                        },
+                        status="spawned",
+                        duration_ms=None,
+                        files_opened=[],
+                    )
+                )
+                meta = {
+                    "role": sub_role,
+                    "configured_model": sub_cfg,
+                    "resolved_model": sub_res,
+                    "parent_agent_id": caller_agent_id,
+                    "depth": caller_depth + 1,
+                }
+                if child_id != agent_id and has_explicit_id:
+                    child_spawn_meta[child_id] = dict(meta)
+                    if sub.get("conversation_id") or sub.get("conversationId"):
+                        cid = str(sub.get("conversation_id") or sub.get("conversationId"))
+                        if cid not in discovered_children:
+                            discovered_children.append(cid)
+                        child_spawn_meta[cid] = dict(meta)
+                in_flight_entry["spawn_entries"].append(
+                    {
+                        **meta,
+                        "placeholder_agent_id": child_id,
+                        "has_explicit_id": has_explicit_id,
+                        "event_index": len(events) - 1,
+                    }
+                )
+
+        def _link_invoke_subagent_result(
+            matched: Mapping[str, Any] | None,
+            result_record: Mapping[str, Any],
+            *,
+            parents_map: dict[str, str | None],
+            depths_map: dict[str, int],
+            resolved_models_map: dict[str, str],
+        ) -> None:
+            cids = _extract_child_conversation_ids(_extract_result_payload(result_record))
+            for cid in cids:
+                if cid not in discovered_children:
+                    discovered_children.append(cid)
+            if matched is None:
+                return
+            for cid, spawn_meta in zip(cids, matched.get("spawn_entries") or [], strict=False):
+                placeholder_id = str(spawn_meta["placeholder_agent_id"])
+                if not spawn_meta.get("has_explicit_id"):
+                    ev_idx = int(spawn_meta["event_index"])
+                    if 0 <= ev_idx < len(events):
+                        events[ev_idx] = replace(events[ev_idx], agent_id=cid)
+                    if placeholder_id != cid:
+                        parents_map.pop(placeholder_id, None)
+                        depths_map.pop(placeholder_id, None)
+                        resolved_models_map.pop(placeholder_id, None)
+                        child_spawn_meta.pop(placeholder_id, None)
+                meta_copy = {
+                    k: spawn_meta[k]
+                    for k in ("role", "configured_model", "resolved_model", "parent_agent_id", "depth")
+                }
+                if cid != agent_id and (
+                    cid not in child_spawn_meta or not child_spawn_meta[cid].get("resolved_model")
+                ):
+                    child_spawn_meta[cid] = meta_copy
+                parents_map[cid] = spawn_meta["parent_agent_id"]
+                depths_map[cid] = int(spawn_meta["depth"])
+                res_m = str(spawn_meta.get("resolved_model") or "")
+                if res_m and not _is_inherit_model(res_m):
+                    resolved_models_map[cid] = res_m
+
+        def _record_explicit_subagent_spawn(
+            record: Mapping[str, Any],
+            *,
+            ts: str,
+            raw_cfg: str,
+            raw_res: str,
+            default_parent_when_anonymous: str,
+            parents_map: dict[str, str | None],
+            depths_map: dict[str, int],
+            resolved_models_map: dict[str, str],
+            seed_val: str,
+        ) -> None:
+            sub_id, spawn_parent_id, spawn_depth = _resolve_spawn_lineage(
+                record,
+                root_id=root_agent_id,
+                default_parent_for_named=agent_id,
+                default_parent_when_anonymous=default_parent_when_anonymous,
+                known_parent_fallback=parent_agent_id,
+                agent_parents=parents_map,
+                next_seq=_next_seq,
+                agent_depths=depths_map,
+            )
+            sub_role = str(record.get("role") or "subagent")
+            if not raw_cfg and not raw_res:
+                sub_cfg, sub_res = _resolve_agent_event_model(
+                    sub_id,
+                    spawn_parent_id,
+                    cfg_val="",
+                    res_val="",
+                    configured_model=configured_model,
+                    resolved_model=resolved_model,
+                    agent_resolved_models=resolved_models_map,
+                    agent_parents=parents_map,
+                    root_id=agent_id,
+                    root_seed_model=seed_val,
+                )
+            else:
+                sub_cfg = raw_cfg or (raw_res if _is_inherit_model(raw_res) else "") or "inherit"
+                if raw_res and not _is_inherit_model(raw_res):
+                    sub_res = raw_res
+                elif _is_inherit_model(raw_res) or _is_inherit_model(sub_cfg):
+                    sub_res = _resolve_inherited_model(
+                        sub_id,
+                        spawn_parent_id,
+                        agent_resolved_models=resolved_models_map,
+                        agent_parents=parents_map,
+                        root_id=agent_id,
+                        root_seed_model=seed_val,
+                    ) or (
+                        raw_cfg
+                        if raw_cfg and not _is_inherit_model(raw_cfg)
+                        else (
+                            resolved_model
+                            if resolved_model and not _is_inherit_model(resolved_model)
+                            else ""
+                        )
+                    )
+                else:
+                    sub_res = sub_cfg
+            parents_map[sub_id] = spawn_parent_id
+            depths_map[sub_id] = spawn_depth
+            if sub_res and not _is_inherit_model(sub_res):
+                resolved_models_map[sub_id] = sub_res
+            events.append(
+                ToolTraceEvent(
+                    ts=ts,
+                    run_id=resolved_run_id,
+                    arm_label=arm_label,
+                    trial_id=trial_id,
+                    agent_id=sub_id,
+                    parent_agent_id=spawn_parent_id,
+                    depth=spawn_depth,
+                    role=sub_role,
+                    configured_model=sub_cfg,
+                    resolved_model=sub_res,
+                    event_kind="subagent_spawn",
+                    tool_name="invoke_subagent",
+                    arguments=_coerce_arguments(record.get("arguments") or record.get("args")),
+                    status="spawned",
+                    duration_ms=None,
+                    files_opened=[],
+                )
+            )
+            if sub_id != agent_id:
+                if sub_id not in discovered_children:
+                    discovered_children.append(sub_id)
+                child_spawn_meta[sub_id] = {
+                    "role": sub_role,
+                    "configured_model": sub_cfg,
+                    "resolved_model": sub_res,
+                    "parent_agent_id": spawn_parent_id,
+                    "depth": spawn_depth,
+                }
 
         transcript_file = _find_transcript_file(current_dir)
         if transcript_file is not None:
@@ -1211,7 +1490,7 @@ def ingest_brain_dir(
                         call_cfg, call_res = _resolve_transcript_event_model(cfg_src, res_src)
                         if call_res and not _is_inherit_model(call_res):
                             tr_resolved_models[agent_id] = call_res
-                        in_flight.record(
+                        recorded_entry = in_flight.record(
                             call_id=call_id,
                             tool_name=tool_name,
                             agent_id=agent_id,
@@ -1244,70 +1523,17 @@ def ingest_brain_dir(
                             )
                         )
                         if tool_name == "invoke_subagent":
-                            for sub in _normalize_subagent_entries(args):
-                                sub_type = str(sub.get("TypeName") or sub.get("type_name") or "")
-                                sub_role = str(sub.get("Role") or sub.get("role") or sub_type or "subagent")
-                                sub_cfg = str(sub.get("Model") or sub.get("model") or "inherit")
-                                sub_ws = str(sub.get("Workspace") or sub.get("workspace") or "inherit")
-                                explicit_sub_res = str(sub.get("resolved_model") or "").strip()
-                                sub_res = (
-                                    explicit_sub_res
-                                    if explicit_sub_res and not _is_inherit_model(explicit_sub_res)
-                                    else (
-                                        call_res
-                                        if not sub_cfg.strip() or _is_inherit_model(sub_cfg)
-                                        else sub_cfg
-                                    )
-                                )
-                                child_id = str(
-                                    sub.get("agent_id")
-                                    or sub.get("conversation_id")
-                                    or sub.get("conversationId")
-                                    or f"{agent_id}:sub:{_next_seq()}:{sub_type or 'agent'}"
-                                )
-                                spawn_args = {
-                                    "TypeName": sub_type,
-                                    "Role": sub_role,
-                                    "Model": sub_cfg,
-                                    "Workspace": sub_ws,
-                                }
-                                tr_parents[child_id] = agent_id
-                                tr_depths[child_id] = depth + 1
-                                if sub_res and not _is_inherit_model(sub_res):
-                                    tr_resolved_models[child_id] = sub_res
-                                events.append(
-                                    ToolTraceEvent(
-                                        ts=ts,
-                                        run_id=resolved_run_id,
-                                        arm_label=arm_label,
-                                        trial_id=trial_id,
-                                        agent_id=child_id,
-                                        parent_agent_id=agent_id,
-                                        depth=depth + 1,
-                                        role=sub_role,
-                                        configured_model=sub_cfg,
-                                        resolved_model=sub_res,
-                                        event_kind="subagent_spawn",
-                                        tool_name="invoke_subagent",
-                                        arguments=spawn_args,
-                                        status="spawned",
-                                        duration_ms=None,
-                                        files_opened=[],
-                                    )
-                                )
-                                meta = {
-                                    "role": sub_role,
-                                    "configured_model": sub_cfg,
-                                    "resolved_model": sub_res,
-                                    "parent_agent_id": agent_id,
-                                    "depth": depth + 1,
-                                }
-                                child_spawn_meta[child_id] = meta
-                                if sub.get("conversation_id") or sub.get("conversationId"):
-                                    cid = str(sub.get("conversation_id") or sub.get("conversationId"))
-                                    if cid not in discovered_children:
-                                        discovered_children.append(cid)
-                                    child_spawn_meta[cid] = meta
+                            _record_invoke_subagent_spawns(
+                                recorded_entry,
+                                args=args,
+                                caller_agent_id=agent_id,
+                                caller_depth=depth,
+                                caller_res_model=call_res,
+                                ts=ts,
+                                parents_map=tr_parents,
+                                depths_map=tr_depths,
+                                resolved_models_map=tr_resolved_models,
+                            )
 
                 elif entry_type in ("TOOL_CALL",):
                     tool_name = str(entry.get("tool_name") or entry.get("name") or "")
@@ -1320,7 +1546,7 @@ def ingest_brain_dir(
                     )
                     if entry_res_model and not _is_inherit_model(entry_res_model):
                         tr_resolved_models[agent_id] = entry_res_model
-                    in_flight.record(
+                    recorded_entry = in_flight.record(
                         call_id=call_id,
                         tool_name=tool_name,
                         agent_id=agent_id,
@@ -1351,6 +1577,18 @@ def ingest_brain_dir(
                             files_opened=extract_files_opened(tool_name, args),
                         )
                     )
+                    if tool_name == "invoke_subagent":
+                        _record_invoke_subagent_spawns(
+                            recorded_entry,
+                            args=args,
+                            caller_agent_id=agent_id,
+                            caller_depth=depth,
+                            caller_res_model=entry_res_model,
+                            ts=ts,
+                            parents_map=tr_parents,
+                            depths_map=tr_depths,
+                            resolved_models_map=tr_resolved_models,
+                        )
 
                 elif entry_type in ("TOOL_RESPONSE", "TOOL_RESULT"):
                     raw_tool_name = str(entry.get("tool_name") or entry.get("name") or "")
@@ -1406,78 +1644,26 @@ def ingest_brain_dir(
                         )
                     )
                     if tool_name == "invoke_subagent":
-                        for cid in _extract_child_conversation_ids(entry.get("output", entry.get("content"))):
-                            if cid not in discovered_children:
-                                discovered_children.append(cid)
+                        _link_invoke_subagent_result(
+                            matched,
+                            entry,
+                            parents_map=tr_parents,
+                            depths_map=tr_depths,
+                            resolved_models_map=tr_resolved_models,
+                        )
 
                 elif entry_type == "SUBAGENT_SPAWN":
-                    sub_id, spawn_parent_id, spawn_depth = _resolve_spawn_lineage(
+                    _record_explicit_subagent_spawn(
                         entry,
-                        root_id=root_agent_id,
-                        default_parent_for_named=agent_id,
+                        ts=ts,
+                        raw_cfg=raw_entry_cfg,
+                        raw_res=raw_entry_res,
                         default_parent_when_anonymous=agent_id,
-                        known_parent_fallback=parent_agent_id,
-                        agent_parents=tr_parents,
-                        next_seq=_next_seq,
-                        agent_depths=tr_depths,
+                        parents_map=tr_parents,
+                        depths_map=tr_depths,
+                        resolved_models_map=tr_resolved_models,
+                        seed_val=tr_seed_model,
                     )
-                    sub_role = str(entry.get("role") or "subagent")
-                    sub_cfg = (
-                        raw_entry_cfg
-                        or (raw_entry_res if _is_inherit_model(raw_entry_res) else "")
-                        or "inherit"
-                    )
-                    if raw_entry_res and not _is_inherit_model(raw_entry_res):
-                        sub_res = raw_entry_res
-                    elif _is_inherit_model(raw_entry_res) or _is_inherit_model(sub_cfg):
-                        sub_res = _resolve_inherited_model(
-                            sub_id,
-                            spawn_parent_id,
-                            agent_resolved_models=tr_resolved_models,
-                            agent_parents=tr_parents,
-                            root_id=agent_id,
-                            root_seed_model=tr_seed_model,
-                        ) or (
-                            raw_entry_cfg
-                            if raw_entry_cfg and not _is_inherit_model(raw_entry_cfg)
-                            else resolved_model
-                        )
-                    else:
-                        sub_res = sub_cfg
-                    tr_parents[sub_id] = spawn_parent_id
-                    tr_depths[sub_id] = spawn_depth
-                    if sub_res and not _is_inherit_model(sub_res):
-                        tr_resolved_models[sub_id] = sub_res
-                    events.append(
-                        ToolTraceEvent(
-                            ts=ts,
-                            run_id=resolved_run_id,
-                            arm_label=arm_label,
-                            trial_id=trial_id,
-                            agent_id=sub_id,
-                            parent_agent_id=spawn_parent_id,
-                            depth=spawn_depth,
-                            role=sub_role,
-                            configured_model=sub_cfg,
-                            resolved_model=sub_res,
-                            event_kind="subagent_spawn",
-                            tool_name="invoke_subagent",
-                            arguments=_coerce_arguments(entry.get("arguments")),
-                            status="spawned",
-                            duration_ms=None,
-                            files_opened=[],
-                        )
-                    )
-                    if sub_id != agent_id:
-                        if sub_id not in discovered_children:
-                            discovered_children.append(sub_id)
-                        child_spawn_meta[sub_id] = {
-                            "role": sub_role,
-                            "configured_model": sub_cfg,
-                            "resolved_model": sub_res,
-                            "parent_agent_id": spawn_parent_id,
-                            "depth": spawn_depth,
-                        }
 
         else:
             tasks_dir = current_dir / ".system_generated" / "tasks"
@@ -1528,7 +1714,9 @@ def ingest_brain_dir(
                         ts = _normalize_ts(payload.get("timestamp") or payload.get("ts"))
                         has_explicit_agent = payload.get("agent_id") not in (None, "")
                         default_agent = (
-                            f"{agent_id}:task-{raw_task_idx}" if raw_task_idx is not None else task_agent_id
+                            f"{agent_id}:task-{raw_task_idx}"
+                            if (depth == 0 and raw_task_idx is not None)
+                            else task_agent_id
                         )
                         ev_agent_id = str(payload["agent_id"]) if has_explicit_agent else default_agent
                         if "parent_agent_id" in payload:
@@ -1542,7 +1730,10 @@ def ingest_brain_dir(
                             if "depth" in payload and payload.get("depth") is not None
                             else agent_depths.get(ev_agent_id, depth)
                         )
-                        ev_role = str(payload.get("role") or (f"task-{raw_task_idx}" if raw_task_idx else role))
+                        ev_role = str(
+                            payload.get("role")
+                            or (role if depth > 0 else (f"task-{raw_task_idx}" if raw_task_idx else role))
+                        )
                         raw_cfg, raw_res = _extract_raw_model_fields(payload)
                         args = _coerce_arguments(
                             payload.get("args")
@@ -1567,7 +1758,7 @@ def ingest_brain_dir(
                             agent_depths[ev_agent_id] = ev_depth
                             if ev_res and not _is_inherit_model(ev_res):
                                 agent_resolved_models[ev_agent_id] = ev_res
-                            in_flight.record(
+                            recorded_entry = in_flight.record(
                                 call_id=call_id,
                                 tool_name=tool_name,
                                 agent_id=ev_agent_id,
@@ -1599,69 +1790,17 @@ def ingest_brain_dir(
                                 )
                             )
                             if tool_name == "invoke_subagent":
-                                for sub in _normalize_subagent_entries(args):
-                                    sub_type = str(sub.get("TypeName") or sub.get("type_name") or "")
-                                    sub_role = str(sub.get("Role") or sub.get("role") or sub_type or "subagent")
-                                    sub_cfg = str(sub.get("Model") or sub.get("model") or "inherit")
-                                    sub_ws = str(sub.get("Workspace") or sub.get("workspace") or "inherit")
-                                    explicit_sub_res = str(sub.get("resolved_model") or "").strip()
-                                    sub_res = (
-                                        explicit_sub_res
-                                        if explicit_sub_res and not _is_inherit_model(explicit_sub_res)
-                                        else (
-                                            ev_res
-                                            if not sub_cfg.strip() or _is_inherit_model(sub_cfg)
-                                            else sub_cfg
-                                        )
-                                    )
-                                    sub_id = str(
-                                        sub.get("agent_id")
-                                        or sub.get("conversation_id")
-                                        or sub.get("conversationId")
-                                        or f"{ev_agent_id}:sub:{_next_seq()}:{sub_type or 'agent'}"
-                                    )
-                                    agent_parents[sub_id] = ev_agent_id
-                                    agent_depths[sub_id] = ev_depth + 1
-                                    if sub_res and not _is_inherit_model(sub_res):
-                                        agent_resolved_models[sub_id] = sub_res
-                                    if sub_id != agent_id:
-                                        child_spawn_meta[sub_id] = {
-                                            "role": sub_role,
-                                            "configured_model": sub_cfg,
-                                            "resolved_model": sub_res,
-                                            "parent_agent_id": ev_agent_id,
-                                            "depth": ev_depth + 1,
-                                        }
-                                        if sub.get("conversation_id") or sub.get("conversationId"):
-                                            cid = str(sub.get("conversation_id") or sub.get("conversationId"))
-                                            if cid not in discovered_children:
-                                                discovered_children.append(cid)
-                                            child_spawn_meta[cid] = child_spawn_meta[sub_id]
-                                    events.append(
-                                        ToolTraceEvent(
-                                            ts=ts,
-                                            run_id=resolved_run_id,
-                                            arm_label=arm_label,
-                                            trial_id=trial_id,
-                                            agent_id=sub_id,
-                                            parent_agent_id=ev_agent_id,
-                                            depth=ev_depth + 1,
-                                            role=sub_role,
-                                            configured_model=sub_cfg,
-                                            resolved_model=sub_res,
-                                            event_kind="subagent_spawn",
-                                            tool_name="invoke_subagent",
-                                            arguments={
-                                                "TypeName": sub_type,
-                                                "Role": sub_role,
-                                                "Model": sub_cfg,
-                                                "Workspace": sub_ws,
-                                            },
-                                            status="spawned",
-                                            duration_ms=None,
-                                            files_opened=[],
-                                        )
-                                    )
+                                _record_invoke_subagent_spawns(
+                                    recorded_entry,
+                                    args=args,
+                                    caller_agent_id=ev_agent_id,
+                                    caller_depth=ev_depth,
+                                    caller_res_model=ev_res,
+                                    ts=ts,
+                                    parents_map=agent_parents,
+                                    depths_map=agent_depths,
+                                    resolved_models_map=agent_resolved_models,
+                                )
 
                         elif ev_type in ("tool_result", "tool_response"):
                             raw_tool_name = str(payload.get("tool_name") or "")
@@ -1725,74 +1864,26 @@ def ingest_brain_dir(
                                     files_opened=extract_files_opened(tool_name, args),
                                 )
                             )
+                            if tool_name == "invoke_subagent":
+                                _link_invoke_subagent_result(
+                                    matched,
+                                    payload,
+                                    parents_map=agent_parents,
+                                    depths_map=agent_depths,
+                                    resolved_models_map=agent_resolved_models,
+                                )
 
                         elif ev_type == "subagent_spawn":
-                            sub_id, spawn_parent_id, spawn_depth = _resolve_spawn_lineage(
+                            _record_explicit_subagent_spawn(
                                 payload,
-                                root_id=root_agent_id,
-                                default_parent_for_named=agent_id,
+                                ts=ts,
+                                raw_cfg=raw_cfg,
+                                raw_res=raw_res,
                                 default_parent_when_anonymous=default_agent,
-                                known_parent_fallback=parent_agent_id,
-                                agent_parents=agent_parents,
-                                next_seq=_next_seq,
-                                agent_depths=agent_depths,
-                            )
-                            sub_role = str(payload.get("role") or "subagent")
-                            sub_cfg = (
-                                raw_cfg
-                                or (raw_res if _is_inherit_model(raw_res) else "")
-                                or "inherit"
-                            )
-                            if raw_res and not _is_inherit_model(raw_res):
-                                sub_res = raw_res
-                            elif _is_inherit_model(raw_res) or _is_inherit_model(sub_cfg):
-                                sub_res = _resolve_inherited_model(
-                                    sub_id,
-                                    spawn_parent_id,
-                                    agent_resolved_models=agent_resolved_models,
-                                    agent_parents=agent_parents,
-                                    root_id=agent_id,
-                                    root_seed_model=seed_model,
-                                ) or (
-                                    raw_cfg
-                                    if raw_cfg and not _is_inherit_model(raw_cfg)
-                                    else resolved_model
-                                )
-                            else:
-                                sub_res = sub_cfg
-                            agent_parents[sub_id] = spawn_parent_id
-                            agent_depths[sub_id] = spawn_depth
-                            if sub_res and not _is_inherit_model(sub_res):
-                                agent_resolved_models[sub_id] = sub_res
-                            if sub_id != agent_id:
-                                if sub_id not in discovered_children:
-                                    discovered_children.append(sub_id)
-                                child_spawn_meta[sub_id] = {
-                                    "role": sub_role,
-                                    "configured_model": sub_cfg,
-                                    "resolved_model": sub_res,
-                                    "parent_agent_id": spawn_parent_id,
-                                    "depth": spawn_depth,
-                                }
-                            events.append(
-                                ToolTraceEvent(
-                                    ts=ts,
-                                    run_id=resolved_run_id,
-                                    arm_label=arm_label,
-                                    trial_id=trial_id,
-                                    agent_id=sub_id,
-                                    parent_agent_id=spawn_parent_id,
-                                    depth=spawn_depth,
-                                    role=sub_role,
-                                    configured_model=sub_cfg,
-                                    resolved_model=sub_res,
-                                    event_kind="subagent_spawn",
-                                    tool_name="invoke_subagent",
-                                    arguments=_coerce_arguments(payload.get("arguments") or payload.get("args")),
-                                    status="spawned",
-                                    duration_ms=None,
-                                    files_opened=[],
-                                )
+                                parents_map=agent_parents,
+                                depths_map=agent_depths,
+                                resolved_models_map=agent_resolved_models,
+                                seed_val=seed_model,
                             )
 
             decisions_path = current_dir / "decisions.tsv"
@@ -1815,12 +1906,21 @@ def ingest_brain_dir(
                             continue
 
                         model_hint = _extract_tsv_model_hint(f"{decision} {why} {evidence}")
-                        row_cfg_model = model_hint if model_hint is not None else configured_model
-                        row_res_model = (
-                            resolved_model
-                            if not row_cfg_model or _is_inherit_model(row_cfg_model)
-                            else row_cfg_model
+                        row_cfg_model = (
+                            model_hint
+                            if model_hint is not None
+                            else ("" if _is_inherit_model(configured_model) else configured_model)
                         )
+                        if not row_cfg_model:
+                            row_res_model = ""
+                        elif _is_inherit_model(row_cfg_model):
+                            row_res_model = (
+                                resolved_model
+                                if resolved_model and not _is_inherit_model(resolved_model)
+                                else ""
+                            )
+                        else:
+                            row_res_model = row_cfg_model
                         row_role = phase or decision[:64] or "subagent"
 
                         ids = _AGENT_ID_TOKEN_RE.findall(evidence)
@@ -1870,15 +1970,47 @@ def ingest_brain_dir(
         for child_id in discovered_children:
             child_dir = _resolve_child_brain_dir(current_dir, child_id)
             if child_dir is not None:
-                meta = child_spawn_meta.get(child_id, {})
+                if child_id in child_spawn_meta:
+                    meta = child_spawn_meta[child_id]
+                    meta_cfg = str(meta.get("configured_model") or "")
+                    meta_res = str(meta.get("resolved_model") or "")
+                    if meta_res and not _is_inherit_model(meta_res):
+                        child_cfg = meta_cfg or meta_res
+                        child_res = meta_res
+                    elif _is_inherit_model(meta_cfg) or _is_inherit_model(meta_res):
+                        child_cfg = meta_cfg or meta_res
+                        child_res = (
+                            resolved_model
+                            if resolved_model and not _is_inherit_model(resolved_model)
+                            else ""
+                        )
+                    elif meta_cfg:
+                        child_cfg = meta_cfg
+                        child_res = meta_cfg
+                    else:
+                        child_cfg = ""
+                        child_res = ""
+                    child_parent = meta.get("parent_agent_id", agent_id)
+                    child_depth = int(meta.get("depth", depth + 1))
+                    child_role = str(meta.get("role") or "subagent")
+                else:
+                    child_cfg = (
+                        default_model
+                        if default_model and not _is_inherit_model(default_model)
+                        else ""
+                    )
+                    child_res = child_cfg
+                    child_parent = agent_id
+                    child_depth = depth + 1
+                    child_role = "subagent"
                 _ingest_single_dir(
                     child_dir,
                     agent_id=child_id,
-                    parent_agent_id=meta.get("parent_agent_id", agent_id),
-                    depth=int(meta.get("depth", depth + 1)),
-                    role=str(meta.get("role") or "subagent"),
-                    configured_model=str(meta.get("configured_model") or configured_model),
-                    resolved_model=str(meta.get("resolved_model") or resolved_model),
+                    parent_agent_id=child_parent,
+                    depth=child_depth,
+                    role=child_role,
+                    configured_model=child_cfg,
+                    resolved_model=child_res,
                 )
 
     _ingest_single_dir(
@@ -2699,6 +2831,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ext_p.add_argument("--brain-dir", required=True, help="Path to brain conversation directory.")
     ext_p.add_argument("--out", required=True, help="Destination tool_trace.jsonl path.")
     ext_p.add_argument("--expect-model", default=None, help="Expected constant model tier to verify.")
+    ext_p.add_argument(
+        "--default-model",
+        default="",
+        help="Optional known host root session model when logs omit model fields.",
+    )
     return parser
 
 
@@ -2713,11 +2850,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "extract-trace":
-        default_model = args.expect_model or "inherit"
         try:
             events = ingest_brain_dir(
                 args.brain_dir,
-                default_model=default_model,
+                default_model=args.default_model,
                 trace_path=args.out,
             )
         except (FileNotFoundError, NotADirectoryError) as exc:
