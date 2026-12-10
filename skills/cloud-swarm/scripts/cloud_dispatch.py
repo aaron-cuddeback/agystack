@@ -6,9 +6,11 @@ Constructs and executes gcloud run jobs execute, streams status, and aggregates 
 """
 
 import argparse
+import errno
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -16,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -327,12 +329,13 @@ def build_gcloud_command(
         cmd.append("--async")
     cmd.append("--format=json")
 
-    # In Vertex AI auth mode, workers use ambient credentials; do not pass GEMINI_API_KEY
-    is_vertex = (
-        (auth_mode and auth_mode.lower() == "vertex")
-        or use_vertex
-        or env_vars.get("USE_VERTEX_AI") in ("1", "true", "True")
-    )
+    explicit_use_vertex = str(env_vars.get("USE_VERTEX_AI", "")).strip().lower()
+    if use_vertex or explicit_use_vertex in ("1", "true", "yes"):
+        is_vertex = True
+    elif explicit_use_vertex in ("0", "false", "no"):
+        is_vertex = False
+    else:
+        is_vertex = bool(auth_mode and auth_mode.lower() == "vertex")
     clean_env_vars = dict(env_vars)
     if is_vertex:
         clean_env_vars.pop("GEMINI_API_KEY", None)
@@ -658,7 +661,7 @@ def monitor_execution(
             desc_data = json.loads(res.stdout)
             status = desc_data.get("status", {}) if isinstance(desc_data, dict) else {}
 
-            log_filter = f'labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[MILESTONE]" OR textPayload:"[STATUS:" OR textPayload:"[ALARM]" OR textPayload:"[TELEMETRY]")'
+            log_filter = f'resource.type="cloud_run_job" AND labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[MILESTONE]" OR textPayload:"[STATUS:" OR textPayload:"[ALARM]" OR textPayload:"[TELEMETRY]")'
             if last_seen_timestamp:
                 log_filter += f' AND timestamp > "{last_seen_timestamp}"'
             log_cmd = [
@@ -734,7 +737,7 @@ def monitor_execution(
                     if not failure_msg:
                         failure_msg = f"{failed} task(s) failed in Cloud Run execution"
 
-                log_filter = f'labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[STATUS:" OR textPayload:"[MILESTONE]" OR textPayload:"Score:" OR textPayload:"PASS" OR textPayload:"[ALARM]")'
+                log_filter = f'resource.type="cloud_run_job" AND labels."run.googleapis.com/execution_name"="{execution_name}" AND (textPayload:"[STATUS:" OR textPayload:"[MILESTONE]" OR textPayload:"Score:" OR textPayload:"PASS" OR textPayload:"[ALARM]")'
                 if last_seen_timestamp:
                     log_filter += f' AND timestamp > "{last_seen_timestamp}"'
                 log_cmd = [
@@ -794,6 +797,108 @@ def monitor_execution(
 wait_for_execution = monitor_execution
 
 
+_RETRYABLE_HTTP_CODES = frozenset({429, 502, 503, 504})
+
+
+def _parse_retry_after(headers: Any) -> Optional[float]:
+    if not headers:
+        return None
+    raw_val = None
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                raw_val = v
+                break
+    elif hasattr(headers, "get"):
+        raw_val = headers.get("Retry-After") or headers.get("retry-after")
+    if raw_val is None:
+        return None
+    try:
+        delay = float(str(raw_val).strip())
+    except (TypeError, ValueError):
+        return None
+    return delay if delay > 0 else None
+
+
+def _is_transient_url_error(exc: urllib.error.URLError) -> bool:
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return True
+    if isinstance(reason, OSError) and getattr(reason, "errno", None) in {
+        errno.ETIMEDOUT,
+        errno.ECONNRESET,
+        errno.ECONNABORTED,
+        errno.EAGAIN,
+        getattr(errno, "EAI_AGAIN", -3),
+    }:
+        return True
+    reason_text = str(reason or exc).lower()
+    return any(
+        token in reason_text
+        for token in ("timed out", "timeout", "temporary", "try again", "connection reset", "eof")
+    )
+
+
+def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
+    cached = getattr(exc, "_preflight_err_body", None)
+    if cached is not None:
+        return cached
+    body = exc.read().decode("utf-8", errors="replace")
+    exc._preflight_err_body = body
+    return body
+
+
+def _urlopen_with_backoff(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    max_attempts: int = 4,
+    base_delay: float = 1.0,
+    max_delay: float = 8.0,
+    fail_fast_pred: Optional[Callable[[urllib.error.HTTPError, str], bool]] = None,
+    free_tier_indicators: Sequence[str] = (),
+    sleep_fn: Optional[Callable[[float], None]] = None,
+) -> Tuple[str, Any]:
+    sleep = time.sleep if sleep_fn is None else sleep_fn
+    attempts_allowed = max(1, int(max_attempts))
+
+    for attempt in range(attempts_allowed):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                if isinstance(raw, (bytes, bytearray)):
+                    body = raw.decode("utf-8", errors="replace")
+                elif isinstance(raw, str):
+                    body = raw
+                else:
+                    body = ""
+                return body, getattr(resp, "headers", {})
+        except urllib.error.HTTPError as exc:
+            exc._preflight_attempts = attempt + 1
+            if exc.code not in _RETRYABLE_HTTP_CODES:
+                raise
+            err_body = _read_http_error_body(exc)
+            if free_tier_indicators:
+                combined_err = (err_body + " " + str(getattr(exc, "headers", "") or "")).lower()
+                if any(ind.lower() in combined_err for ind in free_tier_indicators):
+                    raise
+            if fail_fast_pred is not None and fail_fast_pred(exc, err_body):
+                raise
+            if attempt + 1 >= attempts_allowed:
+                raise
+            retry_after = _parse_retry_after(getattr(exc, "headers", None))
+            delay = min(retry_after, max_delay) if retry_after is not None else min(base_delay * (2 ** attempt), max_delay)
+            sleep(delay)
+        except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+            exc._preflight_attempts = attempt + 1
+            is_transient = isinstance(exc, (TimeoutError, socket.timeout)) or _is_transient_url_error(exc)
+            if not is_transient or attempt + 1 >= attempts_allowed:
+                raise
+            sleep(min(base_delay * (2 ** attempt), max_delay))
+
+    raise AssertionError("unreachable")
+
+
 def run_preflight(
     repo_url: str,
     gh_token: str,
@@ -807,6 +912,7 @@ def run_preflight(
     base_branch: Optional[str] = None,
     gcs_bucket: Optional[str] = None,
     runtime: str = "cloud-run",
+    no_vertex: bool = False,
 ) -> None:
     print("[PRE-FLIGHT] Verifying cloud swarm credentials, quota tiers, repository access, and GCS bucket...", flush=True)
 
@@ -871,8 +977,17 @@ def run_preflight(
     except Exception as exc:
         raise RuntimeError(f"Git remote accessibility error: {exc}") from exc
 
-    # 2. Model & Quota Tier Check: Auto-promote Vertex for Partner models and DeepSeek
-    if (is_partner_model and is_partner_model(model)) or (model and "deepseek" in model.lower()):
+    is_vertex_only_model = bool(
+        (is_partner_model and is_partner_model(model))
+        or (model and "deepseek" in model.lower())
+    )
+    if no_vertex:
+        if is_vertex_only_model:
+            raise RuntimeError(
+                f"Model '{model}' requires Vertex AI and cannot be run with --no-vertex."
+            )
+        use_vertex = False
+    elif is_vertex_only_model:
         use_vertex = True
 
     if use_vertex:
@@ -946,8 +1061,7 @@ def run_preflight(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                pass
+            _urlopen_with_backoff(req, timeout=30)
             if is_partner_model and is_partner_model(model) and "fable" not in model.lower():
                 print(f"  [PASS] Vertex AI credentials and Model Garden partner model '{model}' ({resolved_model}) verified in {target_loc} (project: {project}).")
             elif model and "deepseek" in model.lower():
@@ -955,7 +1069,9 @@ def run_preflight(
             else:
                 print(f"  [PASS] Vertex AI credentials and publisher model '{model}' verified in {target_loc} (project: {project}).")
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            err_body = _read_http_error_body(exc)
+            attempts = getattr(exc, "_preflight_attempts", 1)
+            attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
             if is_partner_model and is_partner_model(model) and "fable" not in model.lower() and exc.code == 404:
                 raise RuntimeError(
                     f"Vertex AI Model Garden partner model '{model}' (resolved to '{resolved_model}') not found or not enabled in location '{target_loc}' (404 Not Found).\n"
@@ -982,12 +1098,14 @@ def run_preflight(
                 ) from exc
             else:
                 raise RuntimeError(
-                    f"Vertex AI probe failed with HTTP {exc.code} for project '{project}' in location '{target_loc}':\n{err_body}"
+                    f"Vertex AI probe failed with HTTP {exc.code} for project '{project}' in location '{target_loc}'{attempt_note}:\n{err_body}"
                 ) from exc
         except Exception as exc:
             if isinstance(exc, RuntimeError):
                 raise
-            raise RuntimeError(f"Vertex AI connection error: {exc}") from exc
+            attempts = getattr(exc, "_preflight_attempts", 1)
+            attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
+            raise RuntimeError(f"Vertex AI connection error{attempt_note}: {exc}") from exc
     else:
         if not gemini_api_key:
             if dry_run:
@@ -1021,37 +1139,44 @@ def run_preflight(
         ]
 
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                resp_text = resp.read().decode("utf-8", errors="replace")
-                combined = (resp_text + " " + str(resp.headers)).lower()
-                matched = next((ind for ind in free_tier_indicators if ind in combined), None)
-                if matched:
-                    raise RuntimeError(
-                        f"Free-tier Gemini API key detected ('{matched}' found in response).\n"
-                        "Free-tier keys are limited to 5 requests per minute (RPM) and cannot support parallel swarms.\n"
-                        "Cloud Run swarms require a paid Google AI Studio tier (Pay-as-you-go / Tier 1+) or Vertex AI (--vertex)."
-                    )
+            resp_text, resp_headers = _urlopen_with_backoff(
+                req,
+                timeout=15,
+                free_tier_indicators=free_tier_indicators,
+            )
+            combined = (resp_text + " " + str(resp_headers)).lower()
+            matched = next((ind for ind in free_tier_indicators if ind in combined), None)
+            if matched:
+                raise RuntimeError(
+                    f"Free-tier Gemini API key detected ('{matched}' found in response).\n"
+                    "Free-tier keys are limited to 5 requests per minute (RPM) and cannot support parallel swarms.\n"
+                    "Cloud Run swarms require a paid Google AI Studio tier (Pay-as-you-go / Tier 1+) or Vertex AI (--vertex)."
+                )
             print(f"  [PASS] Gemini API key validated (paid tier / model '{model}' accessible).")
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            err_body = _read_http_error_body(exc)
+            attempts = getattr(exc, "_preflight_attempts", 1)
+            attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
             combined_err = (err_body + " " + str(exc.headers)).lower()
             matched = next((ind for ind in free_tier_indicators if ind in combined_err), None)
             if matched or exc.code == 429:
                 detail_msg = f" ('{matched}' detected)" if matched else ""
                 raise RuntimeError(
-                    f"Gemini API rate-limit/quota restriction detected{detail_msg} (HTTP {exc.code}).\n"
+                    f"Gemini API rate-limit/quota restriction detected{detail_msg} (HTTP {exc.code}){attempt_note}.\n"
                     f"Details:\n{err_body}\n"
                     "Free-tier API keys (5 RPM) cannot support parallel swarms.\n"
                     "Upgrade your Google AI Studio key to paid/unmetered billing (Pay-as-you-go / Tier 1+) or use Vertex AI (--vertex)."
                 ) from exc
             else:
                 raise RuntimeError(
-                    f"Gemini API request failed with HTTP {exc.code}:\n{err_body}"
+                    f"Gemini API request failed with HTTP {exc.code}{attempt_note}:\n{err_body}"
                 ) from exc
         except Exception as exc:
             if isinstance(exc, RuntimeError):
                 raise
-            raise RuntimeError(f"Gemini API ping failed: {exc}") from exc
+            attempts = getattr(exc, "_preflight_attempts", 1)
+            attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
+            raise RuntimeError(f"Gemini API ping failed{attempt_note}: {exc}") from exc
 
 
 def _strip_effort_suffix(model_str: str) -> str:
@@ -1291,7 +1416,13 @@ def main() -> None:
     parser.add_argument("--project", type=str, help="GCP project ID.")
     parser.add_argument("--model", type=str, help="Model override for workers (default: inherit).")
     parser.add_argument("--parent-model", type=str, default=None, help="Parent session model to inherit in swarm workers.")
-    parser.add_argument("--vertex", action="store_true", help="Enable Vertex AI mode.")
+    vertex_group = parser.add_mutually_exclusive_group()
+    vertex_group.add_argument("--vertex", action="store_true", help="Enable Vertex AI mode.")
+    vertex_group.add_argument(
+        "--no-vertex",
+        action="store_true",
+        help="Force AI Studio (GEMINI_API_KEY) mode and disable Vertex AI.",
+    )
     parser.add_argument("--vertex-location", type=str, default=None, help="Vertex AI location (e.g. global or us-central1).")
     parser.add_argument("--preflight", action="store_true", help="Run pre-flight quota, auth, and git connectivity checks.")
     parser.add_argument("--no-preflight", action="store_true", help="Skip pre-flight checks.")
@@ -1405,7 +1536,6 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     region = args.region or runtime_cfg.get("region") or "us-central1"
     project = args.project or runtime_cfg.get("project_id")
     parallelism = args.parallelism if args.parallelism is not None else runtime_cfg.get("parallelism", 16)
-    use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
     model = resolve_swarm_model(
         cli_model=args.model,
         runtime_model=runtime_cfg.get("model"),
@@ -1419,18 +1549,28 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     else:
         vertex_location = region
 
-    if is_partner_model and is_partner_model(model):
-        use_vertex = True
-        if not explicit_vertex_loc and vertex_location == "global":
-            vertex_location = region if region and region != "global" else "us-east5"
-    elif model and "deepseek" in model.lower():
-        use_vertex = True
-        if not explicit_vertex_loc:
-            vertex_location = "global"
+    is_vertex_only_model = bool(
+        (is_partner_model and is_partner_model(model))
+        or (model and "deepseek" in model.lower())
+    )
+    if args.no_vertex:
+        if is_vertex_only_model:
+            parser.error(f"Model '{model}' requires Vertex AI and cannot be run with --no-vertex.")
+        use_vertex = False
+    else:
+        use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
+        if is_partner_model and is_partner_model(model):
+            use_vertex = True
+            if not explicit_vertex_loc and vertex_location == "global":
+                vertex_location = region if region and region != "global" else "us-east5"
+        elif model and "deepseek" in model.lower():
+            use_vertex = True
+            if not explicit_vertex_loc:
+                vertex_location = "global"
 
-    gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not gemini_api_key and (project or (is_partner_model and is_partner_model(model)) or (model and "deepseek" in model.lower())):
-        use_vertex = True
+        gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not gemini_api_key and (project or is_vertex_only_model):
+            use_vertex = True
     gcs_bucket = args.gcs_bucket if args.gcs_bucket is not None else runtime_cfg.get("gcs_bucket", "")
 
     if args.harvest_session:
@@ -1587,6 +1727,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
                 base_branch=args.base_branch,
                 gcs_bucket=gcs_bucket,
                 runtime=runtime_cfg.get("runtime", "cloud-run"),
+                no_vertex=args.no_vertex,
             )
         except RuntimeError as exc:
             print(f"Error [Pre-Flight]: {exc}", file=sys.stderr)
@@ -1665,6 +1806,8 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         if project:
             env_vars["VERTEXAI_PROJECT"] = project
         env_vars["VERTEXAI_LOCATION"] = vertex_location
+    else:
+        env_vars["USE_VERTEX_AI"] = "0"
 
     session_id = args.session_id or f"swarm-{int(time.time())}"
     env_vars["SWARM_SESSION_ID"] = session_id
@@ -1970,7 +2113,11 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             sys.exit(1)
 
     except subprocess.CalledProcessError as exc:
-        err_out = exc.stderr.replace(gh_token, "REDACTED") if gh_token in exc.stderr else exc.stderr
+        err_out = exc.stderr or ""
+        if gh_token and gh_token in err_out:
+            err_out = err_out.replace(gh_token, "REDACTED")
+        if gemini_api_key and gemini_api_key in err_out:
+            err_out = err_out.replace(gemini_api_key, "REDACTED")
         print(f"Error executing Cloud Run job: {err_out}", file=sys.stderr)
         sys.exit(exc.returncode)
 

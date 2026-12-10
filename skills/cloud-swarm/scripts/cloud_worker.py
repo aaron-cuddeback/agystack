@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -980,6 +980,20 @@ def execute_task(
         return "ISSUES", f"Agent execution exception: {exc}"
 
 
+def resolve_use_vertex(task_model: str, environ: Optional[Mapping[str, str]] = None) -> bool:
+    env = os.environ if environ is None else environ
+    if is_partner_model(task_model) or is_deepseek_model(task_model):
+        return True
+    raw_flag = env.get("USE_VERTEX_AI", "").strip().lower()
+    if raw_flag in ("0", "false", "no"):
+        return False
+    return (
+        raw_flag in ("1", "true", "yes")
+        or bool(env.get("VERTEXAI_PROJECT", "").strip())
+        or bool(env.get("GCP_PROJECT", "").strip())
+    )
+
+
 def main() -> None:
     task_index_str = os.environ.get("CLOUD_RUN_TASK_INDEX", "0")
     try:
@@ -1025,13 +1039,7 @@ def main() -> None:
     limits = limits_for_task(task_item, command_default=900 if isinstance(task_item, dict) and task_item.get("type") == "command" else 300)
 
     task_model = resolve_worker_model(raw_model=model_override, task_item=task_item)
-    use_vertex = (
-        os.environ.get("USE_VERTEX_AI", "").lower() in ("1", "true", "yes")
-        or bool(os.environ.get("VERTEXAI_PROJECT"))
-        or bool(os.environ.get("GCP_PROJECT"))
-        or is_partner_model(task_model)
-        or is_deepseek_model(task_model)
-    )
+    use_vertex = resolve_use_vertex(task_model)
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not use_vertex and not gemini_api_key:
         emit_milestone(task_index, "COMPLETE", "BLOCKED")

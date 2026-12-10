@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts"))
 import cloud_worker
 from cloud_dispatch import (
+    _urlopen_with_backoff,
     build_gcloud_command,
     format_monitored_line,
     monitor_execution,
@@ -33,6 +34,7 @@ from cloud_worker import (
     execute_task,
     is_candidate_file,
     parse_task_manifest,
+    resolve_use_vertex,
     resolve_worker_branch,
     resolve_worker_model,
 )
@@ -1869,6 +1871,390 @@ class TestStagnancyTrackerAndHooks(unittest.TestCase):
                 self.assertEqual(status, "ISSUES")
                 self.assertIn("timed out after 1 seconds", output)
                 self.assertIn("started", output)
+
+
+class TestNoVertexMode(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir_obj = tempfile.TemporaryDirectory()
+        self.temp_dir = Path(self.temp_dir_obj.name)
+
+    def tearDown(self):
+        self.temp_dir_obj.cleanup()
+
+    def test_build_gcloud_command_keeps_api_key_when_use_vertex_ai_zero_overrides_auth_mode(self):
+        cmd = build_gcloud_command(
+            job_name="test-worker-job",
+            tasks_count=2,
+            parallelism=2,
+            region="us-central1",
+            project="test-proj",
+            env_vars={
+                "USE_VERTEX_AI": "0",
+                "GEMINI_API_KEY": "AIzaKeepMe123",
+                "REPO_URL": "https://github.com/test/repo.git",
+            },
+            auth_mode="vertex",
+            use_vertex=False,
+        )
+        update_env_arg = next(arg for arg in cmd if arg.startswith("--update-env-vars="))
+        self.assertIn("USE_VERTEX_AI=0", update_env_arg)
+        self.assertIn("GEMINI_API_KEY=AIzaKeepMe123", update_env_arg)
+
+    def test_cli_no_vertex_overrides_vertex_runtime_config(self):
+        cfg_file = self.temp_dir / "agystack-runtime.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "runtime": "cloud-run",
+                    "project_id": "vertex-proj-123",
+                    "region": "us-central1",
+                    "auth_mode": "vertex",
+                    "vertex": True,
+                    "gcs_bucket": "test-bucket",
+                    "model": "gemini-4-hydrogen",
+                }
+            ),
+            encoding="utf-8",
+        )
+        manifest_path = self.temp_dir / "manifest.json"
+        manifest_path.write_text(json.dumps([{"type": "command", "command": "echo hi"}]), encoding="utf-8")
+
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--no-vertex",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_gh_tok", GEMINI_API_KEY="AIzaNoVertexDryRun"),
+        )
+        payload = json.loads(res.stdout)
+        env_vars = payload["env_vars"]
+        self.assertEqual(env_vars.get("USE_VERTEX_AI"), "0")
+        self.assertEqual(env_vars.get("GEMINI_API_KEY"), "REDACTED")
+        self.assertNotIn("VERTEXAI_PROJECT", env_vars)
+        self.assertNotIn("VERTEXAI_LOCATION", env_vars)
+        self.assertIn("USE_VERTEX_AI=0", payload["gcloud_command"])
+        self.assertIn("GEMINI_API_KEY=REDACTED", payload["gcloud_command"])
+
+    def test_cli_rejects_vertex_and_no_vertex_together(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        res = subprocess.run(
+            [sys.executable, str(dispatch_script), "--vertex", "--no-vertex", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--no-vertex", res.stderr)
+        self.assertIn("--vertex", res.stderr)
+
+    def test_cli_no_vertex_rejects_partner_and_deepseek_models(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        for model in ("claude-3-7-sonnet", "fable", "deepseek", "deepseek-v4.1-flash"):
+            with self.subTest(model=model):
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(dispatch_script),
+                        "--no-vertex",
+                        "--model",
+                        model,
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Vertex AI", res.stderr)
+                self.assertIn("--no-vertex", res.stderr)
+
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=False,
+                    gemini_api_key="AIzaTestKey",
+                    project="my-proj",
+                    region="us-central1",
+                    model="claude-3-7-sonnet",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                    no_vertex=True,
+                )
+            self.assertIn("Vertex AI", str(ctx.exception))
+
+    def test_worker_resolve_use_vertex_honors_use_vertex_ai_zero_with_project_env(self):
+        env_forced_off = {
+            "USE_VERTEX_AI": "0",
+            "VERTEXAI_PROJECT": "proj-1",
+            "GCP_PROJECT": "proj-2",
+        }
+        self.assertFalse(resolve_use_vertex("gemini-2.5-flash", env_forced_off))
+        self.assertFalse(resolve_use_vertex("gemini-4-hydrogen", {**env_forced_off, "USE_VERTEX_AI": "false"}))
+        self.assertFalse(resolve_use_vertex("gemini-4-hydrogen", {**env_forced_off, "USE_VERTEX_AI": "no"}))
+        self.assertTrue(resolve_use_vertex("claude-3-7-sonnet@20250219", env_forced_off))
+        self.assertTrue(resolve_use_vertex("publishers/deepseek-ai/models/deepseek-v4.1-flash-maas", env_forced_off))
+        self.assertTrue(resolve_use_vertex("gemini-2.5-flash", {"VERTEXAI_PROJECT": "proj-1"}))
+
+    def test_worker_main_passes_use_vertex_false_when_use_vertex_ai_is_zero(self):
+        env = {
+            "REPO_URL": "https://github.com/test/repo.git",
+            "TASK_MANIFEST": json.dumps([{"type": "agent", "brief": "test task"}]),
+            "USE_VERTEX_AI": "0",
+            "VERTEXAI_PROJECT": "template-proj",
+            "GCP_PROJECT": "template-gcp-proj",
+            "GEMINI_API_KEY": "AIzaWorkerKey",
+            "MODEL_OVERRIDE": "gemini-2.5-flash",
+            "CLOUD_RUN_TASK_INDEX": "0",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch("cloud_worker.clone_and_checkout_task"), patch(
+                "cloud_worker.execute_task", return_value=("PASS", "ok")
+            ) as mock_exec, patch("cloud_worker.run_command", return_value=MagicMock(returncode=0, stdout="")):
+                with tempfile.TemporaryDirectory() as tmp_work:
+                    with patch("cloud_worker.Path", wraps=Path) as _:
+                        with patch("tempfile.gettempdir", return_value=tmp_work):
+                            with patch("os.chdir"):
+                                cloud_worker.main()
+            mock_exec.assert_called_once()
+            self.assertFalse(mock_exec.call_args.kwargs["use_vertex"])
+            self.assertEqual(mock_exec.call_args.kwargs["api_key"], "AIzaWorkerKey")
+
+
+class TestPreflightBackoff(unittest.TestCase):
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_vertex_429_retries_and_succeeds_on_attempt_3(self, mock_subproc, mock_urlopen, mock_sleep):
+        def fake_run(cmd, *args, **kwargs):
+            m = MagicMock(returncode=0)
+            m.stdout = "token-xyz\n" if "print-access-token" in cmd else "HEAD\n"
+            return m
+
+        mock_subproc.side_effect = fake_run
+
+        err1 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+        err2 = urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.headers = {}
+        mock_urlopen.side_effect = [err1, err2, ok_resp]
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=True,
+            gemini_api_key="",
+            project="my-proj",
+            region="us-central1",
+            model="gemini-4-hydrogen",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_ai_studio_429_honors_retry_after_capped(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        err1 = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com",
+            429,
+            "Too Many Requests",
+            {"Retry-After": "3"},
+            io.BytesIO(b'{"error": "temporary capacity"}'),
+        )
+        err2 = urllib.error.HTTPError(
+            "https://generativelanguage.googleapis.com",
+            503,
+            "Unavailable",
+            {"Retry-After": "30"},
+            io.BytesIO(b'{"error": "backend busy"}'),
+        )
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b'{"candidates": []}'
+        ok_resp.headers = {}
+        mock_urlopen.side_effect = [err1, err2, ok_resp]
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=False,
+            gemini_api_key="AIzaPaidKey",
+            project="",
+            region="us-central1",
+            model="gemini-2.5-flash",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [3.0, 8.0])
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_transient_timeout_and_urlerror_retry_then_succeed(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        ok_resp = MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b'{"candidates": []}'
+        ok_resp.headers = {}
+        mock_urlopen.side_effect = [
+            TimeoutError("read operation timed out"),
+            urllib.error.URLError(TimeoutError("connect timed out")),
+            ok_resp,
+        ]
+
+        run_preflight(
+            repo_url="https://github.com/test/repo.git",
+            gh_token="gh-token",
+            use_vertex=False,
+            gemini_api_key="AIzaPaidKey",
+            project="",
+            region="us-central1",
+            model="gemini-2.5-flash",
+            dry_run=False,
+            gcs_bucket="test-bucket",
+        )
+
+        self.assertEqual(mock_urlopen.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_exhausts_max_attempts_and_includes_attempt_count(self, mock_subproc, mock_urlopen, mock_sleep):
+        def fake_run(cmd, *args, **kwargs):
+            m = MagicMock(returncode=0)
+            m.stdout = "token-xyz\n" if "print-access-token" in cmd else "HEAD\n"
+            return m
+
+        mock_subproc.side_effect = fake_run
+
+        mock_urlopen.side_effect = [
+            urllib.error.HTTPError("https://example.com", 429, "Too Many Requests", {}, io.BytesIO(b"busy"))
+            for _ in range(4)
+        ]
+
+        with self.assertRaises(RuntimeError) as ctx:
+            run_preflight(
+                repo_url="https://github.com/test/repo.git",
+                gh_token="gh-token",
+                use_vertex=True,
+                gemini_api_key="",
+                project="my-proj",
+                region="us-central1",
+                model="gemini-4-hydrogen",
+                dry_run=False,
+                gcs_bucket="test-bucket",
+            )
+        self.assertEqual(mock_urlopen.call_count, 4)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0, 4.0])
+        self.assertIn("4 attempt(s)", str(ctx.exception))
+        self.assertIn("HTTP 429", str(ctx.exception))
+
+        mock_urlopen.reset_mock()
+        mock_sleep.reset_mock()
+        mock_urlopen.side_effect = [TimeoutError("timed out") for _ in range(4)]
+
+        with self.assertRaises(RuntimeError) as ctx_timeout:
+            run_preflight(
+                repo_url="https://github.com/test/repo.git",
+                gh_token="gh-token",
+                use_vertex=False,
+                gemini_api_key="AIzaPaidKey",
+                project="",
+                region="us-central1",
+                model="gemini-2.5-flash",
+                dry_run=False,
+                gcs_bucket="test-bucket",
+            )
+        self.assertEqual(mock_urlopen.call_count, 4)
+        self.assertEqual(mock_sleep.call_count, 3)
+        self.assertIn("4 attempt(s)", str(ctx_timeout.exception))
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_ai_studio_free_tier_429_fails_fast_without_retry(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        for marker in ("free_tier_requests", "5 rpm"):
+            with self.subTest(marker=marker):
+                mock_urlopen.reset_mock()
+                mock_sleep.reset_mock()
+                mock_urlopen.side_effect = urllib.error.HTTPError(
+                    "https://generativelanguage.googleapis.com",
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(f'{{"error": "Quota exceeded for {marker}"}}'.encode("utf-8")),
+                )
+
+                with self.assertRaises(RuntimeError) as ctx:
+                    run_preflight(
+                        repo_url="https://github.com/test/repo.git",
+                        gh_token="gh-token",
+                        use_vertex=False,
+                        gemini_api_key="AIzaFreeKey",
+                        project="",
+                        region="us-central1",
+                        model="gemini-2.5-flash",
+                        dry_run=False,
+                        gcs_bucket="test-bucket",
+                    )
+                self.assertEqual(mock_urlopen.call_count, 1)
+                mock_sleep.assert_not_called()
+                self.assertIn("HTTP 429", str(ctx.exception))
+
+    @patch("urllib.request.urlopen")
+    def test_urlopen_with_backoff_direct_fail_fast_pred_and_non_transient_urlerror(self, mock_urlopen):
+        sleeps = []
+        req = urllib.request.Request("https://example.com", method="POST")
+
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "https://example.com",
+            429,
+            "Too Many",
+            {},
+            io.BytesIO(b"hard quota stop"),
+        )
+        with self.assertRaises(urllib.error.HTTPError):
+            _urlopen_with_backoff(
+                req,
+                timeout=5,
+                fail_fast_pred=lambda exc, body: "hard quota" in body,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+        mock_urlopen.reset_mock()
+        mock_urlopen.side_effect = urllib.error.URLError("unknown host configuration")
+        with self.assertRaises(urllib.error.URLError):
+            _urlopen_with_backoff(req, timeout=5, sleep_fn=sleeps.append)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":
