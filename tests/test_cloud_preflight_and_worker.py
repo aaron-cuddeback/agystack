@@ -1995,6 +1995,60 @@ class TestNoVertexMode(unittest.TestCase):
                 )
             self.assertIn("Vertex AI", str(ctx.exception))
 
+    def test_cli_no_vertex_rejects_per_task_partner_and_deepseek_models(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        for task_model in ("claude-3-7-sonnet", "opus-5.5", "fable", "deepseek", "deepseek-v4.1-flash"):
+            with self.subTest(task_model=task_model):
+                manifest_path = self.temp_dir / f"manifest_{task_model.replace('/', '_')}.json"
+                manifest_path.write_text(
+                    json.dumps({
+                        "tasks": [
+                            {"type": "agent", "brief": "ok", "model": "gemini-2.5-flash"},
+                            {"type": "agent", "brief": "bad", "model": task_model},
+                        ]
+                    }),
+                    encoding="utf-8",
+                )
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(dispatch_script),
+                        "--no-vertex",
+                        "--model",
+                        "gemini-2.5-flash",
+                        "--manifest",
+                        str(manifest_path),
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaTestKey"),
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Task 1", res.stderr)
+                self.assertIn(task_model, res.stderr)
+                self.assertIn("--no-vertex", res.stderr)
+
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=False,
+                    gemini_api_key="AIzaTestKey",
+                    project="my-proj",
+                    region="us-central1",
+                    model="gemini-2.5-flash",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                    no_vertex=True,
+                    tasks=[{"type": "agent", "brief": "bad", "model": "claude-3-7-sonnet"}],
+                )
+            self.assertIn("Task 0", str(ctx.exception))
+            self.assertIn("claude-3-7-sonnet", str(ctx.exception))
+            self.assertIn("--no-vertex", str(ctx.exception))
+
     def test_worker_resolve_use_vertex_honors_use_vertex_ai_zero_with_project_env(self):
         env_forced_off = {
             "USE_VERTEX_AI": "0",
@@ -2004,9 +2058,38 @@ class TestNoVertexMode(unittest.TestCase):
         self.assertFalse(resolve_use_vertex("gemini-2.5-flash", env_forced_off))
         self.assertFalse(resolve_use_vertex("gemini-4-hydrogen", {**env_forced_off, "USE_VERTEX_AI": "false"}))
         self.assertFalse(resolve_use_vertex("gemini-4-hydrogen", {**env_forced_off, "USE_VERTEX_AI": "no"}))
-        self.assertTrue(resolve_use_vertex("claude-3-7-sonnet@20250219", env_forced_off))
-        self.assertTrue(resolve_use_vertex("publishers/deepseek-ai/models/deepseek-v4.1-flash-maas", env_forced_off))
+        for flag_val in ("0", "false", "no"):
+            for vertex_model in (
+                "claude-3-7-sonnet@20250219",
+                "fable-5-1",
+                "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+            ):
+                with self.subTest(flag=flag_val, model=vertex_model):
+                    with self.assertRaises(ValueError) as ctx:
+                        resolve_use_vertex(vertex_model, {**env_forced_off, "USE_VERTEX_AI": flag_val})
+                    self.assertIn("USE_VERTEX_AI=0", str(ctx.exception))
+                    self.assertIn(vertex_model, str(ctx.exception))
+        self.assertTrue(resolve_use_vertex("claude-3-7-sonnet@20250219", {}))
+        self.assertTrue(resolve_use_vertex("publishers/deepseek-ai/models/deepseek-v4.1-flash-maas", {}))
         self.assertTrue(resolve_use_vertex("gemini-2.5-flash", {"VERTEXAI_PROJECT": "proj-1"}))
+
+    def test_worker_main_blocks_when_use_vertex_ai_zero_and_task_model_is_vertex_only(self):
+        env = {
+            "REPO_URL": "https://github.com/test/repo.git",
+            "TASK_MANIFEST": json.dumps([{"type": "agent", "brief": "test task", "model": "claude-3-7-sonnet"}]),
+            "USE_VERTEX_AI": "0",
+            "GEMINI_API_KEY": "AIzaWorkerKey",
+            "MODEL_OVERRIDE": "gemini-2.5-flash",
+            "CLOUD_RUN_TASK_INDEX": "0",
+        }
+        with patch.dict(os.environ, env, clear=True), patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+            with patch("cloud_worker.clone_and_checkout_task") as mock_clone:
+                with self.assertRaises(SystemExit) as ctx:
+                    cloud_worker.main()
+            self.assertEqual(ctx.exception.code, 1)
+            mock_clone.assert_not_called()
+            self.assertIn("[STATUS: BLOCKED]", mock_out.getvalue())
+            self.assertIn("USE_VERTEX_AI=0", mock_out.getvalue())
 
     def test_worker_main_passes_use_vertex_false_when_use_vertex_ai_is_zero(self):
         env = {
@@ -2199,8 +2282,14 @@ class TestPreflightBackoff(unittest.TestCase):
     def test_preflight_ai_studio_free_tier_429_fails_fast_without_retry(self, mock_subproc, mock_urlopen, mock_sleep):
         mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
 
-        for marker in ("free_tier_requests", "5 rpm"):
-            with self.subTest(marker=marker):
+        for err_msg in (
+            "Quota exceeded for free_tier_requests",
+            "Quota exceeded: 5 rpm",
+            "Quota exceeded: 5 requests per minute",
+            "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+            "freetier limit reached",
+        ):
+            with self.subTest(err_msg=err_msg):
                 mock_urlopen.reset_mock()
                 mock_sleep.reset_mock()
                 mock_urlopen.side_effect = urllib.error.HTTPError(
@@ -2208,7 +2297,7 @@ class TestPreflightBackoff(unittest.TestCase):
                     429,
                     "Too Many Requests",
                     {},
-                    io.BytesIO(f'{{"error": "Quota exceeded for {marker}"}}'.encode("utf-8")),
+                    io.BytesIO(json.dumps({"error": err_msg}).encode("utf-8")),
                 )
 
                 with self.assertRaises(RuntimeError) as ctx:
@@ -2226,6 +2315,57 @@ class TestPreflightBackoff(unittest.TestCase):
                 self.assertEqual(mock_urlopen.call_count, 1)
                 mock_sleep.assert_not_called()
                 self.assertIn("HTTP 429", str(ctx.exception))
+
+    @patch("cloud_dispatch.time.sleep")
+    @patch("urllib.request.urlopen")
+    @patch("subprocess.run")
+    def test_preflight_ai_studio_higher_rpm_429_retries_and_succeeds(self, mock_subproc, mock_urlopen, mock_sleep):
+        mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
+
+        for err_msg in (
+            "Rate limit 15 rpm exceeded",
+            "Rate limit 25 requests per minute exceeded",
+            "Quota exceeded: 125 requests per minute",
+            "Rate limit 15rpm exceeded",
+            "Rate limit 2.5 rpm exceeded",
+        ):
+            with self.subTest(err_msg=err_msg):
+                mock_urlopen.reset_mock()
+                mock_sleep.reset_mock()
+                err1 = urllib.error.HTTPError(
+                    "https://generativelanguage.googleapis.com",
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(json.dumps({"error": err_msg}).encode("utf-8")),
+                )
+                err2 = urllib.error.HTTPError(
+                    "https://generativelanguage.googleapis.com",
+                    429,
+                    "Too Many Requests",
+                    {},
+                    io.BytesIO(json.dumps({"error": err_msg}).encode("utf-8")),
+                )
+                ok_resp = MagicMock()
+                ok_resp.__enter__.return_value = ok_resp
+                ok_resp.read.return_value = b'{"candidates": []}'
+                ok_resp.headers = {}
+                mock_urlopen.side_effect = [err1, err2, ok_resp]
+
+                run_preflight(
+                    repo_url="https://github.com/test/repo.git",
+                    gh_token="gh-token",
+                    use_vertex=False,
+                    gemini_api_key="AIzaPaidKey",
+                    project="",
+                    region="us-central1",
+                    model="gemini-2.5-flash",
+                    dry_run=False,
+                    gcs_bucket="test-bucket",
+                )
+
+                self.assertEqual(mock_urlopen.call_count, 3)
+                self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
 
     @patch("urllib.request.urlopen")
     def test_urlopen_with_backoff_direct_fail_fast_pred_and_non_transient_urlerror(self, mock_urlopen):

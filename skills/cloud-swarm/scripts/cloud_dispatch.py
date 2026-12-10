@@ -848,6 +848,58 @@ def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
     return body
 
 
+_FREE_TIER_RPM_RE = re.compile(
+    r"(?<![0-9.])5\s*(?:rpm|requests\s+per\s+minute)\b",
+    re.IGNORECASE,
+)
+
+_FREE_TIER_INDICATORS: Tuple[Union[str, re.Pattern[str]], ...] = (
+    "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+    "free_tier_requests",
+    "freetier",
+    "free_tier",
+    "free-tier",
+    _FREE_TIER_RPM_RE,
+)
+
+
+def _match_free_tier_indicator(
+    text: str,
+    indicators: Sequence[Union[str, re.Pattern[str]]],
+) -> Optional[str]:
+    lowered = text.lower()
+    for ind in indicators:
+        if isinstance(ind, re.Pattern):
+            match = ind.search(text)
+            if match:
+                return match.group(0)
+        elif ind.lower() in lowered:
+            return ind
+    return None
+
+
+def _is_vertex_only_model(model: Optional[str]) -> bool:
+    if not isinstance(model, str):
+        return False
+    cleaned = model.strip()
+    return bool(cleaned and ((is_partner_model and is_partner_model(cleaned)) or "deepseek" in cleaned.lower()))
+
+
+def validate_no_vertex_models(
+    model: Optional[str] = None,
+    tasks: Sequence[Any] = (),
+) -> None:
+    if _is_vertex_only_model(model):
+        raise ValueError(
+            f"Model '{model}' requires Vertex AI and cannot be run with --no-vertex."
+        )
+    for idx, task in enumerate(tasks):
+        if isinstance(task, dict) and _is_vertex_only_model(task.get("model")):
+            raise ValueError(
+                f"Task {idx} model '{task['model'].strip()}' requires Vertex AI and cannot be run with --no-vertex."
+            )
+
+
 def _urlopen_with_backoff(
     req: urllib.request.Request,
     *,
@@ -856,7 +908,7 @@ def _urlopen_with_backoff(
     base_delay: float = 1.0,
     max_delay: float = 8.0,
     fail_fast_pred: Optional[Callable[[urllib.error.HTTPError, str], bool]] = None,
-    free_tier_indicators: Sequence[str] = (),
+    free_tier_indicators: Sequence[Union[str, re.Pattern[str]]] = (),
     sleep_fn: Optional[Callable[[float], None]] = None,
 ) -> Tuple[str, Any]:
     sleep = time.sleep if sleep_fn is None else sleep_fn
@@ -879,8 +931,8 @@ def _urlopen_with_backoff(
                 raise
             err_body = _read_http_error_body(exc)
             if free_tier_indicators:
-                combined_err = (err_body + " " + str(getattr(exc, "headers", "") or "")).lower()
-                if any(ind.lower() in combined_err for ind in free_tier_indicators):
+                combined_err = err_body + " " + str(getattr(exc, "headers", "") or "")
+                if _match_free_tier_indicator(combined_err, free_tier_indicators):
                     raise
             if fail_fast_pred is not None and fail_fast_pred(exc, err_body):
                 raise
@@ -913,6 +965,7 @@ def run_preflight(
     gcs_bucket: Optional[str] = None,
     runtime: str = "cloud-run",
     no_vertex: bool = False,
+    tasks: Sequence[Any] = (),
 ) -> None:
     print("[PRE-FLIGHT] Verifying cloud swarm credentials, quota tiers, repository access, and GCS bucket...", flush=True)
 
@@ -977,17 +1030,16 @@ def run_preflight(
     except Exception as exc:
         raise RuntimeError(f"Git remote accessibility error: {exc}") from exc
 
-    is_vertex_only_model = bool(
-        (is_partner_model and is_partner_model(model))
-        or (model and "deepseek" in model.lower())
-    )
     if no_vertex:
-        if is_vertex_only_model:
-            raise RuntimeError(
-                f"Model '{model}' requires Vertex AI and cannot be run with --no-vertex."
-            )
+        try:
+            validate_no_vertex_models(model=model, tasks=tasks)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         use_vertex = False
-    elif is_vertex_only_model:
+    elif _is_vertex_only_model(model) or any(
+        isinstance(task, dict) and _is_vertex_only_model(task.get("model"))
+        for task in tasks
+    ):
         use_vertex = True
 
     if use_vertex:
@@ -1127,25 +1179,14 @@ def run_preflight(
             method="POST",
         )
 
-        free_tier_indicators = [
-            "freetier",
-            "free_tier",
-            "free-tier",
-            "free_tier_requests",
-            "5 rpm",
-            "5rpm",
-            "rate limit <= 5 rpm",
-            "5 requests per minute",
-        ]
-
         try:
             resp_text, resp_headers = _urlopen_with_backoff(
                 req,
                 timeout=15,
-                free_tier_indicators=free_tier_indicators,
+                free_tier_indicators=_FREE_TIER_INDICATORS,
             )
-            combined = (resp_text + " " + str(resp_headers)).lower()
-            matched = next((ind for ind in free_tier_indicators if ind in combined), None)
+            combined = resp_text + " " + str(resp_headers)
+            matched = _match_free_tier_indicator(combined, _FREE_TIER_INDICATORS)
             if matched:
                 raise RuntimeError(
                     f"Free-tier Gemini API key detected ('{matched}' found in response).\n"
@@ -1157,8 +1198,8 @@ def run_preflight(
             err_body = _read_http_error_body(exc)
             attempts = getattr(exc, "_preflight_attempts", 1)
             attempt_note = f" after {attempts} attempt(s)" if attempts > 1 else ""
-            combined_err = (err_body + " " + str(exc.headers)).lower()
-            matched = next((ind for ind in free_tier_indicators if ind in combined_err), None)
+            combined_err = err_body + " " + str(getattr(exc, "headers", "") or "")
+            matched = _match_free_tier_indicator(combined_err, _FREE_TIER_INDICATORS)
             if matched or exc.code == 429:
                 detail_msg = f" ('{matched}' detected)" if matched else ""
                 raise RuntimeError(
@@ -1549,13 +1590,11 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     else:
         vertex_location = region
 
-    is_vertex_only_model = bool(
-        (is_partner_model and is_partner_model(model))
-        or (model and "deepseek" in model.lower())
-    )
     if args.no_vertex:
-        if is_vertex_only_model:
-            parser.error(f"Model '{model}' requires Vertex AI and cannot be run with --no-vertex.")
+        try:
+            validate_no_vertex_models(model=model)
+        except ValueError as exc:
+            parser.error(str(exc))
         use_vertex = False
     else:
         use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
@@ -1569,7 +1608,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
                 vertex_location = "global"
 
         gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not gemini_api_key and (project or is_vertex_only_model):
+        if not gemini_api_key and (project or _is_vertex_only_model(model)):
             use_vertex = True
     gcs_bucket = args.gcs_bucket if args.gcs_bucket is not None else runtime_cfg.get("gcs_bucket", "")
 
@@ -1702,6 +1741,13 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
                 resolve_execution_limits(task.get("execution_limits", {}), environ={})
     except ValueError as exc:
         parser.error(str(exc))
+    if args.no_vertex:
+        try:
+            validate_no_vertex_models(model=model, tasks=tasks_list)
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif any(isinstance(task, dict) and _is_vertex_only_model(task.get("model")) for task in tasks_list):
+        use_vertex = True
     task_count = args.tasks or (len(tasks_list) if tasks_list else 1)
     if tasks_list and task_count != len(tasks_list):
         parser.error("--tasks must match the manifest task count")
@@ -1728,6 +1774,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
                 gcs_bucket=gcs_bucket,
                 runtime=runtime_cfg.get("runtime", "cloud-run"),
                 no_vertex=args.no_vertex,
+                tasks=tasks_list,
             )
         except RuntimeError as exc:
             print(f"Error [Pre-Flight]: {exc}", file=sys.stderr)

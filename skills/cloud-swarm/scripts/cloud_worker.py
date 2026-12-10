@@ -982,11 +982,16 @@ def execute_task(
 
 def resolve_use_vertex(task_model: str, environ: Optional[Mapping[str, str]] = None) -> bool:
     env = os.environ if environ is None else environ
-    if is_partner_model(task_model) or is_deepseek_model(task_model):
-        return True
     raw_flag = env.get("USE_VERTEX_AI", "").strip().lower()
+    is_vertex_only = is_partner_model(task_model) or is_deepseek_model(task_model)
     if raw_flag in ("0", "false", "no"):
+        if is_vertex_only:
+            raise ValueError(
+                f"--no-vertex / USE_VERTEX_AI=0 is incompatible with Vertex-only model '{task_model}'."
+            )
         return False
+    if is_vertex_only:
+        return True
     return (
         raw_flag in ("1", "true", "yes")
         or bool(env.get("VERTEXAI_PROJECT", "").strip())
@@ -1039,7 +1044,15 @@ def main() -> None:
     limits = limits_for_task(task_item, command_default=900 if isinstance(task_item, dict) and task_item.get("type") == "command" else 300)
 
     task_model = resolve_worker_model(raw_model=model_override, task_item=task_item)
-    use_vertex = resolve_use_vertex(task_model)
+    try:
+        use_vertex = resolve_use_vertex(task_model)
+    except ValueError as exc:
+        emit_milestone(task_index, "COMPLETE", "BLOCKED")
+        print(
+            f"[STATUS: BLOCKED]\nEvidence: {exc}\nSummary: Authentication configuration error.",
+            flush=True,
+        )
+        sys.exit(1)
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not use_vertex and not gemini_api_key:
         emit_milestone(task_index, "COMPLETE", "BLOCKED")
