@@ -801,6 +801,28 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
     return stripped_candidate
 
 
+def _resolve_regional_partner_location(location: Optional[str]) -> Optional[str]:
+    candidate = (location or "").strip()
+    if candidate and candidate != "global":
+        return candidate
+    env_vloc = os.environ.get("VERTEXAI_LOCATION", "").strip()
+    if not candidate and env_vloc and env_vloc != "global":
+        return env_vloc
+    if candidate == "global" or env_vloc == "global":
+        for env_key in ("GCP_REGION", "REGION"):
+            val = os.environ.get(env_key, "").strip()
+            if val and val != "global":
+                return val
+        return "us-east5"
+    for env_key in ("GCP_REGION", "REGION"):
+        val = os.environ.get(env_key, "").strip()
+        if val == "global":
+            return "us-east5"
+        if val:
+            return val
+    return None
+
+
 def execute_task(
     task_item: Any,
     task_brief: str,
@@ -840,21 +862,30 @@ def execute_task(
 
     resolved_model = resolve_worker_model(raw_model=model_override, task_item=task_item)
     if is_deepseek_model(resolved_model):
-        location_override = "global" if (not location or location == "us-central1" or not os.environ.get("VERTEXAI_LOCATION")) else location
+        location_override = "global"
         emit_milestone(task_index, "RUNNING_AGENT", f"Vertex Model Garden agent ({resolved_model})")
-        return execute_deepseek_model_agent(
-            model=resolved_model,
-            task_brief=task_brief,
-            repo_dir=repo_dir,
-            task_item=task_item,
-            task_index=task_index,
-            project=project,
-            location=location_override,
-            messenger=messenger,
-            limits=limits,
-        )
+        prev_vertex_loc = os.environ.get("VERTEXAI_LOCATION")
+        os.environ["VERTEXAI_LOCATION"] = location_override
+        try:
+            return execute_deepseek_model_agent(
+                model=resolved_model,
+                task_brief=task_brief,
+                repo_dir=repo_dir,
+                task_item=task_item,
+                task_index=task_index,
+                project=project,
+                location=location_override,
+                messenger=messenger,
+                limits=limits,
+            )
+        finally:
+            if prev_vertex_loc is None:
+                os.environ.pop("VERTEXAI_LOCATION", None)
+            else:
+                os.environ["VERTEXAI_LOCATION"] = prev_vertex_loc
 
     if is_partner_model(resolved_model):
+        partner_location = _resolve_regional_partner_location(location)
         emit_milestone(task_index, "RUNNING_AGENT", f"Vertex Model Garden agent ({resolved_model})")
         return execute_partner_model_agent(
             model=resolved_model,
@@ -863,7 +894,7 @@ def execute_task(
             task_item=task_item,
             task_index=task_index,
             project=project,
-            location=location,
+            location=partner_location,
             messenger=messenger,
             limits=limits,
         )
@@ -925,13 +956,28 @@ def execute_task(
                 or os.environ.get("GCP_PROJECT")
                 or os.environ.get("PROJECT_ID")
             )
-            resolved_location = (
-                location
-                or os.environ.get("VERTEXAI_LOCATION")
-                or os.environ.get("GCP_REGION")
-                or os.environ.get("REGION")
-                or "us-central1"
-            )
+            if resolved_model.startswith(("gemini-2.5", "gemini-3", "gemini-4")):
+                resolved_location = "global"
+            else:
+                resolved_location = (
+                    location
+                    or os.environ.get("VERTEXAI_LOCATION")
+                    or os.environ.get("GCP_REGION")
+                    or os.environ.get("REGION")
+                    or "us-central1"
+                )
+                if resolved_location == "global":
+                    resolved_location = next(
+                        (
+                            val
+                            for val in (
+                                os.environ.get("GCP_REGION", "").strip(),
+                                os.environ.get("REGION", "").strip(),
+                            )
+                            if val and val != "global"
+                        ),
+                        "us-central1",
+                    )
             config_kwargs["vertex"] = True
             config_kwargs["project"] = resolved_project
             config_kwargs["location"] = resolved_location
