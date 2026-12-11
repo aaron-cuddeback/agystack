@@ -71,7 +71,7 @@ Workspace-local install:
 git clone https://github.com/jtaroreh/agystack.git .agents/plugins/agystack
 ```
 
-Native Antigravity tools (`invoke_subagent`, `run_workflow` / `/run-workflow`, `run_command`, `manage_task`, `schedule`, `ask_question`, **Orchestrator** model mode, native `/swarm`, `/boost`, `/teamwork`, and visual Artifacts) are documented in [`skills/poteto-mode/references/antigravity-tools.md`](./skills/poteto-mode/references/antigravity-tools.md).
+Native Antigravity tools (`invoke_subagent`, `run_workflow` / `/run-workflow`, `run_command`, `manage_task`, `create_trigger` / `delete_trigger`, `ask_question`, **Orchestrator** model mode, native `/swarm`, `/boost`, `/teamwork`, and visual Artifacts) are documented in [`skills/poteto-mode/references/antigravity-tools.md`](./skills/poteto-mode/references/antigravity-tools.md).
 
 Restart Antigravity or open a new chat after install.
 
@@ -223,7 +223,7 @@ Or trigger `/cloud-swarm` right in chat:
 | [`/no-comments`](./skills/no-comments/SKILL.md) | strip comments before review; spawns Comment Sicko, fixes accepted findings, offers encodings for claimed constraints. |
 | [`/typescript-best-practices`](./skills/typescript-best-practices/SKILL.md) | you're reading or editing typescript. grounds the type-system-discipline principle in syntax. |
 | [`/figure-it-out`](./skills/figure-it-out/SKILL.md) | no bundled playbook fits. designs a rigorous, auditable playbook for the task. |
-| [`/loop`](./skills/loop/SKILL.md) | you want iterative edits run against a concrete `--verify` command with reactive `schedule` wakeups until green. |
+| [`/loop`](./skills/loop/SKILL.md) | you want iterative edits run against a concrete `--verify` command with reactive `create_trigger` / `delete_trigger` wakeups until green. |
 | [`/show-me-your-work`](./skills/show-me-your-work/SKILL.md) | you want a reviewable decision trail. logs decisions to a tsv you can commit. |
 | [`/ketchup`](./skills/ketchup/SKILL.md) | you want a status brief under 100 words on an autonomous run or background task, with artifact links and selectable picks. |
 | [`/ketchup-video`](./skills/ketchup-video/SKILL.md) | you want a `/ketchup` catch-up as a short subtitled video of slides plus the waiting calls as text under it. |
@@ -343,7 +343,7 @@ Antigravity already has built-in planning mode and goal tracking which work grea
 
 Type [`/automate-me`](./skills/automate-me/SKILL.md). It mines your recent Antigravity transcripts, drafts a `<your-name>-mode` skill from how you've actually worked, and routes through agystack underneath. You keep agystack as the base and end up with your own routing skill alongside `poteto-mode`.
 
-Models are configurable too. Type [`/setup-agystack`](./skills/setup-agystack/SKILL.md). It detects the models you have access to and writes an always-applied rule mapping each role (code, judgment, the review panels) to a model tier (`pro`, `flash`, `flash_lite`, or `inherit`). Every skill reads it and falls back to sensible defaults when the rule is absent.
+Models are configurable too. Type [`/setup-agystack`](./skills/setup-agystack/SKILL.md). It detects the models you have access to and writes `agystack-models.md` mapping each role (code, judgment, the review panels) to a model tier (`pro`, `flash`, `flash_lite`, or `inherit`). Every skill reads it and falls back to sensible defaults when the config is absent.
 
 ## development & testing
 

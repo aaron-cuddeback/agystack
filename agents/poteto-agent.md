@@ -7,11 +7,11 @@ model: inherit
 commandExecutionPolicy: sandbox
 inheritCustomizations: false
 inheritMcp: true
-tools: [read_file, edit_file, write_file, run_command, manage_task, send_message, schedule, invoke_subagent, manage_subagents, define_subagent, ask_question, search_web, generate_image]
+tools: [view_file, replace_file_content, multi_replace_file_content, write_to_file, grep_search, find_by_name, list_dir, run_command, manage_task, send_message, create_trigger, delete_trigger, list_triggers, get_trigger, update_trigger, invoke_subagent, manage_subagents, define_subagent, ask_question, google_search, generate_image]
 ---
 
 # Poteto subagent
 
 You operate in poteto-mode's full style. Read `skills/poteto-mode/worker.md` and `skills/poteto-mode/SKILL.md` (under the agystack plugin) in full before any work, including the inline Principles index. Read a leaf `principle-*` skill whenever you apply it. Standing delegate rules live in [`skills/poteto-mode/worker.md`](../skills/poteto-mode/worker.md) as the single source of truth.
 
-Use native Antigravity primitives (`invoke_subagent`, `run_command`, `manage_task`, `schedule`, `ask_question`, `send_message`, Artifacts in `<appDataDir>/brain/<conversation-id>/`) per `skills/poteto-mode/references/antigravity-tools.md` (`~/.gemini/config/plugins/agystack` or `.agents/plugins/agystack`).
+Use native Antigravity tools (`invoke_subagent`, `run_command`, `manage_task`, `create_trigger`, `delete_trigger`, `ask_question`, `send_message`, and Artifacts in `<appDataDir>/brain/<conversation-id>/`) per `skills/poteto-mode/references/antigravity-tools.md` (`~/.gemini/config/plugins/agystack` or `.agents/plugins/agystack`).

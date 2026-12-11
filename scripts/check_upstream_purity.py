@@ -5,14 +5,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
+import importlib.util
+import itertools
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
+
+_SETUP_RUNTIME_LOAD_SEQ = itertools.count(1)
 
 AGYSTACK_ONLY_SKILLS = frozenset(
     {"agystack", "agystack-help", "cloud-swarm", "setup-agystack"}
@@ -49,6 +55,76 @@ NEGATIVE_CURSOR_GLOB_RE = re.compile(
 LEGACY_TOOL_ARG_RE = re.compile(
     r"\b(?:AskQuestion|subagent_type|generalPurpose|run_in_background)\b"
     r"|readonly:\s*(?:true|false)"
+)
+
+ANTIGRAVITY_TOOL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "view_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "write_to_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "view_file_outline",
+        "view_code_item",
+        "run_command",
+        "manage_task",
+        "command_status",
+        "send_command_input",
+        "read_terminal",
+        "invoke_subagent",
+        "manage_subagents",
+        "define_subagent",
+        "send_message",
+        "swarm",
+        "ask_question",
+        "generate_image",
+        "google_search",
+        "browse",
+        "read_url_content",
+        "view_content_chunk",
+        "browser_subagent",
+        "run_workflow",
+        "create_trigger",
+        "delete_trigger",
+        "get_trigger",
+        "list_triggers",
+        "update_trigger",
+        "list_skills",
+        "lookup_skill",
+        "lookup_skills",
+        "get_skill_resources",
+        "save_skill",
+        "update_skill",
+        "delete_skill",
+        "create_github_repository",
+        "fork_github_repository",
+        "detach_github_repository",
+        "attach_project_resource",
+        "list_resources",
+        "read_resource",
+    }
+)
+
+BANNED_ANTIGRAVITY_TOOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("phantom_schedule_call", re.compile(r"(?<!/)\bschedule\(")),
+    (
+        "phantom_schedule_spaced_call",
+        re.compile(r"(?<!/)\bschedule\s+\(\s*(?:\)|[A-Za-z_][A-Za-z0-9_]*\s*[:=])"),
+    ),
+    ("phantom_schedule_backtick", re.compile(r"(?<!/)`schedule`")),
+    (
+        "deprecated_schedule_arg",
+        re.compile(r"\b(?:TimerCondition|DurationSeconds|CronExpression)\b"),
+    ),
+    (
+        "legacy_file_or_search_tool",
+        re.compile(
+            r"\b(?:edit_file|write_file|search_web|multi_edit|apply_patch|todo_write|str_replace_editor|bash_tool)\b"
+        ),
+    ),
+    ("legacy_read_file_tool", re.compile(r"\bread_file\b")),
 )
 
 
@@ -567,6 +643,602 @@ def check_cursor_leakage(
     )
 
 
+_FRONTMATTER_OPEN_RE = re.compile(r"\A---[ \t]*(?:\r?\n|\Z)")
+_FRONTMATTER_DELIM_LINE_RE = re.compile(r"---[ \t]*")
+
+_BROWSER_SANDBOX_REFERENCES_RE = re.compile(r"\bbrowser_sandbox/references(?:/|\b)")
+_BROWSER_SUBAGENT_RE = re.compile(
+    r"\bbrowser(?:_subagent|\W+subagent)\b|\bsandboxed\s+browser\b",
+    re.IGNORECASE,
+)
+_REFERENCE_STAGING_RE = re.compile(r"\breferences?\b", re.IGNORECASE)
+_DISALLOWED_READ_FILE_CONTEXT_RE = re.compile(
+    r"(?:^|\s)[\"']?tools[\"']?\s*:|\b(?:workspace|host|codebase|repo(?:sitory)?|arbitrary)\b|\blocal\s+files?\b",
+    re.IGNORECASE,
+)
+_READ_FILE_RE = re.compile(r"\bread_file\b")
+
+
+def _strip_yaml_inline_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line
+
+
+def _strip_yaml_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and (
+        (value.startswith('"') and value.endswith('"'))
+        or (value.startswith("'") and value.endswith("'"))
+    ):
+        return value[1:-1]
+    return value
+
+
+def _split_frontmatter_lines(content: str) -> tuple[list[str] | None, str | None]:
+    if not _FRONTMATTER_OPEN_RE.match(content):
+        return None, None
+    lines = content.splitlines()
+    for close_idx in range(1, len(lines)):
+        if _FRONTMATTER_DELIM_LINE_RE.fullmatch(lines[close_idx]):
+            return lines[1:close_idx], None
+    return None, "1: unclosed YAML frontmatter"
+
+
+def _extract_agent_tools(
+    content: str,
+) -> tuple[list[tuple[int, str]], set[int], str | None]:
+    fm_lines, fm_err = _split_frontmatter_lines(content)
+    if fm_err is not None:
+        return [], set(), fm_err
+    if fm_lines is None:
+        return [], set(), None
+
+    tools_with_lines: list[tuple[int, str]] = []
+    tools_line_numbers: set[int] = set()
+    parse_errors: list[str] = []
+    mode: str | None = None  # "flow" | "block"
+    saw_tools_key = False
+    tools_key_lineno = 0
+    current_block_tools = 0
+    current_flow_lines: set[int] = set()
+
+    def _check_non_empty() -> None:
+        if current_block_tools == 0:
+            parse_errors.append(
+                f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list"
+            )
+
+    for idx, raw_line in enumerate(fm_lines):
+        lineno = idx + 2
+        cleaned = _strip_yaml_inline_comment(raw_line)
+        stripped = cleaned.strip()
+        if not stripped:
+            if mode == "flow":
+                current_flow_lines.add(lineno)
+            elif mode == "block":
+                tools_line_numbers.add(lineno)
+            continue
+
+        if mode == "flow":
+            current_flow_lines.add(lineno)
+            closing = stripped.endswith("]")
+            chunk = stripped[:-1] if closing else stripped
+            for piece in chunk.split(","):
+                item = _strip_yaml_quotes(piece.strip())
+                if item:
+                    tools_with_lines.append((lineno, item))
+                    current_block_tools += 1
+            if closing:
+                tools_line_numbers.update(current_flow_lines)
+                current_flow_lines.clear()
+                mode = None
+                _check_non_empty()
+            continue
+
+        if mode == "block":
+            if stripped == "-" or stripped.startswith("- "):
+                tools_line_numbers.add(lineno)
+                item = _strip_yaml_quotes(stripped[1:])
+                if item:
+                    tools_with_lines.append((lineno, item))
+                    current_block_tools += 1
+                continue
+            mode = None
+            _check_non_empty()
+
+        if ":" in cleaned and not cleaned[0].isspace():
+            key, val = cleaned.split(":", 1)
+            if key.strip() == "tools":
+                if saw_tools_key:
+                    parse_errors.append(
+                        f"{lineno}: duplicate tools: key in frontmatter"
+                    )
+                saw_tools_key = True
+                tools_key_lineno = lineno
+                current_block_tools = 0
+                val_s = val.strip()
+                if val_s.startswith("["):
+                    if val_s.endswith("]"):
+                        tools_line_numbers.add(lineno)
+                        inner = val_s[1:-1].strip()
+                        for piece in inner.split(","):
+                            item = _strip_yaml_quotes(piece.strip())
+                            if item:
+                                tools_with_lines.append((lineno, item))
+                                current_block_tools += 1
+                        _check_non_empty()
+                    else:
+                        current_flow_lines = {lineno}
+                        inner = val_s[1:].strip()
+                        for piece in inner.split(","):
+                            item = _strip_yaml_quotes(piece.strip())
+                            if item:
+                                tools_with_lines.append((lineno, item))
+                                current_block_tools += 1
+                        mode = "flow"
+                elif not val_s:
+                    tools_line_numbers.add(lineno)
+                    mode = "block"
+                else:
+                    parse_errors.append(
+                        f"{lineno}: agent frontmatter 'tools' must be a list"
+                    )
+
+    if mode == "flow":
+        tools_line_numbers.update(current_flow_lines)
+        parse_errors.append(
+            f"{tools_key_lineno}: unclosed flow list for agent frontmatter 'tools'"
+        )
+    elif mode == "block":
+        _check_non_empty()
+
+    parse_err = "; ".join(parse_errors) if parse_errors else None
+    return tools_with_lines, tools_line_numbers, parse_err
+
+
+def _is_allowed_browser_sandbox_read_file(line: str) -> bool:
+    if _DISALLOWED_READ_FILE_CONTEXT_RE.search(line):
+        return False
+    has_ref_anchor = bool(_BROWSER_SANDBOX_REFERENCES_RE.search(line)) or (
+        "browser_sandbox" in line
+        and bool(_BROWSER_SUBAGENT_RE.search(line))
+        and bool(_REFERENCE_STAGING_RE.search(line))
+    )
+    if not has_ref_anchor:
+        return False
+    if _READ_FILE_RE.search(line):
+        clauses = re.split(r"[,;.]\s+|\b(?:and|or|then)\b", line)
+        if not all(
+            "browser_sandbox" in clause
+            for clause in clauses
+            if _READ_FILE_RE.search(clause)
+        ):
+            return False
+    return True
+
+
+def _iter_layer2_markdown_docs(
+    repo_root: Path, target_ref: str | None
+) -> list[tuple[str, str]]:
+    docs: list[tuple[str, str]] = []
+    if target_ref is None:
+        readme_path = repo_root / "README.md"
+        if readme_path.is_file():
+            docs.append(("README.md", readme_path.read_text(encoding="utf-8")))
+        for top_dir in ("rules", "agents", "docs", "skills"):
+            root = repo_root / top_dir
+            if not root.is_dir():
+                continue
+            for md_path in sorted(root.rglob("*.md")):
+                rel_path = md_path.relative_to(repo_root)
+                if _is_excluded_doc(rel_path):
+                    continue
+                rel_posix = rel_path.as_posix()
+                if top_dir == "skills" and not is_exempt_skill_path(rel_posix):
+                    continue
+                docs.append((rel_posix, md_path.read_text(encoding="utf-8")))
+        return docs
+
+    proc = _run_git(
+        repo_root,
+        [
+            "ls-tree",
+            "-r",
+            "--name-only",
+            target_ref,
+            "--",
+            "README.md",
+            "rules",
+            "agents",
+            "docs",
+            "skills",
+        ],
+        check=True,
+    )
+    for raw in sorted(proc.stdout.splitlines()):
+        rel_posix = raw.strip()
+        if not rel_posix.endswith(".md"):
+            continue
+        if _is_excluded_doc(Path(rel_posix)):
+            continue
+        if rel_posix.startswith("skills/") and not is_exempt_skill_path(rel_posix):
+            continue
+        blob = _git_show_bytes(repo_root, target_ref, rel_posix)
+        if blob is not None:
+            docs.append((rel_posix, blob.decode("utf-8")))
+    return docs
+
+
+def check_antigravity_tool_allowlist(
+    *, repo_root: Path, target_ref: str | None = None
+) -> CheckResult:
+    """Check 4: Enforce live Antigravity tool allowlist across Layer-2 docs and agents."""
+    try:
+        docs = _iter_layer2_markdown_docs(repo_root, target_ref)
+    except RuntimeError as exc:
+        return CheckResult(
+            name="antigravity_tool_allowlist",
+            status=CheckStatus.FAIL,
+            summary=str(exc),
+            violations=[str(exc)],
+        )
+    violations: list[str] = []
+
+    for rel_posix, content in docs:
+        tools_line_numbers: set[int] = set()
+        if rel_posix.startswith("agents/"):
+            tools_with_lines, tools_line_numbers, parse_err = _extract_agent_tools(
+                content
+            )
+            if parse_err is not None:
+                violations.append(f"{rel_posix}:{parse_err}")
+            for lineno, tool_name in tools_with_lines:
+                if tool_name not in ANTIGRAVITY_TOOL_ALLOWLIST:
+                    violations.append(
+                        f"{rel_posix}:{lineno}: agent frontmatter tool {tool_name!r} "
+                        f"is not in ANTIGRAVITY_TOOL_ALLOWLIST"
+                    )
+
+        for lineno, line in enumerate(content.splitlines(), 1):
+            if lineno in tools_line_numbers:
+                continue
+            for pattern_name, pattern in BANNED_ANTIGRAVITY_TOOL_PATTERNS:
+                match = pattern.search(line)
+                if not match:
+                    continue
+                if (
+                    pattern_name == "legacy_read_file_tool"
+                    and _is_allowed_browser_sandbox_read_file(line)
+                ):
+                    continue
+                violations.append(
+                    f"{rel_posix}:{lineno}: disallowed {pattern_name} ({match.group(0)!r})"
+                )
+                break
+
+    if violations:
+        return CheckResult(
+            name="antigravity_tool_allowlist",
+            status=CheckStatus.FAIL,
+            summary=f"{len(violations)} Antigravity tool allowlist violation(s)",
+            violations=violations,
+        )
+
+    return CheckResult(
+        name="antigravity_tool_allowlist",
+        status=CheckStatus.PASS,
+        summary=(
+            f"Verified {len(docs)} Layer-2 markdown files against "
+            f"{len(ANTIGRAVITY_TOOL_ALLOWLIST)} allowlisted Antigravity tools"
+        ),
+    )
+
+
+_LAYER3_OVERLAY_LEAK_RE = re.compile(
+    r"GEMINI\.md"
+    r"|Rule 1 and Rule 3"
+    r"|Preset 2 operator overlays"
+    r'|respawn\b[^\n]*\bModel:\s*"inherit"'
+)
+_STALE_MODEL_FIELD_OMIT_RE = re.compile(
+    r"omits the subagent\s+`?model`?\s+field"
+)
+_STALE_GEMINI4_PANEL_TRANS_RE = re.compile(
+    r"translating Gemini 4 effort-suffixed entries to[^\n]*\binherit\b"
+)
+_PRESET_HEADER_RE = re.compile(r"^\*\*Preset (\d+)\b[^\n]*\*\*")
+_NEXT_SECTION_OR_PRESET_RE = re.compile(r"^(?:\*\*Preset \d+\b|#{1,6}\s)")
+
+
+def _extract_preset_block(skill_text: str, preset_num: int) -> str | None:
+    target_num = str(preset_num)
+    lines = skill_text.splitlines()
+    for idx, line in enumerate(lines):
+        match = _PRESET_HEADER_RE.match(line.strip())
+        if not match or match.group(1) != target_num:
+            continue
+        in_fence = False
+        collected: list[str] = []
+        for inner in lines[idx + 1 :]:
+            stripped = inner.strip()
+            if not in_fence:
+                if _NEXT_SECTION_OR_PRESET_RE.match(stripped):
+                    return None
+                if stripped.startswith("```"):
+                    in_fence = True
+                    continue
+            else:
+                if stripped.startswith("```"):
+                    return "\n".join(collected) + ("\n" if collected else "")
+                collected.append(inner)
+        return None
+    return None
+
+
+def _validate_loaded_setup_runtime(module: Any, source_label: str) -> Any:
+    missing_attrs = [
+        attr
+        for attr in ("parse_model_config", "MODEL_PRESETS", "KNOWN_MODEL_ROLES")
+        if not hasattr(module, attr)
+    ]
+    if missing_attrs:
+        raise RuntimeError(
+            f"setup_runtime at {source_label} is missing required symbol(s): "
+            f"{', '.join(missing_attrs)}"
+        )
+    return module
+
+
+def _exec_fresh_setup_runtime(sr_path: Path, source_label: str) -> Any:
+    mod_name = f"_purity_setup_runtime_{next(_SETUP_RUNTIME_LOAD_SEQ)}"
+    importlib.invalidate_caches()
+    spec = importlib.util.spec_from_file_location(mod_name, sr_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load setup_runtime from {source_label}")
+    module = importlib.util.module_from_spec(spec)
+    prev_dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to load setup_runtime from {source_label}: {exc}"
+        ) from exc
+    finally:
+        sys.dont_write_bytecode = prev_dont_write_bytecode
+    return _validate_loaded_setup_runtime(module, source_label)
+
+
+def _load_setup_runtime(repo_root: Path, target_ref: str | None = None) -> Any:
+    sr_rel = "skills/setup-agystack/scripts/setup_runtime.py"
+    if target_ref is not None:
+        sr_bytes = _read_target_bytes(repo_root, sr_rel, target_ref)
+        if sr_bytes is None:
+            raise RuntimeError(
+                f"Missing {sr_rel} at --target-ref {target_ref!r}"
+            )
+        source_label = f"{target_ref}:{sr_rel}"
+        with tempfile.TemporaryDirectory(prefix="purity-setup-runtime-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            sr_path = tmp_root / sr_rel
+            sr_path.parent.mkdir(parents=True, exist_ok=True)
+            sr_path.write_bytes(sr_bytes)
+            for aux_rel in (
+                "skills/cloud-swarm/scripts/worker/partner_engine.py",
+                "skills/cloud-swarm/scripts/worker/execution.py",
+            ):
+                aux_bytes = _read_target_bytes(repo_root, aux_rel, target_ref)
+                if aux_bytes is not None:
+                    aux_path = tmp_root / aux_rel
+                    aux_path.parent.mkdir(parents=True, exist_ok=True)
+                    aux_path.write_bytes(aux_bytes)
+            return _exec_fresh_setup_runtime(sr_path, source_label)
+
+    candidate = repo_root / sr_rel
+    if not candidate.is_file():
+        raise RuntimeError(f"Missing {sr_rel} at {candidate}")
+    resolved = candidate.resolve()
+    return _exec_fresh_setup_runtime(resolved, str(resolved))
+
+
+def _validate_models_block(
+    setup_runtime_mod: Any,
+    raw_bytes: bytes,
+    *,
+    label: str,
+    preset_name: str,
+    remediation: str,
+) -> list[str]:
+    violations: list[str] = []
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [f"{label}: invalid UTF-8 ({exc}); regenerate with: {remediation}"]
+
+    seen_keys: set[str] = set()
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        role_key = stripped.split(":", 1)[0].strip()
+        if role_key in seen_keys:
+            violations.append(
+                f"{label}:{lineno}: duplicate role {role_key!r}; regenerate with: {remediation}"
+            )
+        seen_keys.add(role_key)
+
+    with tempfile.TemporaryDirectory(prefix="purity-models-") as tmp_dir:
+        cfg_path = Path(tmp_dir) / "agystack-models.md"
+        cfg_path.write_bytes(raw_bytes)
+        parsed = setup_runtime_mod.parse_model_config(config_path=str(cfg_path))
+    if not parsed.get("ok") or parsed.get("invalid_entries"):
+        detail = (
+            parsed.get("error")
+            or "; ".join(parsed.get("invalid_entries") or [])
+            or "invalid config"
+        )
+        violations.append(f"{label}: {detail} (regenerate with: {remediation})")
+        return violations
+
+    expected_preset = setup_runtime_mod.MODEL_PRESETS.get(preset_name)
+    if expected_preset is None:
+        violations.append(
+            f"{label}: setup_runtime.MODEL_PRESETS missing preset {preset_name!r}"
+        )
+        return violations
+    roles = parsed.get("roles", {})
+    for role in setup_runtime_mod.KNOWN_MODEL_ROLES:
+        expected = expected_preset[role]
+        actual = roles.get(role)
+        if actual != expected:
+            violations.append(
+                f"{label}: role {role!r} is {actual!r}, expected {expected!r} "
+                f"(regenerate with: {remediation})"
+            )
+
+    unexpected = sorted(seen_keys - set(setup_runtime_mod.KNOWN_MODEL_ROLES))
+    if unexpected:
+        violations.append(
+            f"{label}: unexpected non-canonical role key(s) {unexpected!r} "
+            f"(regenerate with: {remediation})"
+        )
+    return violations
+
+
+def check_model_and_overlay_purity(
+    *, repo_root: Path, target_ref: str | None = None
+) -> CheckResult:
+    if target_ref is not None:
+        probe = _run_git(
+            repo_root,
+            ["rev-parse", "--verify", f"{target_ref}^{{commit}}"],
+            check=False,
+        )
+        if probe.returncode != 0:
+            detail = (
+                probe.stderr.strip() or probe.stdout.strip() or f"exit {probe.returncode}"
+            )
+            msg = f"Invalid --target-ref {target_ref!r}: {detail}"
+            return CheckResult(
+                name="model_and_overlay_purity",
+                status=CheckStatus.FAIL,
+                summary=msg,
+                violations=[msg],
+            )
+
+    try:
+        setup_runtime_mod = _load_setup_runtime(repo_root, target_ref=target_ref)
+        docs = _iter_layer2_markdown_docs(repo_root, target_ref)
+    except RuntimeError as exc:
+        return CheckResult(
+            name="model_and_overlay_purity",
+            status=CheckStatus.FAIL,
+            summary=str(exc),
+            violations=[str(exc)],
+        )
+
+    violations: list[str] = []
+
+    universal_cmd = "python3 skills/setup-agystack/scripts/setup_runtime.py --preset universal"
+    cascaded_cmd = "python3 skills/setup-agystack/scripts/setup_runtime.py --preset cascaded"
+
+    models_bytes = _read_target_bytes(repo_root, "agystack-models.md", target_ref)
+    if models_bytes is None:
+        violations.append(
+            f"Missing agystack-models.md; regenerate with: {universal_cmd}"
+        )
+    else:
+        violations.extend(
+            _validate_models_block(
+                setup_runtime_mod,
+                models_bytes,
+                label="agystack-models.md",
+                preset_name="universal",
+                remediation=universal_cmd,
+            )
+        )
+
+    setup_skill_bytes = _read_target_bytes(
+        repo_root, "skills/setup-agystack/SKILL.md", target_ref
+    )
+    if setup_skill_bytes is None:
+        violations.append("Missing skills/setup-agystack/SKILL.md")
+    else:
+        try:
+            setup_skill_text = setup_skill_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            violations.append(f"skills/setup-agystack/SKILL.md: invalid UTF-8 ({exc})")
+        else:
+            for preset_num, preset_name, cmd in (
+                (1, "universal", universal_cmd),
+                (2, "cascaded", cascaded_cmd),
+            ):
+                block = _extract_preset_block(setup_skill_text, preset_num)
+                if block is None:
+                    violations.append(
+                        f"skills/setup-agystack/SKILL.md: missing Preset {preset_num} "
+                        f"fenced code block (sync with: {cmd})"
+                    )
+                else:
+                    violations.extend(
+                        _validate_models_block(
+                            setup_runtime_mod,
+                            block.encode("utf-8"),
+                            label=f"skills/setup-agystack/SKILL.md (Preset {preset_num})",
+                            preset_name=preset_name,
+                            remediation=cmd,
+                        )
+                    )
+
+    for rel_posix, content in docs:
+        for lineno, line in enumerate(content.splitlines(), 1):
+            leak_match = _LAYER3_OVERLAY_LEAK_RE.search(line)
+            if leak_match:
+                violations.append(
+                    f"{rel_posix}:{lineno}: personal Layer-3 overlay leakage ({leak_match.group(0)!r}); "
+                    "keep personal operator overlays in Layer-3 ~/.gemini/skills/<handle>-mode/SKILL.md "
+                    "or agystack-models.md and use N-1 / partial-result dropout rules in Layer 2"
+                )
+            omit_match = _STALE_MODEL_FIELD_OMIT_RE.search(line)
+            if omit_match:
+                violations.append(
+                    f"{rel_posix}:{lineno}: stale model-field omission claim ({omit_match.group(0)!r}); "
+                    'document Model: "inherit" via setup_runtime.normalize_model_for_surface'
+                )
+            panel_match = _STALE_GEMINI4_PANEL_TRANS_RE.search(line)
+            if panel_match:
+                violations.append(
+                    f"{rel_posix}:{lineno}: stale Gemini-4 panel translation claim ({panel_match.group(0)!r}); "
+                    'delegate to setup_runtime.py --resolve-models (["pro", "pro", "flash"])'
+                )
+
+    if violations:
+        return CheckResult(
+            name="model_and_overlay_purity",
+            status=CheckStatus.FAIL,
+            summary=f"{len(violations)} model and overlay purity violation(s)",
+            violations=violations,
+        )
+
+    return CheckResult(
+        name="model_and_overlay_purity",
+        status=CheckStatus.PASS,
+        summary=(
+            f"Verified agystack-models.md, setup-agystack presets, and {len(docs)} "
+            "Layer-2 markdown files for overlay leaks and stale model claims"
+        ),
+    )
+
+
 def run_purity_checks(
     *,
     repo_root: Path,
@@ -609,6 +1281,8 @@ def run_purity_checks(
             target_ref=target_ref,
         ),
         check_cursor_leakage(repo_root=repo_root, target_ref=target_ref),
+        check_antigravity_tool_allowlist(repo_root=repo_root, target_ref=target_ref),
+        check_model_and_overlay_purity(repo_root=repo_root, target_ref=target_ref),
     ]
     return PurityReport(checks=checks)
 

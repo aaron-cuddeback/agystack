@@ -56,7 +56,7 @@ Both `/agystack` and `/poteto-mode` stay active as sticky modes for the conversa
 
 ## Route across Antigravity slash commands and agystack skills
 
-Antigravity separates user-facing slash commands from programmatic agent primitives (`invoke_subagent`, `run_command`, `schedule`, `ask_question`). See [`antigravity-tools.md`](../poteto-mode/references/antigravity-tools.md). Users type slash commands in chat; agents execute skills and programmatic primitives.
+Antigravity separates user-facing slash commands from programmatic agent tools (`invoke_subagent`, `run_command`, `create_trigger`, `delete_trigger`, `ask_question`). See [`antigravity-tools.md`](../poteto-mode/references/antigravity-tools.md). Users type slash commands in chat, and agents execute skills and tool calls.
 
 ### Antigravity slash commands and native capabilities
 
@@ -64,15 +64,15 @@ Antigravity separates user-facing slash commands from programmatic agent primiti
 |---|---|
 | `/agystack` or `/poteto-mode` | Run any non-trivial task under the 23 playbooks and 24 principles |
 | **Orchestrator** (model mode) | Pair a frontier planner (`Gemini 4 Neon`/`Carbon`/`Claude Opus 5.5`) with a fast executor (`Gemini 4 Hydrogen`/`Claude Sonnet 5.5`) in one conversation |
-| `/run-workflow` (`run_workflow`) | Run predictable scripted `parallel()` / `pipeline()` sweeps across files or packages, or staged reviewer-fixer loops |
-| `/goal` with `schedule` | Drive overnight autonomous tasks, queue drains, and periodic audit ticks |
+| `/run-workflow` (`run_workflow`) | Run predictable scripted `parallel()` / `pipeline()` sweeps across files or packages, or staged reviewer-fixer loops where Dynamic Workflows are enabled |
+| `/goal` with `/schedule` (`create_trigger`) | Drive overnight autonomous tasks, queue drains, and periodic audit ticks where offline OAuth is available (or use reactive `invoke_subagent` wakeups on ephemeral cloud devboxes) |
 | `/loop` with `--verify` | Run an inner-loop verification hillclimb against a command that exits `0` on success |
-| `/schedule` | Set one-shot wakeups (`DurationSeconds`) or recurring cron triggers (`CronExpression`) |
+| `/schedule` | Set one-off triggers (`schedule_type: "one_off"` with `fire_time`) or recurring cron triggers (`schedule_type: "cron"` with `cron_expression`) via `create_trigger` |
 | `/boost` | Trigger Antigravity's native multi-stage deep reasoning pipeline for hard problems |
 | `/teamwork` | Run Antigravity's native collaborative team roles across long-horizon multi-milestone projects |
 | Native `/swarm` | Coordinate Antigravity agents that collaborate on a shared message board (opt-in; never invoked unprompted outside `/swarm`) |
 
-Do not send overnight audit ticks or standing PR watch loops through `/loop`. Use `/goal` paired with `schedule` for standing autonomous ticks, and reserve [`/loop`](../loop/SKILL.md) strictly for inner-loop verification hillclimbs (`--verify "<command>"`). Use local `invoke_subagent` fan-out for 8 or fewer independent workers, `/run-workflow` for deterministic scripted sweeps (`parallel()` / `pipeline()`), native `/swarm` for shared-board peer collaboration, and [`/cloud-swarm`](../cloud-swarm/SKILL.md) for more than 8 headless workers on Cloud Run.
+Do not send overnight audit ticks or standing PR watch loops through `/loop`. Use `/goal` paired with `/schedule` (`create_trigger`) for standing autonomous ticks where offline OAuth is available, or reactive `invoke_subagent` wakeups on ephemeral devboxes. Reserve [`/loop`](../loop/SKILL.md) strictly for inner-loop verification hillclimbs (`--verify "<command>"`). Use local `invoke_subagent` fan-out for 8 or fewer independent workers, `/run-workflow` where Dynamic Workflows are enabled for deterministic scripted sweeps (`parallel()` / `pipeline()`), native `/swarm` for shared-board peer collaboration, and [`/cloud-swarm`](../cloud-swarm/SKILL.md) for more than 8 headless workers on Cloud Run.
 
 ### agystack skills
 
@@ -128,7 +128,7 @@ Close calls worth keeping straight.
 - `/interrogate` challenges the diff with adversarial models and drops unreproduced findings. `/blast-radius` checks what could break outside the diff and proves one safety invariant by running code.
 - `/recall` rebuilds context across recent chats and shared records. `/ketchup` summarizes only what changed in the active conversation since the user's last message. Resuming one specific branch or checkpoint uses the [Session pickup playbook](../poteto-mode/playbooks/session-pickup.md).
 - `/figure-it-out` designs a bespoke rigorous run when no bundled playbook fits. The [Autonomous run playbook](../poteto-mode/playbooks/autonomous-run.md) drives one predicate to completion.
-- `/goal` with `schedule` runs overnight work and periodic audit ticks. [`/loop`](../loop/SKILL.md) runs iterative verification hillclimbs tied to `--verify "<command>"`.
+- `/goal` with `/schedule` (`create_trigger`) runs overnight work and periodic audit ticks, while ephemeral cloud devboxes use reactive `invoke_subagent` wakeups without `create_trigger`. [`/loop`](../loop/SKILL.md) runs iterative verification hillclimbs tied to `--verify "<command>"`.
 - [`/deslop`](../deslop/SKILL.md) cleans code and diffs, [`/unslop`](../unslop/SKILL.md) cleans prose, and [`/no-comments`](../no-comments/SKILL.md) strips comments through `comment-sicko`.
 - `/correct` starts from recurring agent mistakes and encodes fixes. `/no-prose` audits existing docs, rules, and skills top-down and deletes prose that fails blinded ablation.
 
@@ -157,7 +157,7 @@ Principles are 24 single-rule skills that `/poteto-mode` reads and cites alongsi
 | A follow-up question got pulled into the last task | Say `"new task"` so the sticky mode matches a fresh playbook, or opt out explicitly. |
 | A model override had no effect | Check `agystack-models.md` with `setup_runtime.py --doctor` and start a new session so the updated config loads. |
 | Native `/swarm` collides with an old swarm folder | Check `setup_runtime.py --doctor` and delete any leftover `skills/swarm/` directory from pre-0.17.0 archives. |
-| An overnight run drifted or exited without finishing | Move standing work from `/loop` to `/goal` with `schedule` and a checkable predicate, or keep `/loop` strictly on `--verify "<command>"`. See [guide page 7](../../docs/guide/07-overnight.md). |
+| An overnight run drifted or exited without finishing | Move standing work from `/loop` to `/goal` with `/schedule` (`create_trigger`) and a checkable predicate, or keep `/loop` strictly on `--verify "<command>"`. See [guide page 7](../../docs/guide/07-overnight.md). |
 | Parallel subagents overwrote each other's files | Dispatch isolated workers with `Workspace: "branch"` or fresh worktrees, or run large sweeps on `/cloud-swarm`. |
 | Runs cost more tokens than expected | Set explorer and worker roles to `flash` or `flash_lite` in `agystack-models.md`, shorten panel lists, and reserve `/cloud-swarm` for `> 8` workers. |
 | The reply declared victory from a passing build | Ask for the real command, live flow receipt in `walkthrough.md`, stored value, or profile via `prove-it-works`. |

@@ -50,11 +50,11 @@ Run:
 /setup-agystack
 ```
 
-[`/setup-agystack`](../../skills/setup-agystack/SKILL.md) detects the models you have access to, shows you each role (code delegates, judgment, the review panels), and asks what you want. It offers both the **Universal Tiers** default (`inherit`, `flash`, `pro`, working with `Gemini 4 Hydrogen`, `Gemini 4 Neon`, `Gemini 4 Carbon`, `Orchestrator`, and any active parent session model) and the **Gemini 4 Effort-Balanced** preset (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen` with `-low`, `-medium`, `-high`, `-xhigh` effort suffixes, which translate automatically across `invoke_subagent`, `/cloud-swarm`, and native `swarm`; legacy `gemini-4-argon` and `gemini-3.8-flash` aliases remain normalized until their November 30, 2026 removal). Answer the questions. It writes `~/.gemini/config/plugins/agystack/agystack-models.md`, a configuration file every agystack skill reads.
+[`/setup-agystack`](../../skills/setup-agystack/SKILL.md) shows each role and asks you to pick either the **Universal Tiers** preset (`--preset universal`: `inherit`, `flash`, `pro`) or the **Gemini 4 Effort-Balanced** preset (`--preset cascaded`: `gemini-4-neon-*`, `gemini-4-carbon-*`, `gemini-4-hydrogen-*`). It writes `~/.gemini/config/plugins/agystack/agystack-models.md` by default, or `.agents/plugins/agystack/agystack-models.md` for workspace-local overrides.
 
-You only override what you care about. A role with no line in the rule keeps the skill's default. To restore a default later, delete that role's line, or just run `/setup-agystack` again.
+Delete a role's line to restore its skill default, or run `/setup-agystack` again.
 
-You might be wondering what happens if you use Auto. Set a role to `inherit-parent` or `auto` and agystack omits the subagent `model` field, so the subagent inherits your parent chat model. Both values mean the same thing, and neither is a model slug. For a panel role the value is a list, and one subagent runs per entry, so the list length sets the panel size. Setup also configures `swarm workers`, the default model for every `/cloud-swarm` or local fan-out worker unless a race names a model for each arm.
+Set a role to `inherit`, `inherit-parent`, or `auto` and `setup_runtime.py` normalizes it to `Model: "inherit"`, so the subagent inherits your parent chat model. For panel roles, list one entry per subagent to set the panel size. Setup also sets `swarm workers` for `/cloud-swarm` and local fan-outs.
 
 ## Accept the verification offer, or don't
 

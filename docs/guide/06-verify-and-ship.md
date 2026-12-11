@@ -149,7 +149,7 @@ An open PR starts collecting blockers immediately. Checks fail, reviewers commen
 /poteto-mode babysit this pr. get it green.
 ```
 
-Babysit declares its mode (`drive`, `background`, `threads-only`, or `check`) first, watches GitHub PRs via the bundled `watch-pr` tool under `/goal` and `schedule` (or `origin pr checks` on Origin), and takes blockers in order (conflicts, then review threads, then CI). Every known fix batches into one push wave so checks restart once, and Babysit never mutates stack topology or force-pushes shared stacks. Comment triage is skeptical per `bugbot-triage.md`, fixing real catches and posting concrete disproofs on noise threads. When you only want status, ask smaller and Babysit replies without looping.
+Babysit declares its mode (`drive`, `background`, `threads-only`, or `check`) first, watches GitHub PRs via the bundled `watch-pr` tool under `/goal` and `/schedule` (`create_trigger`), or `origin pr checks` on Origin, and takes blockers in order (conflicts, then review threads, then CI). Every known fix batches into one push wave so checks restart once, and Babysit never mutates stack topology or force-pushes shared stacks. Comment triage is skeptical per `bugbot-triage.md`, fixing real catches and posting concrete disproofs on noise threads. When you only want status, ask smaller and Babysit replies without looping.
 
 ```text
 /poteto-mode check on pr 123. anything outstanding?

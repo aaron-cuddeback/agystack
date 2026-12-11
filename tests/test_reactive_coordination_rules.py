@@ -16,9 +16,16 @@ class TestReactiveCoordinationRules(unittest.TestCase):
             "Subagent Reactive Wakeup and Watchdog Timeout Invariant", content
         )
         self.assertIn("ZERO tool calls", content)
-        self.assertIn('TimerCondition: "never"', content)
+        self.assertIn("tool_calls: []", content)
+        self.assertIn("brief non-empty status sentence", content)
+        self.assertIn("create_trigger", content)
+        self.assertIn("delete_trigger", content)
+        self.assertIn("without calling `create_trigger`", content)
         self.assertIn("Continuous Busy-Wait Prohibited", content)
         self.assertIn("manage_subagents(list)", content)
+        self.assertIn("run_command", content)
+        self.assertNotIn("schedule(", content)
+        self.assertNotIn('TimerCondition: "never"', content)
 
     def test_agents_md_scopes_cloud_swarm_liveness(self):
         agents_file = RULES_DIR / "AGENTS.md"
