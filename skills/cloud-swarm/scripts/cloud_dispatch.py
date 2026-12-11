@@ -1727,46 +1727,6 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     region = args.region or runtime_cfg.get("region") or "us-central1"
     project = args.project or runtime_cfg.get("project_id")
     parallelism = args.parallelism if args.parallelism is not None else runtime_cfg.get("parallelism", 16)
-    try:
-        model = resolve_swarm_model(
-            cli_model=args.model,
-            runtime_model=runtime_cfg.get("model"),
-            parent_model=getattr(args, "parent_model", None),
-        )
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
-    cli_vertex_loc = (
-        args.vertex_location.strip()
-        if isinstance(args.vertex_location, str) and args.vertex_location.strip()
-        else None
-    )
-    raw_cfg_loc = runtime_cfg.get("vertex_location")
-    cfg_vertex_loc = (
-        raw_cfg_loc.strip()
-        if isinstance(raw_cfg_loc, str) and raw_cfg_loc.strip()
-        else None
-    )
-    explicit_vertex_loc = cli_vertex_loc or (
-        cfg_vertex_loc if cfg_vertex_loc and cfg_vertex_loc.lower() != "global" else None
-    )
-    if explicit_vertex_loc:
-        vertex_location = explicit_vertex_loc
-    else:
-        vertex_location = _default_location_for_model(model, region)
-
-    if args.no_vertex:
-        use_vertex = False
-    else:
-        use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
-        if is_partner_model and is_partner_model(model):
-            use_vertex = True
-        elif model and "deepseek" in model.lower():
-            use_vertex = True
-
-        gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not gemini_api_key and (project or _is_vertex_only_model(model)):
-            use_vertex = True
     gcs_bucket = args.gcs_bucket if args.gcs_bucket is not None else runtime_cfg.get("gcs_bucket", "")
 
     if args.harvest_session:
@@ -1815,6 +1775,15 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             else:
                 session_id = f"swarm-{int(time.time())}"
 
+        try:
+            wait_model = resolve_swarm_model(
+                cli_model=args.model,
+                runtime_model=runtime_cfg.get("model"),
+                parent_model=getattr(args, "parent_model", None),
+            )
+        except ValueError:
+            wait_model = (args.model or runtime_cfg.get("model") or "").strip() or None
+
         bkt = gcs_bucket or os.environ.get("GCS_BUCKET") or os.environ.get("GCS_RESULTS_BUCKET")
         task_count = args.tasks or 1
         dashboard_writer = SwarmDashboardWriter(
@@ -1825,7 +1794,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             region=region,
             execution_name=execution_name,
             gcs_bucket=bkt,
-            model=model,
+            model=wait_model,
         )
         dashboard_writer.write()
         print(f"Attaching to Cloud Run execution '{execution_name}' in region '{region}'...")
@@ -1877,6 +1846,47 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             print("Execution lacks complete passing task status coverage.", file=sys.stderr)
             sys.exit(1)
         return
+
+    try:
+        model = resolve_swarm_model(
+            cli_model=args.model,
+            runtime_model=runtime_cfg.get("model"),
+            parent_model=getattr(args, "parent_model", None),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    cli_vertex_loc = (
+        args.vertex_location.strip()
+        if isinstance(args.vertex_location, str) and args.vertex_location.strip()
+        else None
+    )
+    raw_cfg_loc = runtime_cfg.get("vertex_location")
+    cfg_vertex_loc = (
+        raw_cfg_loc.strip()
+        if isinstance(raw_cfg_loc, str) and raw_cfg_loc.strip()
+        else None
+    )
+    explicit_vertex_loc = cli_vertex_loc or (
+        cfg_vertex_loc if cfg_vertex_loc and cfg_vertex_loc.lower() != "global" else None
+    )
+    if explicit_vertex_loc:
+        vertex_location = explicit_vertex_loc
+    else:
+        vertex_location = _default_location_for_model(model, region)
+
+    if args.no_vertex:
+        use_vertex = False
+    else:
+        use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
+        if is_partner_model and is_partner_model(model):
+            use_vertex = True
+        elif model and "deepseek" in model.lower():
+            use_vertex = True
+
+        gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not gemini_api_key and (project or _is_vertex_only_model(model)):
+            use_vertex = True
 
     tasks_list: List[Any] = []
     sys.path.insert(0, str(Path(__file__).parent))

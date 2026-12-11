@@ -1,4 +1,5 @@
 import argparse
+import importlib
 import json
 import os
 import re
@@ -147,6 +148,12 @@ _CANONICAL_BASE_MODELS = {
     "deepseek-4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-maas": "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-maas@001": "deepseek-v4.1-flash",
+    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas": "deepseek-v4.1-flash",
+    "claude opus 5.5 (thinking)": "claude-3-opus@20240229",
+    "claude opus 5.5": "claude-3-opus@20240229",
+    "claude sonnet 5.5 (thinking)": "claude-3-5-sonnet-v2@20241022",
+    "claude sonnet 5.5": "claude-3-5-sonnet-v2@20241022",
     "inherit": "inherit",
     "auto": "inherit",
     "inherit-parent": "inherit",
@@ -216,7 +223,123 @@ MODEL_PRESETS: dict[str, dict[str, list[str]]] = {
     },
 }
 
-_PARTNER_MODEL_PREFIXES = ("claude-opus", "claude-sonnet", "claude-3")
+_FALLBACK_PARTNER_MODEL_ALIASES: dict[str, str] = {
+    "claude-3-7-sonnet": "claude-3-7-sonnet@20250219",
+    "claude-3.7-sonnet": "claude-3-7-sonnet@20250219",
+    "claude-3-7-sonnet@20250219": "claude-3-7-sonnet@20250219",
+    "sonnet-3.7": "claude-3-7-sonnet@20250219",
+    "sonnet-3-7": "claude-3-7-sonnet@20250219",
+    "publishers/anthropic/models/claude-3-7-sonnet": "claude-3-7-sonnet@20250219",
+    "publishers/anthropic/models/claude-3.7-sonnet": "claude-3-7-sonnet@20250219",
+    "publishers/anthropic/models/claude-3-7-sonnet@20250219": "claude-3-7-sonnet@20250219",
+    "claude-3-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-3.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-3-5-sonnet-v2@20241022": "claude-3-5-sonnet-v2@20241022",
+    "claude-3.5-sonnet-v2@20241022": "claude-3-5-sonnet-v2@20241022",
+    "claude-3-5-sonnet-v2": "claude-3-5-sonnet-v2@20241022",
+    "claude-3.5-sonnet-v2": "claude-3-5-sonnet-v2@20241022",
+    "sonnet-5.5": "claude-3-5-sonnet-v2@20241022",
+    "sonnet-5-5": "claude-3-5-sonnet-v2@20241022",
+    "claude-5-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-5.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-3-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-3.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-3-5-sonnet-v2@20241022": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-5-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-5.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-3-5-haiku": "claude-3-5-haiku@20241022",
+    "claude-3.5-haiku": "claude-3-5-haiku@20241022",
+    "claude-3-5-haiku@20241022": "claude-3-5-haiku@20241022",
+    "claude-3.5-haiku@20241022": "claude-3-5-haiku@20241022",
+    "haiku-3.5": "claude-3-5-haiku@20241022",
+    "haiku-3-5": "claude-3-5-haiku@20241022",
+    "publishers/anthropic/models/claude-3-5-haiku": "claude-3-5-haiku@20241022",
+    "publishers/anthropic/models/claude-3.5-haiku": "claude-3-5-haiku@20241022",
+    "publishers/anthropic/models/claude-3-5-haiku@20241022": "claude-3-5-haiku@20241022",
+    "claude-3-opus": "claude-3-opus@20240229",
+    "claude-3-opus@20240229": "claude-3-opus@20240229",
+    "opus-3": "claude-3-opus@20240229",
+    "opus-5.5": "claude-3-opus@20240229",
+    "opus-5-5": "claude-3-opus@20240229",
+    "claude-5-5-opus": "claude-3-opus@20240229",
+    "claude-5.5-opus": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-3-opus": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-3-opus@20240229": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-5-5-opus": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-5.5-opus": "claude-3-opus@20240229",
+    "fable": "fable-5-1",
+    "fable-5-1": "fable-5-1",
+    "fable-5.1": "fable-5-1",
+    "publishers/fable/models/fable-5-1": "fable-5-1",
+    "publishers/fable/models/fable-5.1": "fable-5-1",
+    "deepseek": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-v4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-4.1-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-v4.1-flash-maas@001": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+}
+
+_PARTNER_DISPLAY_ALIASES: dict[str, str] = {
+    "claude opus 5.5 (thinking)": "claude-3-opus@20240229",
+    "claude opus 5.5": "claude-3-opus@20240229",
+    "claude sonnet 5.5 (thinking)": "claude-3-5-sonnet-v2@20241022",
+    "claude sonnet 5.5": "claude-3-5-sonnet-v2@20241022",
+}
+
+
+def _load_partner_model_aliases() -> dict[str, str]:
+    existing = sys.modules.get("worker.partner_engine")
+    if existing is not None and isinstance(getattr(existing, "PARTNER_MODEL_ALIASES", None), dict):
+        return dict(existing.PARTNER_MODEL_ALIASES)
+
+    candidates = [
+        Path(__file__).resolve().parents[2] / "cloud-swarm" / "scripts",
+        Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "cloud-swarm" / "scripts",
+        Path.home() / ".gemini" / "skills" / "cloud-swarm" / "scripts",
+        Path(".agents/plugins/agystack/skills/cloud-swarm/scripts"),
+        Path(".agents/skills/cloud-swarm/scripts"),
+        Path("skills/cloud-swarm/scripts"),
+    ]
+    for scripts_dir in candidates:
+        partner_path = scripts_dir / "worker" / "partner_engine.py"
+        if partner_path.is_file():
+            scripts_str = str(scripts_dir)
+            added = False
+            try:
+                if scripts_str not in sys.path:
+                    sys.path.insert(0, scripts_str)
+                    added = True
+                mod = importlib.import_module("worker.partner_engine")
+                aliases = getattr(mod, "PARTNER_MODEL_ALIASES", None)
+                if isinstance(aliases, dict) and aliases:
+                    return dict(aliases)
+            except Exception:
+                pass
+            finally:
+                if added and scripts_str in sys.path:
+                    sys.path.remove(scripts_str)
+    return dict(_FALLBACK_PARTNER_MODEL_ALIASES)
+
+
+_PARTNER_MODEL_ALIASES: dict[str, str] = _load_partner_model_aliases()
+_PARTNER_MODEL_PREFIXES = (
+    "claude-opus",
+    "claude-sonnet",
+    "claude-3",
+    "publishers/anthropic/models/claude-",
+    "publishers/fable/models/fable-",
+)
+_TIER3_DEDICATED_MODELS = frozenset({
+    "glm-5-3-flash",
+    "glm-5.3-flash",
+    "glm-5.3",
+    "llama-3.3-70b",
+    "llama-3.3-70b-instruct",
+    "llama-3.3",
+})
 _CLOUD_SWARM_LEGACY_AND_TIER3_MODELS = frozenset({
     "gemini-2.5-flash",
     "gemini-2.5-pro",
@@ -225,18 +348,12 @@ _CLOUD_SWARM_LEGACY_AND_TIER3_MODELS = frozenset({
     "gemini-1.5-flash",
     "gemini-1.5-pro",
     "gemini-2.0-flash",
-    "glm-5-3-flash",
-    "glm-5.3-flash",
-    "glm-5.3",
-    "llama-3.3-70b",
-    "llama-3.3-70b-instruct",
-    "llama-3.3",
     "deepseek-r1-maas",
     "deepseek-v4.1-flash-maas@001",
     "fable",
     "fable-5-1",
     "fable-5.1",
-})
+}) | _TIER3_DEDICATED_MODELS
 _EFFORT_CAPABLE_TOKENS = frozenset({
     "neon",
     "gemini-neon",
@@ -264,6 +381,8 @@ def is_valid_model_token(raw_model: str) -> bool:
         return False
     if thought_level is not None:
         return base_token in _EFFORT_CAPABLE_TOKENS
+    if base_token in _PARTNER_MODEL_ALIASES or base_token in _PARTNER_DISPLAY_ALIASES:
+        return True
     is_partner = base_token.startswith(_PARTNER_MODEL_PREFIXES) or base_token == "gpt-oss-120b"
     return (
         (base_token in _CANONICAL_BASE_MODELS and base_token != "")
@@ -281,10 +400,19 @@ def normalize_model_for_surface(
     norm_raw = cleaned.lower().replace("_", "-")
     base_token, thought_level = _strip_effort_suffix(cleaned)
     base_model = _CANONICAL_BASE_MODELS.get(base_token, base_token)
+    partner_resolved = _PARTNER_MODEL_ALIASES.get(base_token) or _PARTNER_DISPLAY_ALIASES.get(base_token)
+    partner_target = partner_resolved or base_token
 
     if surface == "invoke_subagent":
-        if base_model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro") or base_token.startswith(
-            ("claude-opus", "claude-sonnet", "claude-3")
+        if "haiku" in partner_target or base_token.startswith(
+            ("haiku-", "claude-haiku", "claude-3-5-haiku", "claude-3.5-haiku")
+        ):
+            resolved = "flash"
+        elif (
+            base_model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro")
+            or "opus" in partner_target
+            or "sonnet" in partner_target
+            or base_token.startswith(("claude-opus", "claude-sonnet", "claude-3"))
         ):
             resolved = "pro"
         elif base_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "deepseek-v4.1-flash"):

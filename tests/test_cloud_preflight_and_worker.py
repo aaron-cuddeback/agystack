@@ -3534,6 +3534,49 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_harvest_session_succeeds_with_invalid_agystack_models_config(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            ws = root / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+            ws_cfg = ws / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ws_cfg.write_text("swarm workers: gemini-99-bogus\n", encoding="utf-8")
+
+            storage_dir = root / "storage"
+            session_id = "sess-invalid-cfg-harvest"
+            bucket = "test-bkt"
+            task_dir = storage_dir / bucket / f"swarms/{session_id}" / "task-0"
+            task_dir.mkdir(parents=True, exist_ok=True)
+            (task_dir / "status.json").write_text(json.dumps({"task_index": 0, "status": "PASS"}), encoding="utf-8")
+            (task_dir / "patch.diff").write_text("--- a/f\n+++ b/f\n+ok\n", encoding="utf-8")
+
+            old_cwd = Path.cwd()
+            out = io.StringIO()
+            try:
+                os.chdir(ws)
+                with patch.dict(
+                    os.environ,
+                    {"HOME": str(root), "STORAGE_MESSENGER_LOCAL_DIR": str(storage_dir)},
+                    clear=False,
+                ), patch(
+                    "sys.argv",
+                    [
+                        "cloud_dispatch.py",
+                        "--harvest-session",
+                        session_id,
+                        "--tasks",
+                        "1",
+                        "--gcs-bucket",
+                        bucket,
+                    ],
+                ), patch("sys.stdout", out):
+                    cloud_dispatch.main()
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertIn("Winning Candidate #1", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

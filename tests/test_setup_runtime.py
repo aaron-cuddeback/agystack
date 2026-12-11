@@ -1482,6 +1482,22 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
             "gemini-3.7-flash",
             "glm-5-3-flash",
             "deepseek-r1-maas",
+            "opus-5.5",
+            "sonnet-5.5",
+            "claude-5.5-opus",
+            "claude-5.5-sonnet",
+            "haiku-3.5",
+            "publishers/anthropic/models/claude-3-7-sonnet",
+            "publishers/anthropic/models/claude-5.5-opus",
+            "publishers/anthropic/models/claude-5.5-sonnet",
+            "publishers/anthropic/models/claude-3-5-haiku",
+            "publishers/fable/models/fable-5-1",
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+            "deepseek-v4.1-flash-maas@001",
+            "glm-5.3-flash",
+            "llama-3.3-70b-instruct",
+            "Claude Opus 5.5 (thinking)",
+            "Claude Sonnet 5.5 (thinking)",
         ):
             with self.subTest(valid=valid):
                 self.assertTrue(setup_runtime.is_valid_model_token(valid))
@@ -1498,6 +1514,50 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
         ):
             with self.subTest(invalid=invalid):
                 self.assertFalse(setup_runtime.is_valid_model_token(invalid))
+
+    def test_partner_aliases_parse_and_normalize_for_invoke_subagent(self):
+        with isolated_home() as tmp_home:
+            cfg = tmp_home / "partner-models.md"
+            cfg.write_text(
+                "\n".join([
+                    "feature, refactoring: opus-5.5",
+                    "bug-fix: sonnet-5.5",
+                    "perf-issue: claude-5.5-opus",
+                    "judgment and prose: claude-5.5-sonnet",
+                    "how explorer: haiku-3.5",
+                    "why investigators: claude-3-5-haiku@20241022",
+                    "swarm workers: opus-5.5",
+                    "interrogate reviewers: claude-5.5-opus, claude-5.5-sonnet, haiku-3.5",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            parsed = setup_runtime.parse_model_config(config_path=str(cfg))
+            self.assertTrue(parsed["ok"], parsed.get("error"))
+            self.assertEqual(parsed["invalid_entries"], [])
+
+            resolved = setup_runtime.resolve_role_models(
+                surface="invoke_subagent",
+                config_path=str(cfg),
+            )
+            self.assertTrue(resolved["ok"], resolved.get("error"))
+            self.assertEqual(resolved["resolved"]["feature, refactoring"], ["pro"])
+            self.assertEqual(resolved["resolved"]["bug-fix"], ["pro"])
+            self.assertEqual(resolved["resolved"]["perf-issue"], ["pro"])
+            self.assertEqual(resolved["resolved"]["judgment and prose"], ["pro"])
+            self.assertEqual(resolved["resolved"]["how explorer"], ["flash"])
+            self.assertEqual(resolved["resolved"]["why investigators"], ["flash"])
+            self.assertEqual(
+                resolved["resolved"]["interrogate reviewers"],
+                ["pro", "pro", "flash"],
+            )
+            self.assertEqual(
+                setup_runtime.normalize_model_for_surface("Claude Opus 5.5 (thinking)", "invoke_subagent")["resolved"],
+                "pro",
+            )
+            self.assertEqual(
+                setup_runtime.normalize_model_for_surface("Claude Sonnet 5.5 (thinking)", "invoke_subagent")["resolved"],
+                "pro",
+            )
 
     def test_parse_model_config_rejects_invalid_tokens_unknown_roles_and_empty_lists(self):
         cases = [
