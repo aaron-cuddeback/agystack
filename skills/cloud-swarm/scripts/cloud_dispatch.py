@@ -1422,15 +1422,38 @@ def run_preflight(
                 raise RuntimeError(f"Gemini API ping failed{attempt_note}: {exc}") from exc
 
 
-def _strip_effort_suffix(model_str: str) -> str:
-    if not model_str:
-        return ""
-    cleaned = model_str.strip()
-    norm = cleaned.lower().replace("_", "-")
-    for suffix in ("-xhigh", "-high", "-medium", "-low"):
-        if norm.endswith(suffix) and len(cleaned) > len(suffix):
-            return cleaned[: -len(suffix)]
-    return cleaned
+def _import_setup_runtime() -> Any:
+    if "setup_runtime" in sys.modules:
+        return sys.modules["setup_runtime"]
+    candidates = [
+        SCRIPT_DIR.parent.parent / "setup-agystack" / "scripts",
+        Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "setup-agystack" / "scripts",
+        Path.home() / ".gemini" / "skills" / "setup-agystack" / "scripts",
+        Path(".agents/plugins/agystack/skills/setup-agystack/scripts"),
+    ]
+    for cand in candidates:
+        if (cand / "setup_runtime.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            import setup_runtime
+
+            return setup_runtime
+    raise ImportError("Could not locate setup_runtime.py")
+
+
+def _resolve_configured_swarm_model(agystack_models_path: Optional[Path] = None) -> Optional[str]:
+    setup_rt = _import_setup_runtime()
+    explicit_path = (
+        str(agystack_models_path)
+        if agystack_models_path and Path(agystack_models_path).is_file()
+        else None
+    )
+    parsed = setup_rt.parse_model_config(config_path=explicit_path)
+    roles = parsed.get("roles") or {}
+    for role_key, models in roles.items():
+        if "swarm worker" in role_key.lower() and models:
+            return models[0]
+    return None
 
 
 def resolve_swarm_model(
@@ -1446,20 +1469,6 @@ def resolve_swarm_model(
         or os.environ.get("GEMINI_MODEL", "").strip()
         or None
     )
-    if parent:
-        parent = _strip_effort_suffix(parent)
-        if parent.lower().replace("_", "-") in (
-            "inherit",
-            "auto",
-            "inherit-parent",
-            "orchestrator",
-            "gemini-pro-orchestrator",
-            "gemini-pro-orchestrator-g1-pro",
-            "gemini-pro-orchestrator-neon",
-            "gemini-pro-orchestrator-carbon",
-        ):
-            parent = None
-
     if cli_model and cli_model.strip():
         chosen = cli_model.strip()
     elif runtime_model and runtime_model.strip() and runtime_model.strip().lower() not in (
@@ -1470,79 +1479,16 @@ def resolve_swarm_model(
     ):
         chosen = runtime_model.strip()
     else:
-        role_model = None
-        paths_to_check = [
-            agystack_models_path,
-            Path(os.path.expanduser("~/.gemini/config/plugins/agystack/agystack-models.md")),
-            Path(__file__).resolve().parents[3] / "agystack-models.md",
-            Path("agystack-models.md"),
-            Path(".agents/plugins/agystack/agystack-models.md"),
-            Path(os.path.expanduser("~/.gemini/config/plugins/agystack/rules/agystack-models.md")),
-            Path(__file__).resolve().parents[3] / "rules" / "agystack-models.md",
-            Path("rules/agystack-models.md"),
-            Path(".agents/plugins/agystack/rules/agystack-models.md"),
-        ]
-        for p in paths_to_check:
-            if p and p.is_file():
-                try:
-                    for line in p.read_text(encoding="utf-8").splitlines():
-                        line = line.strip()
-                        if line.startswith("#") or not line:
-                            continue
-                        if ":" in line:
-                            role, m = line.split(":", 1)
-                            if "swarm worker" in role.lower():
-                                role_model = m.strip().split(",")[0].strip()
-                                break
-                    if role_model:
-                        break
-                except Exception:
-                    pass
+        role_model = _resolve_configured_swarm_model(agystack_models_path=agystack_models_path)
         chosen = role_model or (runtime_model.strip() if runtime_model and runtime_model.strip() else "inherit")
 
     default_model = parent or "gemini-3.8-flash"
-    tier_map = {
-        "neon": "gemini-4-neon",
-        "gemini-neon": "gemini-4-neon",
-        "gemini-4-neon": "gemini-4-neon",
-        "carbon": "gemini-4-carbon",
-        "gemini-carbon": "gemini-4-carbon",
-        "gemini-4-carbon": "gemini-4-carbon",
-        "argon": "gemini-4-argon",
-        "gemini-argon": "gemini-4-argon",
-        "gemini-4-argon": "gemini-4-argon",
-        "gemini-4": "gemini-4-argon",
-        "hydrogen": "gemini-4-hydrogen",
-        "gemini-hydrogen": "gemini-4-hydrogen",
-        "gemini-4-hydrogen": "gemini-4-hydrogen",
-        "flash": "gemini-3.8-flash",
-        "pro": "gemini-3.1-pro",
-        "flash_lite": "gemini-3.1-flash-lite",
-        "flash-lite": "gemini-3.1-flash-lite",
-        "gemini": "gemini-3.8-flash",
-        "deepseek": "deepseek-v4.1-flash",
-        "deepseek-flash": "deepseek-v4.1-flash",
-        "deepseek-4.1": "deepseek-v4.1-flash",
-        "deepseek-v4.1": "deepseek-v4.1-flash",
-        "deepseek-4.1-flash": "deepseek-v4.1-flash",
-        "deepseek-v4.1-flash-maas": "deepseek-v4.1-flash",
-        "inherit": default_model,
-        "auto": default_model,
-        "inherit-parent": default_model,
-        "inherit_parent": default_model,
-        "orchestrator": default_model,
-        "gemini-pro-orchestrator": default_model,
-        "gemini-pro-orchestrator-g1-pro": default_model,
-        "gemini-pro-orchestrator-neon": default_model,
-        "gemini-pro-orchestrator-carbon": default_model,
-    }
-    stripped = _strip_effort_suffix(chosen)
-    norm_stripped = stripped.lower().replace("_", "-")
-    if stripped.lower() in tier_map:
-        return tier_map[stripped.lower()]
-    if norm_stripped in tier_map:
-        return tier_map[norm_stripped]
-    return stripped
+    setup_rt = _import_setup_runtime()
+    return setup_rt.normalize_model_for_surface(
+        chosen,
+        surface="cloud_swarm",
+        default_model=default_model,
+    )["resolved"]
 
 
 try:

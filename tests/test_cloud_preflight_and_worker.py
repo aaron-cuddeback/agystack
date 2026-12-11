@@ -3451,6 +3451,31 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
 
 
+class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
+    def test_resolve_swarm_model_uses_setup_runtime_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp_home:
+            home_path = Path(tmp_home).resolve()
+            ws = home_path / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+            global_cfg = home_path / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+            global_cfg.parent.mkdir(parents=True, exist_ok=True)
+            global_cfg.write_text("swarm workers: gemini-4-hydrogen-medium\n", encoding="utf-8")
+
+            ws_cfg = ws / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ws_cfg.write_text("swarm workers: gemini-4-neon-high\n", encoding="utf-8")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                with patch.dict(os.environ, {"HOME": str(home_path)}, clear=False):
+                    self.assertEqual(resolve_swarm_model(), "gemini-4-neon")
+                    ws_cfg.unlink()
+                    self.assertEqual(resolve_swarm_model(), "gemini-4-hydrogen")
+            finally:
+                os.chdir(old_cwd)
+
+
 if __name__ == "__main__":
     unittest.main()
 
