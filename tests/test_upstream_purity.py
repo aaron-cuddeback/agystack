@@ -99,7 +99,9 @@ def _commit_files(repo: Path, files: dict[str, str], message: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def _build_synthetic_repo(root: Path) -> tuple[Path, str, str]:
+def _build_synthetic_repo(
+    root: Path, *, include_setup_runtime: bool = True
+) -> tuple[Path, str, str]:
     """Create a minimal valid git repo with 24 principle files and base hashes."""
     repo = root / "synth-agystack"
     _init_repo(repo)
@@ -119,6 +121,11 @@ def _build_synthetic_repo(root: Path) -> tuple[Path, str, str]:
         "rules/AGENTS.md": "# Rules\nClean.\n",
         "agents/poteto-agent.md": "# Agent\nClean.\n",
     }
+    if include_setup_runtime:
+        setup_runtime_rel = "skills/setup-agystack/scripts/setup_runtime.py"
+        base_files[setup_runtime_rel] = (REPO_ROOT / setup_runtime_rel).read_text(
+            encoding="utf-8"
+        )
     principle_hashes: dict[str, str] = {}
     for idx in range(24):
         slug = "prove-it-works" if idx == 0 else f"p{idx:02d}"
@@ -230,7 +237,9 @@ def test_clean_branch_head_passes_all_purity_checks():
     assert by_name["fork_pollution_guard"]["status"] == "pass"
     assert by_name["cursor_token_leakage"]["status"] == "pass"
     assert by_name["antigravity_tool_allowlist"]["status"] == "pass"
+    assert "23 Layer-2 markdown files" in by_name["antigravity_tool_allowlist"]["summary"]
     assert by_name["model_and_overlay_purity"]["status"] == "pass"
+    assert "23 Layer-2 markdown files" in by_name["model_and_overlay_purity"]["summary"]
 
     if PSTACK_LIVE_DIR.is_dir():
         live_proc = _run_purity("--pstack-dir", str(PSTACK_LIVE_DIR), "--json")
@@ -840,7 +849,7 @@ def test_check_model_and_overlay_purity_catches_overlay_leaks_and_stale_model_pr
 def test_check_model_and_overlay_purity_target_ref_reads_committed_blobs_and_rejects_bad_ref(
     tmp_path: Path,
 ) -> None:
-    repo, _, _ = _build_synthetic_repo(tmp_path)
+    repo, _, _ = _build_synthetic_repo(tmp_path, include_setup_runtime=False)
     setup_runtime_rel = "skills/setup-agystack/scripts/setup_runtime.py"
     _commit_files(
         repo,
@@ -899,7 +908,7 @@ def test_check_model_and_overlay_purity_target_ref_reads_committed_blobs_and_rej
 def test_check_model_and_overlay_purity_target_ref_loads_committed_setup_runtime(
     tmp_path: Path,
 ) -> None:
-    repo, _, _ = _build_synthetic_repo(tmp_path)
+    repo, _, _ = _build_synthetic_repo(tmp_path, include_setup_runtime=False)
     setup_runtime_rel = "skills/setup-agystack/scripts/setup_runtime.py"
     clean_setup_runtime = (REPO_ROOT / setup_runtime_rel).read_text(encoding="utf-8")
     _commit_files(
@@ -931,7 +940,7 @@ def test_check_model_and_overlay_purity_target_ref_loads_committed_setup_runtime
 def test_check_model_and_overlay_purity_target_ref_fails_when_setup_runtime_missing_in_ref(
     tmp_path: Path,
 ) -> None:
-    repo, _, _ = _build_synthetic_repo(tmp_path)
+    repo, _, _ = _build_synthetic_repo(tmp_path, include_setup_runtime=False)
     setup_runtime_rel = "skills/setup-agystack/scripts/setup_runtime.py"
     clean_setup_runtime = (REPO_ROOT / setup_runtime_rel).read_text(encoding="utf-8")
 
@@ -963,3 +972,170 @@ def test_check_model_and_overlay_purity_target_ref_fails_when_setup_runtime_miss
     assert "Missing skills/setup-agystack/scripts/setup_runtime.py" in "\n".join(
         deleted_res.violations
     )
+
+
+def test_check_antigravity_tool_allowlist_splits_comma_clauses_for_read_file(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    guide = repo / "docs" / "guide" / "07-overnight.md"
+    guide.parent.mkdir(parents=True, exist_ok=True)
+    guide.write_text(
+        "Call read_file on secrets.env, not browser_sandbox/references.\n",
+        encoding="utf-8",
+    )
+    res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert res.status == CheckStatus.FAIL
+    assert any("docs/guide/07-overnight.md:1" in v for v in res.violations)
+
+
+def test_root_readme_scanned_by_check_4_and_check_5(tmp_path: Path) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    clean_readme = (
+        "# agystack\n\n"
+        "Use `create_trigger` and `delete_trigger` for `/schedule` wakeups.\n"
+        "Writes `agystack-models.md` mapping each role.\n"
+    )
+    _commit_files(repo, {"README.md": clean_readme}, "docs: add clean README")
+    assert check_antigravity_tool_allowlist(repo_root=repo).status == CheckStatus.PASS
+    assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.PASS
+    assert (
+        check_antigravity_tool_allowlist(repo_root=repo, target_ref="HEAD").status
+        == CheckStatus.PASS
+    )
+    assert (
+        check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD").status
+        == CheckStatus.PASS
+    )
+
+    bad_readme = (
+        "# agystack\n\n"
+        "Use `schedule` for `/loop` wakeups.\n"
+        "Keep GEMINI.md aligned with Rule 1 and Rule 3.\n"
+    )
+    (repo / "README.md").write_text(bad_readme, encoding="utf-8")
+
+    wt_c4 = check_antigravity_tool_allowlist(repo_root=repo)
+    assert wt_c4.status == CheckStatus.FAIL
+    assert any("README.md:3" in v for v in wt_c4.violations)
+
+    wt_c5 = check_model_and_overlay_purity(repo_root=repo)
+    assert wt_c5.status == CheckStatus.FAIL
+    assert any("README.md:4" in v for v in wt_c5.violations)
+
+    bad_sha = _commit_files(repo, {"README.md": bad_readme}, "docs: inject README violations")
+    _commit_files(repo, {"README.md": clean_readme}, "docs: restore clean README")
+
+    ref_c4 = check_antigravity_tool_allowlist(repo_root=repo, target_ref=bad_sha)
+    assert ref_c4.status == CheckStatus.FAIL
+    assert any("README.md:3" in v for v in ref_c4.violations)
+
+    ref_c5 = check_model_and_overlay_purity(repo_root=repo, target_ref=bad_sha)
+    assert ref_c5.status == CheckStatus.FAIL
+    assert any("README.md:4" in v for v in ref_c5.violations)
+
+
+def test_working_tree_check_5_fails_closed_when_setup_runtime_deleted_and_ignores_cached_sys_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    sr_path = repo / "skills" / "setup-agystack" / "scripts" / "setup_runtime.py"
+    clean_sr = sr_path.read_text(encoding="utf-8")
+
+    # Even if sys.modules["setup_runtime"] points to sr_path, in-process edits are never masked.
+    stale_mod = types.ModuleType("setup_runtime")
+    stale_mod.__file__ = str(sr_path.resolve())
+    stale_mod.parse_model_config = setup_runtime.parse_model_config
+    stale_mod.MODEL_PRESETS = setup_runtime.MODEL_PRESETS
+    stale_mod.KNOWN_MODEL_ROLES = setup_runtime.KNOWN_MODEL_ROLES
+    monkeypatch.setitem(sys.modules, "setup_runtime", stale_mod)
+
+    assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.PASS
+
+    sr_path.write_text(
+        clean_sr.replace('"swarm workers": ["flash"],', '"swarm workers": ["pro"],', 1),
+        encoding="utf-8",
+    )
+    edited_res = check_model_and_overlay_purity(repo_root=repo)
+    assert edited_res.status == CheckStatus.FAIL
+    assert "swarm workers" in "\n".join(edited_res.violations)
+
+    # Deleting setup_runtime.py from repo_root must fail closed in working-tree Check 5 too.
+    sr_path.unlink()
+    missing_res = check_model_and_overlay_purity(repo_root=repo)
+    assert missing_res.status == CheckStatus.FAIL
+    assert "setup_runtime.py" in "\n".join(missing_res.violations)
+    assert _run_purity("--repo", str(repo), "--json").returncode != 0
+
+
+def test_target_ref_check_5_loads_partner_engine_from_target_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path, include_setup_runtime=False)
+    sr_rel = "skills/setup-agystack/scripts/setup_runtime.py"
+    pe_rel = "skills/cloud-swarm/scripts/worker/partner_engine.py"
+    exec_rel = "skills/cloud-swarm/scripts/worker/execution.py"
+    custom_alias = "custom-partner-alias"
+
+    sr_custom = (REPO_ROOT / sr_rel).read_text(encoding="utf-8").replace(
+        '"swarm workers": ["flash"],',
+        f'"swarm workers": ["{custom_alias}"],',
+        1,
+    )
+    assert sr_custom != (REPO_ROOT / sr_rel).read_text(encoding="utf-8")
+
+    pe_orig = (REPO_ROOT / pe_rel).read_text(encoding="utf-8")
+    pe_custom = pe_orig.replace(
+        'PARTNER_MODEL_ALIASES = {',
+        f'PARTNER_MODEL_ALIASES = {{\n    "{custom_alias}": "claude-3-5-sonnet-v2@20241022",',
+        1,
+    )
+    assert pe_custom != pe_orig
+
+    exec_orig = (REPO_ROOT / exec_rel).read_text(encoding="utf-8")
+    models_custom = (repo / "agystack-models.md").read_text(encoding="utf-8").replace(
+        "swarm workers: flash",
+        f"swarm workers: {custom_alias}",
+        1,
+    )
+    setup_skill_custom = _render_synthetic_setup_skill(preset1_body=models_custom)
+
+    # Commit setup_runtime.py, execution.py, agystack-models.md, and setup-agystack/SKILL.md WITHOUT partner_engine.py.
+    _commit_files(
+        repo,
+        {
+            sr_rel: sr_custom,
+            exec_rel: exec_orig,
+            "agystack-models.md": models_custom,
+            "skills/setup-agystack/SKILL.md": setup_skill_custom,
+        },
+        "test: commit custom alias without partner_engine.py",
+    )
+
+    # Dirty partner_engine.py in working tree / CWD must make working tree pass, but --target-ref HEAD must fail.
+    dirty_pe = repo / pe_rel
+    dirty_pe.parent.mkdir(parents=True, exist_ok=True)
+    dirty_pe.write_text(pe_custom, encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+    assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.PASS
+    ref_missing_pe = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
+    assert ref_missing_pe.status == CheckStatus.FAIL
+    assert custom_alias in "\n".join(ref_missing_pe.violations)
+    assert _run_purity("--repo", str(repo), "--target-ref", "HEAD", "--json", cwd=repo).returncode != 0
+
+    # Commit partner_engine.py with the custom alias at HEAD -> --target-ref HEAD passes even if dirty CWD lacks the alias.
+    _commit_files(
+        repo,
+        {pe_rel: pe_custom},
+        "test: commit custom alias in partner_engine.py",
+    )
+    dirty_pe.write_text(pe_orig, encoding="utf-8")
+
+    assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.FAIL
+    ref_with_pe = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
+    assert ref_with_pe.status == CheckStatus.PASS, ref_with_pe.violations
+    cli_ok = _run_purity("--repo", str(repo), "--target-ref", "HEAD", "--json", cwd=repo)
+    assert cli_ok.returncode == 0, f"{cli_ok.stdout}\n{cli_ok.stderr}"

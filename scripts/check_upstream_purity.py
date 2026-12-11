@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import importlib.util
+import itertools
 import json
 import re
 import subprocess
@@ -15,6 +17,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Sequence
+
+_SETUP_RUNTIME_LOAD_SEQ = itertools.count(1)
 
 AGYSTACK_ONLY_SKILLS = frozenset(
     {"agystack", "agystack-help", "cloud-swarm", "setup-agystack"}
@@ -812,7 +816,7 @@ def _is_allowed_browser_sandbox_read_file(line: str) -> bool:
     if not has_ref_anchor:
         return False
     if _READ_FILE_RE.search(line):
-        clauses = re.split(r"[;.]\s+|\b(?:and|or|then)\b", line)
+        clauses = re.split(r"[,;.]\s+|\b(?:and|or|then)\b", line)
         if not all(
             "browser_sandbox" in clause
             for clause in clauses
@@ -827,6 +831,9 @@ def _iter_layer2_markdown_docs(
 ) -> list[tuple[str, str]]:
     docs: list[tuple[str, str]] = []
     if target_ref is None:
+        readme_path = repo_root / "README.md"
+        if readme_path.is_file():
+            docs.append(("README.md", readme_path.read_text(encoding="utf-8")))
         for top_dir in ("rules", "agents", "docs", "skills"):
             root = repo_root / top_dir
             if not root.is_dir():
@@ -849,6 +856,7 @@ def _iter_layer2_markdown_docs(
             "--name-only",
             target_ref,
             "--",
+            "README.md",
             "rules",
             "agents",
             "docs",
@@ -990,62 +998,56 @@ def _validate_loaded_setup_runtime(module: Any, source_label: str) -> Any:
     return module
 
 
-def _load_setup_runtime(repo_root: Path, target_ref: str | None = None) -> Any:
-    if target_ref is not None:
-        sr_bytes = _read_target_bytes(
-            repo_root, "skills/setup-agystack/scripts/setup_runtime.py", target_ref
-        )
-        if sr_bytes is None:
-            raise RuntimeError(
-                f"Missing skills/setup-agystack/scripts/setup_runtime.py at --target-ref {target_ref!r}"
-            )
-        source_label = f"{target_ref}:skills/setup-agystack/scripts/setup_runtime.py"
-        with tempfile.TemporaryDirectory(prefix="purity-setup-runtime-") as tmp_dir:
-            tmp_path = Path(tmp_dir) / "setup_runtime.py"
-            tmp_path.write_bytes(sr_bytes)
-            spec = importlib.util.spec_from_file_location(
-                "_purity_target_setup_runtime", tmp_path
-            )
-            if spec is None or spec.loader is None:
-                raise RuntimeError(
-                    f"Unable to load setup_runtime from {source_label}"
-                )
-            module = importlib.util.module_from_spec(spec)
-            try:
-                spec.loader.exec_module(module)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Unable to load setup_runtime from {source_label}: {exc}"
-                ) from exc
-            return _validate_loaded_setup_runtime(module, source_label)
-
-    candidate = repo_root / "skills" / "setup-agystack" / "scripts" / "setup_runtime.py"
-    if not candidate.is_file():
-        candidate = (
-            Path(__file__).resolve().parent.parent
-            / "skills"
-            / "setup-agystack"
-            / "scripts"
-            / "setup_runtime.py"
-        )
-    if not candidate.is_file():
-        raise RuntimeError(f"Unable to locate setup_runtime.py at {candidate}")
-    resolved = candidate.resolve()
-    existing = sys.modules.get("setup_runtime")
-    if existing is not None and getattr(existing, "__file__", None):
-        if Path(existing.__file__).resolve() == resolved:
-            return _validate_loaded_setup_runtime(existing, str(resolved))
-    spec = importlib.util.spec_from_file_location("_purity_setup_runtime", resolved)
+def _exec_fresh_setup_runtime(sr_path: Path, source_label: str) -> Any:
+    mod_name = f"_purity_setup_runtime_{next(_SETUP_RUNTIME_LOAD_SEQ)}"
+    importlib.invalidate_caches()
+    spec = importlib.util.spec_from_file_location(mod_name, sr_path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load setup_runtime from {resolved}")
+        raise RuntimeError(f"Unable to load setup_runtime from {source_label}")
     module = importlib.util.module_from_spec(spec)
+    prev_dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         spec.loader.exec_module(module)
     except Exception as exc:
         raise RuntimeError(
-            f"Unable to load setup_runtime from {resolved}: {exc}"
+            f"Unable to load setup_runtime from {source_label}: {exc}"
         ) from exc
-    return _validate_loaded_setup_runtime(module, str(resolved))
+    finally:
+        sys.dont_write_bytecode = prev_dont_write_bytecode
+    return _validate_loaded_setup_runtime(module, source_label)
+
+
+def _load_setup_runtime(repo_root: Path, target_ref: str | None = None) -> Any:
+    sr_rel = "skills/setup-agystack/scripts/setup_runtime.py"
+    if target_ref is not None:
+        sr_bytes = _read_target_bytes(repo_root, sr_rel, target_ref)
+        if sr_bytes is None:
+            raise RuntimeError(
+                f"Missing {sr_rel} at --target-ref {target_ref!r}"
+            )
+        source_label = f"{target_ref}:{sr_rel}"
+        with tempfile.TemporaryDirectory(prefix="purity-setup-runtime-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            sr_path = tmp_root / sr_rel
+            sr_path.parent.mkdir(parents=True, exist_ok=True)
+            sr_path.write_bytes(sr_bytes)
+            for aux_rel in (
+                "skills/cloud-swarm/scripts/worker/partner_engine.py",
+                "skills/cloud-swarm/scripts/worker/execution.py",
+            ):
+                aux_bytes = _read_target_bytes(repo_root, aux_rel, target_ref)
+                if aux_bytes is not None:
+                    aux_path = tmp_root / aux_rel
+                    aux_path.parent.mkdir(parents=True, exist_ok=True)
+                    aux_path.write_bytes(aux_bytes)
+            return _exec_fresh_setup_runtime(sr_path, source_label)
+
+    candidate = repo_root / sr_rel
+    if not candidate.is_file():
+        raise RuntimeError(f"Missing {sr_rel} at {candidate}")
+    resolved = candidate.resolve()
+    return _exec_fresh_setup_runtime(resolved, str(resolved))
 
 
 def _validate_models_block(
