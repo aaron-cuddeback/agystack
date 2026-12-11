@@ -2687,3 +2687,194 @@ def test_extract_child_conversation_ids_ignores_prose_and_prefers_explicit_field
     assert (calls["conv-direct-1"].role, calls["conv-direct-1"].resolved_model) == ("DirectRole", "flash")
     assert (calls["conv-url-only"].role, calls["conv-url-only"].resolved_model) == ("UrlFallbackRole", "flash")
 
+
+def test_sdk_hooks_extract_model_inherit_and_link_child_spawns(tmp_path: Path) -> None:
+    trace_path = tmp_path / "sdk_hooks.jsonl"
+    rec = SubagentTraceRecorder(trace_path=trace_path, expected_model="pro")
+    hooks = rec.create_sdk_hooks()
+    before = hooks["before_tool_call"]
+    after = hooks["after_tool_call"]
+
+    call_flash = before({"id": "m1", "name": "view_file", "model": "flash", "args": {"AbsolutePath": "a.py"}})
+    res_flash = after({"id": "m1", "name": "view_file", "resolved_model": "inherit", "output": "ok"})
+    assert call_flash.configured_model == "flash"
+    assert call_flash.resolved_model == "flash"
+    assert res_flash.resolved_model == "flash"
+
+    before(
+        {
+            "id": "sub1",
+            "name": "invoke_subagent",
+            "model": "pro",
+            "args": {"Subagents": [{"TypeName": "research", "Role": "Scout", "Model": "flash"}]},
+        }
+    )
+    after({"id": "sub1", "name": "invoke_subagent", "result": {"conversationId": "conv-hook-1"}})
+
+    child_call = before(
+        {
+            "id": "c1",
+            "name": "read_file",
+            "agent_id": "conv-hook-1",
+            "model": "inherit",
+            "args": {"path": "b.py"},
+        }
+    )
+    assert child_call.parent_agent_id == "root"
+    assert child_call.depth == 1
+    assert child_call.role == "Scout"
+    assert child_call.resolved_model == "flash"
+
+    events = rec.read_events()
+    spawns = [e for e in events if e.event_kind == "subagent_spawn"]
+    assert [s.agent_id for s in spawns] == ["conv-hook-1"]
+    assert verify_constant_model_routing(events, "pro")
+
+
+def test_run_subprocess_cell_links_invoke_subagent_conversation_id(tmp_path: Path) -> None:
+    telemetry_lines = [
+        {
+            "event": "tool_call",
+            "call_id": "sp1",
+            "tool_name": "invoke_subagent",
+            "model": "pro",
+            "args": {"Subagents": [{"TypeName": "research", "Role": "SubWorker", "Model": "flash"}]},
+        },
+        {
+            "event": "tool_result",
+            "call_id": "sp1",
+            "tool_name": "invoke_subagent",
+            "output": {"conversationId": "conv-subproc-9"},
+            "success": True,
+        },
+        {
+            "event": "tool_call",
+            "call_id": "ch1",
+            "agent_id": "conv-subproc-9",
+            "tool_name": "view_file",
+            "model": "inherit",
+            "args": {"AbsolutePath": "README.md"},
+        },
+    ]
+    subproc_script = tmp_path / "emit_linked_subagent.py"
+    subproc_script.write_text(
+        "import json\n"
+        f"for ev in {telemetry_lines!r}:\n"
+        "    print('[TELEMETRY] ' + json.dumps(ev))\n",
+        encoding="utf-8",
+    )
+    spec = {
+        "run_id": "subproc-link",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [{"id": "t1", "prompt": "Check readme.", "workspace_files": {"README.md": "# Hi\n"}}],
+        "arms": [{"label": "ctrl", "kind": "control", "overlay_files": {}}],
+    }
+    summary = OverlayEvalRunner().run_matrix(
+        spec,
+        tmp_path / "out_link",
+        executor_cmd=f"{sys.executable} {subproc_script}",
+    )
+    assert summary["model_routing_ok"] is False
+    events = [
+        ToolTraceEvent.from_dict(json.loads(line))
+        for line in Path(summary["cells"][0]["trace_path"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    spawns = [e for e in events if e.event_kind == "subagent_spawn"]
+    assert [s.agent_id for s in spawns] == ["conv-subproc-9"]
+    child_calls = [e for e in events if e.event_kind == "tool_call" and e.agent_id == "conv-subproc-9"]
+    assert len(child_calls) == 1
+    assert (child_calls[0].parent_agent_id, child_calls[0].depth, child_calls[0].role, child_calls[0].resolved_model) == (
+        "root",
+        1,
+        "SubWorker",
+        "flash",
+    )
+
+
+def test_run_matrix_cleans_workspace_on_rerun_and_confines_paths(tmp_path: Path) -> None:
+    spec_dir = tmp_path / "spec_dir"
+    (spec_dir / "fixtures").mkdir(parents=True)
+    (spec_dir / "fixtures" / "overlay.md").write_text("# Fixture Overlay\n", encoding="utf-8")
+
+    spec = {
+        "run_id": "clean-rerun",
+        "constant_model": "pro",
+        "trials": 1,
+        "tasks": [
+            {
+                "id": "t1",
+                "prompt": "Check files.",
+                "workspace_files": {"literal.txt": "/etc/hosts"},
+            }
+        ],
+        "arms": [
+            {
+                "label": "treat",
+                "kind": "treatment",
+                "overlay_files": {"skills/guide/SKILL.md": {"source_path": "fixtures/overlay.md"}},
+            }
+        ],
+    }
+    spec_path = spec_dir / "matrix.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    def noop_exec(cell: CellContext) -> bool:
+        (cell.workspace_dir / "stale.txt").write_text("leftover", encoding="utf-8")
+        return True
+
+    OverlayEvalRunner().run_matrix(spec_path, out_dir, executor=noop_exec)
+    ws = out_dir / "cells" / "treat__t1__r1" / "treat-t1-r1"
+    assert (ws / "literal.txt").read_text(encoding="utf-8") == "/etc/hosts"
+    assert (ws / "skills" / "guide" / "SKILL.md").read_text(encoding="utf-8") == "# Fixture Overlay\n"
+    assert (ws / "stale.txt").is_file()
+
+    def check_clean_exec(cell: CellContext) -> bool:
+        assert not (cell.workspace_dir / "stale.txt").exists()
+        return True
+
+    OverlayEvalRunner().run_matrix(spec_path, out_dir, executor=check_clean_exec)
+    assert not (ws / "stale.txt").exists()
+
+    for bad_label in ("../escape", ".", "bad/name", "bad\\name"):
+        bad_spec = {
+            "run_id": "bad",
+            "constant_model": "pro",
+            "trials": 1,
+            "tasks": [{"id": "t1", "prompt": "Check."}],
+            "arms": [{"label": bad_label, "kind": "control"}],
+        }
+        with pytest.raises(ValueError):
+            OverlayEvalRunner().run_matrix(bad_spec, tmp_path / "out_bad_label", executor=check_clean_exec)
+
+    for bad_task in ("../escape", "..", "a/b"):
+        bad_spec = {
+            "run_id": "bad",
+            "constant_model": "pro",
+            "trials": 1,
+            "tasks": [{"id": bad_task, "prompt": "Check."}],
+            "arms": [{"label": "ctrl", "kind": "control"}],
+        }
+        with pytest.raises(ValueError):
+            OverlayEvalRunner().run_matrix(bad_spec, tmp_path / "out_bad_task", executor=check_clean_exec)
+
+    for bad_src in ({"source_path": "../../etc/hosts"}, "file:///etc/hosts"):
+        bad_src_spec = spec_dir / "bad_src.json"
+        bad_src_spec.write_text(
+            json.dumps(
+                {
+                    "run_id": "bad-src",
+                    "constant_model": "pro",
+                    "trials": 1,
+                    "tasks": [{"id": "t1", "prompt": "Check.", "workspace_files": {"leak.txt": bad_src}}],
+                    "arms": [{"label": "ctrl", "kind": "control"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            OverlayEvalRunner().run_matrix(bad_src_spec, tmp_path / "out_bad_src", executor=check_clean_exec)
+
+

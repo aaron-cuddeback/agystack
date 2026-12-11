@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts"))
+import cloud_dispatch
 import cloud_worker
 from cloud_dispatch import (
     _build_vertex_probe_spec,
@@ -3270,6 +3271,184 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             )
         self.assertIn("glm-5-3-flash", str(ctx.exception))
         self.assertIn("Tier 3", str(ctx.exception))
+
+    def test_dispatch_exports_default_swarm_model_for_worker_inherit(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--model",
+                "gemini-4-neon",
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        env_vars = json.loads(res.stdout)["env_vars"]
+        self.assertEqual(env_vars.get("MODEL_OVERRIDE"), "gemini-4-neon")
+        self.assertEqual(env_vars.get("DEFAULT_SWARM_MODEL"), "gemini-4-neon")
+        with patch.dict(os.environ, env_vars, clear=False):
+            os.environ.pop("DEFAULT_MODEL", None)
+            self.assertEqual(
+                cloud_worker.resolve_worker_model(task_item={"model": "inherit"}),
+                "gemini-4-neon",
+            )
+
+    def test_no_vertex_allows_overridden_top_vertex_model_and_probes_only_task_models(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        override_manifest = self.temp_dir / "override_manifest.json"
+        override_manifest.write_text(
+            json.dumps([{"type": "agent", "brief": "studio task", "model": "gemini-4-hydrogen"}]),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--no-vertex",
+                "--model",
+                "claude-3-7-sonnet",
+                "--manifest",
+                str(override_manifest),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["env_vars"].get("USE_VERTEX_AI"), "0")
+
+        inherit_manifest = self.temp_dir / "inherit_manifest.json"
+        inherit_manifest.write_text(
+            json.dumps([{"type": "agent", "brief": "inherit task", "model": "inherit"}]),
+            encoding="utf-8",
+        )
+        bad_res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--no-vertex",
+                "--model",
+                "claude-3-7-sonnet",
+                "--manifest",
+                str(inherit_manifest),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=False,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("--no-vertex", bad_res.stderr)
+
+        probed_urls = []
+
+        def fake_urlopen(req, timeout=15):
+            probed_urls.append(req.full_url)
+            resp = MagicMock()
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            resp.read.return_value = b'{"candidates": []}'
+            resp.headers = {}
+            return resp
+
+        with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")), patch(
+            "urllib.request.urlopen", side_effect=fake_urlopen
+        ):
+            run_preflight(
+                repo_url="https://github.com/test/repo.git",
+                gh_token="gh-token",
+                use_vertex=False,
+                gemini_api_key="AIzaPaidKey",
+                project=None,
+                region="us-central1",
+                model="claude-3-7-sonnet",
+                no_vertex=True,
+                dry_run=False,
+                gcs_bucket="test-bucket",
+                tasks=[{"type": "agent", "brief": "studio task", "model": "gemini-4-hydrogen"}],
+            )
+        self.assertEqual(len(probed_urls), 1)
+        self.assertIn("gemini-4-hydrogen", probed_urls[0])
+        self.assertNotIn("claude-3-7-sonnet", probed_urls[0])
+
+    def test_no_vertex_preflight_skips_local_ping_when_gemini_api_key_secret_configured(self):
+        env_clean = {k: v for k, v in os.environ.items() if k != "GEMINI_API_KEY"}
+        env_clean["GH_TOKEN"] = "test_tok"
+        argv = [
+            "cloud_dispatch.py",
+            "--preflight",
+            "--no-vertex",
+            "--model",
+            "gemini-4-hydrogen",
+            "--gcs-bucket",
+            "test-bucket",
+            "--set-secrets",
+            "GEMINI_API_KEY=gemini-key:latest",
+            "--repo",
+            "https://github.com/test/repo.git",
+        ]
+        out = io.StringIO()
+        with patch.dict(os.environ, env_clean, clear=True), patch("sys.argv", argv), patch(
+            "os.getcwd", return_value=str(self.temp_dir)
+        ), patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")), patch(
+            "urllib.request.urlopen", side_effect=AssertionError("should not ping local key")
+        ), patch("sys.stdout", out):
+            cloud_dispatch.main()
+        self.assertIn("GEMINI_API_KEY configured via Secret Manager; skipping local key ping.", out.getvalue())
+
+    def test_default_runtime_global_vertex_location_not_marked_explicit(self):
+        dispatch_script = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts" / "cloud_dispatch.py"
+        (self.temp_dir / "agystack-runtime.json").write_text(
+            json.dumps({"vertex_location": "global"}),
+            encoding="utf-8",
+        )
+        manifest_path = self.temp_dir / "partner_manifest.json"
+        manifest_path.write_text(
+            json.dumps([{"type": "agent", "brief": "claude task", "model": "claude-3-7-sonnet"}]),
+            encoding="utf-8",
+        )
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(dispatch_script),
+                "--dry-run",
+                "--model",
+                "gemini-4-hydrogen",
+                "--region",
+                "us-central1",
+                "--project",
+                "test-proj",
+                "--manifest",
+                str(manifest_path),
+                "--repo",
+                "https://github.com/test/repo.git",
+            ],
+            cwd=str(self.temp_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+            env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+        )
+        env_vars = json.loads(res.stdout)["env_vars"]
+        self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "us-central1")
+        self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
 
 
 if __name__ == "__main__":

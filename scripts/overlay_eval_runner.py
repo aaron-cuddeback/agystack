@@ -13,11 +13,14 @@ from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 import uuid
 
 BANNED_BLINDING_TOKENS = (
@@ -516,6 +519,13 @@ class SubagentTraceRecorder:
         self.root_role = root_role
         self._lock = threading.Lock()
         self._subagent_seq = 0
+        self._root_seed_model = "" if _is_inherit_model(expected_model) else expected_model.strip()
+        self._agent_models: dict[str, str] = (
+            {root_agent_id: self._root_seed_model} if self._root_seed_model else {}
+        )
+        self._agent_parents: dict[str, str | None] = {root_agent_id: None}
+        self._agent_depths: dict[str, int] = {root_agent_id: 0}
+        self._agent_roles: dict[str, str] = {root_agent_id: root_role}
 
     def _append_event(self, event: ToolTraceEvent) -> ToolTraceEvent:
         line = json.dumps(event.to_dict()) + "\n"
@@ -530,6 +540,79 @@ class SubagentTraceRecorder:
         with self._lock:
             self._subagent_seq += 1
             return self._subagent_seq
+
+    def link_subagent_spawns(
+        self,
+        spawn_entries: Sequence[Mapping[str, Any]],
+        cids: Sequence[str],
+        *,
+        agent_parents: dict[str, str | None] | None = None,
+        agent_depths: dict[str, int] | None = None,
+        agent_roles: dict[str, str] | None = None,
+        agent_resolved_models: dict[str, str] | None = None,
+    ) -> None:
+        rewrites: list[tuple[str, str, str]] = []
+        with self._lock:
+            for cid, spawn_meta in zip(cids, spawn_entries, strict=False):
+                cid_clean = str(cid).strip()
+                if not cid_clean:
+                    continue
+                placeholder_id = str(spawn_meta["placeholder_agent_id"])
+                has_explicit = bool(spawn_meta.get("has_explicit_id"))
+                parent_id = spawn_meta.get("parent_agent_id")
+                depth_val = int(spawn_meta.get("depth", 1))
+                role_val = str(spawn_meta.get("role") or "")
+                res_val = str(spawn_meta.get("resolved_model") or "")
+                ts_val = str(spawn_meta.get("ts") or "")
+
+                if not has_explicit and placeholder_id != cid_clean:
+                    rewrites.append((placeholder_id, ts_val, cid_clean))
+                    for mapping in (
+                        self._agent_parents,
+                        self._agent_depths,
+                        self._agent_roles,
+                        self._agent_models,
+                    ):
+                        mapping.pop(placeholder_id, None)
+                    for mapping in (agent_parents, agent_depths, agent_roles, agent_resolved_models):
+                        if mapping is not None:
+                            mapping.pop(placeholder_id, None)
+
+                self._agent_parents[cid_clean] = parent_id
+                self._agent_depths[cid_clean] = depth_val
+                if role_val:
+                    self._agent_roles[cid_clean] = role_val
+                if res_val and not _is_inherit_model(res_val):
+                    self._agent_models[cid_clean] = res_val
+
+                if agent_parents is not None:
+                    agent_parents[cid_clean] = parent_id
+                if agent_depths is not None:
+                    agent_depths[cid_clean] = depth_val
+                if agent_roles is not None and role_val:
+                    agent_roles[cid_clean] = role_val
+                if agent_resolved_models is not None and res_val and not _is_inherit_model(res_val):
+                    agent_resolved_models[cid_clean] = res_val
+
+            if rewrites and self.trace_path.is_file():
+                lines = self.trace_path.read_text(encoding="utf-8").splitlines()
+                changed = False
+                for placeholder_id, ts_val, cid_clean in rewrites:
+                    for idx, raw_line in enumerate(lines):
+                        if not raw_line.strip():
+                            continue
+                        obj = json.loads(raw_line)
+                        if (
+                            obj.get("event_kind") == "subagent_spawn"
+                            and obj.get("agent_id") == placeholder_id
+                            and (not ts_val or obj.get("ts") == ts_val)
+                        ):
+                            obj["agent_id"] = cid_clean
+                            lines[idx] = json.dumps(obj)
+                            changed = True
+                            break
+                if changed:
+                    self.trace_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def record_subagent_spawn(
         self,
@@ -548,6 +631,14 @@ class SubagentTraceRecorder:
     ) -> ToolTraceEvent:
         clean_args = _coerce_arguments(arguments)
         opened = list(files_opened) if files_opened is not None else extract_files_opened(tool_name, clean_args)
+        with self._lock:
+            if parent_agent_id is not None or agent_id not in self._agent_parents:
+                self._agent_parents[agent_id] = parent_agent_id
+            self._agent_depths[agent_id] = int(depth)
+            if role:
+                self._agent_roles[agent_id] = role
+            if resolved_model and not _is_inherit_model(resolved_model):
+                self._agent_models[agent_id] = resolved_model
         event = ToolTraceEvent(
             ts=_normalize_ts(ts),
             run_id=self.run_id,
@@ -586,19 +677,39 @@ class SubagentTraceRecorder:
         ts: str | None = None,
     ) -> ToolTraceEvent:
         clean_args = _coerce_arguments(arguments)
+        effective_agent_id = agent_id or self.root_agent_id
+        with self._lock:
+            effective_parent_id = (
+                parent_agent_id
+                if parent_agent_id is not None
+                else self._agent_parents.get(effective_agent_id)
+            )
+            inherited_model = _resolve_inherited_model(
+                effective_agent_id,
+                effective_parent_id,
+                agent_resolved_models=self._agent_models,
+                agent_parents=self._agent_parents,
+                root_id=self.root_agent_id,
+                root_seed_model=self._root_seed_model,
+            )
         cfg = configured_model if configured_model is not None else self.expected_model
-        res = (
-            resolved_model
-            if resolved_model is not None
-            else (self.expected_model if (cfg == "" or _is_inherit_model(cfg)) else cfg)
-        )
+        if resolved_model is not None and not _is_inherit_model(resolved_model):
+            res = resolved_model
+        elif resolved_model is not None or cfg == "" or _is_inherit_model(cfg):
+            res = inherited_model or (
+                self.expected_model
+                if (resolved_model is None and (cfg == "" or _is_inherit_model(cfg)))
+                else (resolved_model if resolved_model is not None else cfg)
+            )
+        else:
+            res = cfg
         opened = list(files_opened) if files_opened is not None else extract_files_opened(tool_name, clean_args)
         event = ToolTraceEvent(
             ts=_normalize_ts(ts),
             run_id=self.run_id,
             arm_label=self.arm_label,
             trial_id=self.trial_id,
-            agent_id=agent_id or self.root_agent_id,
+            agent_id=effective_agent_id,
             parent_agent_id=parent_agent_id,
             depth=int(depth),
             role=role if role is not None else self.root_role,
@@ -688,7 +799,21 @@ class SubagentTraceRecorder:
     ) -> list[ToolTraceEvent]:
         spawns: list[ToolTraceEvent] = []
         parent_id = parent_agent_id or self.root_agent_id
-        parent_model = self.expected_model if parent_resolved_model is None else parent_resolved_model
+        if parent_resolved_model is not None and not _is_inherit_model(parent_resolved_model):
+            parent_model = parent_resolved_model
+        else:
+            with self._lock:
+                tracked = _resolve_inherited_model(
+                    parent_id,
+                    self._agent_parents.get(parent_id),
+                    agent_resolved_models=self._agent_models,
+                    agent_parents=self._agent_parents,
+                    root_id=self.root_agent_id,
+                    root_seed_model=self._root_seed_model,
+                )
+            parent_model = tracked or (
+                parent_resolved_model if parent_resolved_model is not None else self.expected_model
+            )
 
         for entry in _normalize_subagent_entries(arguments):
             type_name = str(entry.get("TypeName") or entry.get("type_name") or "")
@@ -763,6 +888,7 @@ class SubagentTraceRecorder:
             "parent_agent_id",
             "depth",
             "role",
+            "model",
             "configured_model",
             "resolved_model",
             "status",
@@ -771,6 +897,17 @@ class SubagentTraceRecorder:
             "duration_ms",
             "duration_s",
             "ts",
+            "output",
+            "result",
+            "content",
+            "response",
+            "subagents",
+            "conversationId",
+            "conversation_id",
+            "conversationIds",
+            "conversation_ids",
+            "subagent_id",
+            "child_id",
         )
 
         def _extract_call_id(meta: Mapping[str, Any]) -> str:
@@ -895,32 +1032,73 @@ class SubagentTraceRecorder:
         def before_tool_call(tool_call: Any, **kwargs: Any) -> ToolTraceEvent:
             tool_name, args, meta = _extract_payload(tool_call, kwargs)
             agent_id = str(meta.get("agent_id") or self.root_agent_id)
-            parent_agent_id = meta.get("parent_agent_id")
-            depth = int(meta.get("depth", 0))
-            role = meta.get("role")
-            configured_model = meta.get("configured_model")
-            resolved_model = meta.get("resolved_model")
+            with self._lock:
+                tracked_parent = self._agent_parents.get(agent_id)
+                tracked_depth = self._agent_depths.get(agent_id, 0)
+                tracked_role = self._agent_roles.get(agent_id)
+            parent_agent_id = (
+                (str(meta["parent_agent_id"]) if meta["parent_agent_id"] is not None else None)
+                if "parent_agent_id" in meta
+                else tracked_parent
+            )
+            depth = int(meta["depth"]) if meta.get("depth") is not None else tracked_depth
+            role = str(meta["role"]) if meta.get("role") not in (None, "") else tracked_role
+            raw_cfg, raw_res = _extract_raw_model_fields(meta)
+            with self._lock:
+                inherited = _resolve_inherited_model(
+                    agent_id,
+                    parent_agent_id,
+                    agent_resolved_models=self._agent_models,
+                    agent_parents=self._agent_parents,
+                    root_id=self.root_agent_id,
+                    root_seed_model=self._root_seed_model,
+                )
+            if not raw_cfg and not raw_res:
+                eff_res = inherited or self.expected_model
+                eff_cfg = (
+                    eff_res
+                    if (agent_id != self.root_agent_id and inherited)
+                    else self.expected_model
+                )
+            else:
+                eff_cfg = raw_cfg or (raw_res if _is_inherit_model(raw_res) else "")
+                if raw_res and not _is_inherit_model(raw_res):
+                    eff_res = raw_res
+                elif _is_inherit_model(raw_res) or _is_inherit_model(raw_cfg):
+                    eff_res = inherited or (
+                        raw_cfg if raw_cfg and not _is_inherit_model(raw_cfg) else self.expected_model
+                    )
+                else:
+                    eff_res = raw_cfg
+            with self._lock:
+                if parent_agent_id is not None or agent_id not in self._agent_parents:
+                    self._agent_parents[agent_id] = parent_agent_id
+                self._agent_depths[agent_id] = depth
+                if role:
+                    self._agent_roles[agent_id] = role
+                if eff_res and not _is_inherit_model(eff_res):
+                    self._agent_models[agent_id] = eff_res
             call_id = _extract_call_id(meta)
             obj_id = None if isinstance(tool_call, primitive_types) else id(tool_call)
             ts = meta.get("ts")
 
+            flight_entry: dict[str, Any] = {
+                "call_id": call_id,
+                "obj_id": obj_id,
+                "_obj": None if obj_id is None else tool_call,
+                "tool_name": tool_name,
+                "arguments": args,
+                "agent_id": agent_id,
+                "parent_agent_id": parent_agent_id,
+                "depth": depth,
+                "role": role,
+                "configured_model": eff_cfg,
+                "resolved_model": eff_res,
+                "t0": time.monotonic(),
+                "spawn_entries": [],
+            }
             with flight_lock:
-                in_flight.append(
-                    {
-                        "call_id": call_id,
-                        "obj_id": obj_id,
-                        "_obj": None if obj_id is None else tool_call,
-                        "tool_name": tool_name,
-                        "arguments": args,
-                        "agent_id": agent_id,
-                        "parent_agent_id": parent_agent_id,
-                        "depth": depth,
-                        "role": role,
-                        "configured_model": configured_model,
-                        "resolved_model": resolved_model,
-                        "t0": time.monotonic(),
-                    }
-                )
+                in_flight.append(flight_entry)
 
             event = self.record_tool_call(
                 tool_name,
@@ -929,19 +1107,39 @@ class SubagentTraceRecorder:
                 parent_agent_id=parent_agent_id,
                 depth=depth,
                 role=role,
-                configured_model=configured_model,
-                resolved_model=resolved_model,
+                configured_model=eff_cfg,
+                resolved_model=eff_res,
                 ts=ts,
             )
 
             if tool_name == "invoke_subagent":
-                self.emit_subagent_spawns_from_call(
+                spawns = self.emit_subagent_spawns_from_call(
                     args,
                     parent_agent_id=agent_id,
                     parent_depth=depth,
                     parent_resolved_model=event.resolved_model,
                     ts=ts,
                 )
+                raw_entries = _normalize_subagent_entries(args)
+                spawn_entries = [
+                    {
+                        "placeholder_agent_id": sp.agent_id,
+                        "has_explicit_id": bool(
+                            (raw_entries[idx] if idx < len(raw_entries) else {}).get("agent_id")
+                            or (raw_entries[idx] if idx < len(raw_entries) else {}).get("conversation_id")
+                            or (raw_entries[idx] if idx < len(raw_entries) else {}).get("conversationId")
+                        ),
+                        "parent_agent_id": sp.parent_agent_id,
+                        "depth": sp.depth,
+                        "role": sp.role,
+                        "configured_model": sp.configured_model,
+                        "resolved_model": sp.resolved_model,
+                        "ts": sp.ts,
+                    }
+                    for idx, sp in enumerate(spawns)
+                ]
+                with flight_lock:
+                    flight_entry["spawn_entries"] = spawn_entries
 
             return event
 
@@ -984,25 +1182,93 @@ class SubagentTraceRecorder:
             else:
                 status = "ok"
 
-            return self.record_tool_result(
+            effective_agent_id = str(meta.get("agent_id") or (matched["agent_id"] if matched else self.root_agent_id))
+            with self._lock:
+                tracked_parent = self._agent_parents.get(effective_agent_id)
+                tracked_depth = self._agent_depths.get(effective_agent_id, 0)
+                tracked_role = self._agent_roles.get(effective_agent_id)
+            effective_parent = (
+                (str(meta["parent_agent_id"]) if meta["parent_agent_id"] is not None else None)
+                if "parent_agent_id" in meta
+                else (matched["parent_agent_id"] if matched is not None else tracked_parent)
+            )
+            effective_depth = (
+                int(meta["depth"])
+                if meta.get("depth") is not None
+                else (matched["depth"] if matched is not None else tracked_depth)
+            )
+            effective_role = (
+                str(meta["role"])
+                if meta.get("role") not in (None, "")
+                else (matched["role"] if matched is not None else tracked_role)
+            )
+
+            raw_cfg, raw_res = _extract_raw_model_fields(meta)
+            if not raw_cfg and not raw_res and matched is not None:
+                eff_cfg = matched["configured_model"]
+                eff_res = matched["resolved_model"]
+            else:
+                eff_cfg = (
+                    raw_cfg
+                    or (raw_res if _is_inherit_model(raw_res) else "")
+                    or (matched["configured_model"] if matched is not None else self.expected_model)
+                )
+                paired = _paired_result_model(matched, raw_cfg, raw_res)
+                if paired:
+                    eff_res = paired
+                elif raw_res and not _is_inherit_model(raw_res):
+                    eff_res = raw_res
+                elif _is_inherit_model(raw_res) or _is_inherit_model(raw_cfg):
+                    with self._lock:
+                        inherited = _resolve_inherited_model(
+                            effective_agent_id,
+                            effective_parent,
+                            agent_resolved_models=self._agent_models,
+                            agent_parents=self._agent_parents,
+                            root_id=self.root_agent_id,
+                            root_seed_model=self._root_seed_model,
+                        )
+                    eff_res = (
+                        inherited
+                        or (matched["resolved_model"] if matched is not None else "")
+                        or self.expected_model
+                    )
+                elif raw_cfg and not _is_inherit_model(raw_cfg):
+                    eff_res = raw_cfg
+                else:
+                    eff_res = (
+                        (matched["resolved_model"] if matched is not None else "")
+                        or self.expected_model
+                    )
+            if (raw_res and not _is_inherit_model(raw_res)) or (
+                not raw_res and raw_cfg and not _is_inherit_model(raw_cfg)
+            ):
+                with self._lock:
+                    self._agent_models[effective_agent_id] = eff_res
+
+            result_event = self.record_tool_result(
                 effective_tool_name,
                 args,
-                agent_id=str(meta.get("agent_id") or (matched["agent_id"] if matched else self.root_agent_id)),
-                parent_agent_id=meta.get("parent_agent_id")
-                if "parent_agent_id" in meta
-                else (matched["parent_agent_id"] if matched else None),
-                depth=int(meta.get("depth", matched["depth"] if matched else 0)),
-                role=meta.get("role") if "role" in meta else (matched["role"] if matched else None),
-                configured_model=meta.get("configured_model")
-                if "configured_model" in meta
-                else (matched["configured_model"] if matched else None),
-                resolved_model=meta.get("resolved_model")
-                if "resolved_model" in meta
-                else (matched["resolved_model"] if matched else None),
+                agent_id=effective_agent_id,
+                parent_agent_id=effective_parent,
+                depth=effective_depth,
+                role=effective_role,
+                configured_model=eff_cfg,
+                resolved_model=eff_res,
                 status=status,
                 duration_ms=float(duration_ms) if duration_ms is not None else None,
                 ts=meta.get("ts"),
             )
+            if (
+                effective_tool_name == "invoke_subagent"
+                and matched is not None
+                and matched.get("spawn_entries")
+            ):
+                payload_obj = _extract_result_payload(meta)
+                cids = _extract_child_conversation_ids(payload_obj if payload_obj is not None else meta)
+                if cids:
+                    self.link_subagent_spawns(matched["spawn_entries"], cids)
+            return result_event
 
         return {
             "before_tool_call": before_tool_call,
@@ -1106,6 +1372,8 @@ def _extract_result_payload(record: Mapping[str, Any]) -> Any:
             "content",
             "response",
             "subagents",
+            "conversationId",
+            "conversation_id",
             "conversationIds",
             "conversation_ids",
             "subagent_id",
@@ -2281,33 +2549,74 @@ class CellContext:
 CellExecutor = Callable[[CellContext], Any]
 
 
+def _validate_cell_label(value: Any, kind: str) -> str:
+    if value is None:
+        raise ValueError(f"{kind} must be non-empty, got None")
+    text = str(value).strip()
+    if (
+        not text
+        or text in (".", "..")
+        or "/" in text
+        or "\\" in text
+        or "\x00" in text
+    ):
+        raise ValueError(f"Unsafe {kind} path component: {value!r}")
+    return text
+
+
+def _read_confined_source_file(raw_source_path: Any, spec_dir: Path | None) -> str:
+    if spec_dir is None:
+        raise ValueError(f"External source_path requires a file-backed spec_dir: {raw_source_path!r}")
+    if not isinstance(raw_source_path, str) or not raw_source_path.strip():
+        raise ValueError(f"Invalid source_path: {raw_source_path!r}")
+    spec_root = spec_dir.resolve()
+    raw_text = raw_source_path.strip()
+    if raw_text.startswith("file://"):
+        parsed = urlparse(raw_text)
+        if parsed.netloc not in ("", "localhost"):
+            raise ValueError(f"Unsafe file URI host in source_path: {raw_source_path!r}")
+        local_path = url2pathname(parsed.path)
+        if not local_path:
+            raise ValueError(f"Empty file URI in source_path: {raw_source_path!r}")
+        resolved_src = Path(local_path).resolve()
+    else:
+        if "\\" in raw_text or "\x00" in raw_text:
+            raise ValueError(f"Unsafe source_path: {raw_source_path!r}")
+        src_path = Path(raw_text)
+        if src_path.is_absolute() or ".." in src_path.parts:
+            raise ValueError(f"Unsafe relative source_path: {raw_source_path!r}")
+        resolved_src = (spec_root / src_path).resolve()
+    if not resolved_src.is_relative_to(spec_root) or not resolved_src.is_file():
+        raise ValueError(f"source_path escapes spec_dir or does not exist: {raw_source_path!r}")
+    return resolved_src.read_text(encoding="utf-8")
+
+
 def _write_overlay_or_workspace_files(
     workspace_dir: Path,
-    file_map: Mapping[str, str],
+    file_map: Mapping[str, Any],
     spec_dir: Path | None,
 ) -> list[str]:
     written_rel_paths: list[str] = []
     ws_resolved = workspace_dir.resolve()
     for rel_target, source in file_map.items():
+        if "\\" in str(rel_target) or "\x00" in str(rel_target):
+            raise ValueError(f"Unsafe relative workspace path: {rel_target!r}")
         rel_path = Path(rel_target)
         if rel_path.is_absolute() or ".." in rel_path.parts:
             raise ValueError(f"Unsafe relative workspace path: {rel_target!r}")
         dest = (workspace_dir / rel_path).resolve()
-        if dest != ws_resolved and ws_resolved not in dest.parents:
+        if not dest.is_relative_to(ws_resolved) or dest == ws_resolved:
             raise ValueError(f"Path escapes workspace: {rel_target!r}")
         dest.parent.mkdir(parents=True, exist_ok=True)
 
-        content = source
-        if isinstance(source, str) and "\n" not in source and source.strip():
-            candidate_src = Path(source)
-            if not candidate_src.is_absolute() and spec_dir is not None:
-                anchored = spec_dir / candidate_src
-                if anchored.is_file():
-                    candidate_src = anchored
-            if candidate_src.is_file():
-                content = candidate_src.read_text(encoding="utf-8")
+        if isinstance(source, Mapping):
+            content = _read_confined_source_file(source.get("source_path"), spec_dir)
+        elif isinstance(source, str) and source.startswith("file://"):
+            content = _read_confined_source_file(source, spec_dir)
+        else:
+            content = str(source)
 
-        dest.write_text(str(content), encoding="utf-8")
+        dest.write_text(content, encoding="utf-8")
         written_rel_paths.append(rel_path.as_posix())
     return written_rel_paths
 
@@ -2457,7 +2766,7 @@ class OverlayEvalRunner:
                     if ev_res:
                         agent_resolved_models[ev_agent_id] = ev_res
                     ev_cfg = raw_cfg or (raw_res if _is_inherit_model(raw_res) else "")
-                    in_flight.record(
+                    recorded = in_flight.record(
                         call_id=call_id,
                         tool_name=tool_name,
                         agent_id=ev_agent_id,
@@ -2487,13 +2796,34 @@ class OverlayEvalRunner:
                             parent_resolved_model=ev_res,
                             ts=ev_ts,
                         )
-                        for sp in spawns:
+                        raw_entries = _normalize_subagent_entries(args)
+                        spawn_entries: list[dict[str, Any]] = []
+                        for idx, sp in enumerate(spawns):
+                            entry_meta = raw_entries[idx] if idx < len(raw_entries) else {}
+                            has_explicit_id = bool(
+                                entry_meta.get("agent_id")
+                                or entry_meta.get("conversation_id")
+                                or entry_meta.get("conversationId")
+                            )
                             agent_parents[sp.agent_id] = sp.parent_agent_id
                             agent_depths[sp.agent_id] = sp.depth
                             if sp.role:
                                 agent_roles[sp.agent_id] = sp.role
                             if sp.resolved_model:
                                 agent_resolved_models[sp.agent_id] = sp.resolved_model
+                            spawn_entries.append(
+                                {
+                                    "placeholder_agent_id": sp.agent_id,
+                                    "has_explicit_id": has_explicit_id,
+                                    "parent_agent_id": sp.parent_agent_id,
+                                    "depth": sp.depth,
+                                    "role": sp.role,
+                                    "configured_model": sp.configured_model,
+                                    "resolved_model": sp.resolved_model,
+                                    "ts": sp.ts,
+                                }
+                            )
+                        recorded["spawn_entries"] = spawn_entries
                 elif ev_type in ("tool_result", "tool_response"):
                     raw_tool_name = str(payload.get("tool_name") or "")
                     call_id = str(payload.get("call_id") or "")
@@ -2566,6 +2896,17 @@ class OverlayEvalRunner:
                         duration_ms=float(dur_ms) if dur_ms is not None else None,
                         ts=ev_ts,
                     )
+                    if tool_name == "invoke_subagent" and matched is not None and matched.get("spawn_entries"):
+                        cids = _extract_child_conversation_ids(_extract_result_payload(payload))
+                        if cids:
+                            cell.recorder.link_subagent_spawns(
+                                matched["spawn_entries"],
+                                cids,
+                                agent_parents=agent_parents,
+                                agent_depths=agent_depths,
+                                agent_roles=agent_roles,
+                                agent_resolved_models=agent_resolved_models,
+                            )
                 elif ev_type == "subagent_spawn":
                     sub_id, spawn_parent_id, spawn_depth = _resolve_spawn_lineage(
                         payload,
@@ -2643,19 +2984,29 @@ class OverlayEvalRunner:
         active_executor = executor or cell_executor or self.cell_executor
         active_cmd = executor_cmd or self.executor_cmd or spec.get("executor_cmd")
 
+        cells_root_resolved = cells_root.resolve()
         planned_cells: list[dict[str, Any]] = []
         for task_idx, raw_task in enumerate(tasks):
             if isinstance(raw_task, str):
                 task_id = f"task-{task_idx + 1}"
                 prompt = raw_task
-                workspace_files: dict[str, str] = {}
+                workspace_files: dict[str, Any] = {}
             else:
-                task_id = str(raw_task.get("id") or raw_task.get("task_id") or f"task-{task_idx + 1}")
+                if "id" in raw_task:
+                    raw_task_id = raw_task["id"]
+                elif "task_id" in raw_task:
+                    raw_task_id = raw_task["task_id"]
+                else:
+                    raw_task_id = f"task-{task_idx + 1}"
+                task_id = _validate_cell_label(
+                    f"task-{task_idx + 1}" if raw_task_id is None else raw_task_id,
+                    "task_id",
+                )
                 prompt = str(raw_task.get("prompt") or "")
                 workspace_files = dict(raw_task.get("workspace_files") or {})
 
             for arm in arms:
-                arm_label = str(arm["label"])
+                arm_label = _validate_cell_label(arm.get("label"), "arm_label")
                 arm_kind: ArmKind = arm.get("kind", "control")
                 if arm_kind not in ("control", "treatment"):
                     raise ValueError(f"Invalid arm kind {arm_kind!r}; expected 'control' or 'treatment'")
@@ -2664,8 +3015,15 @@ class OverlayEvalRunner:
 
                 for trial_id in range(1, trials + 1):
                     slug = f"{arm_label}__{task_id}__r{trial_id}"
-                    cell_dir = cells_root / slug
-                    workspace_dir = cell_dir / f"{arm_label}-{task_id}-r{trial_id}"
+                    cell_dir = (cells_root_resolved / slug).resolve()
+                    if not cell_dir.is_relative_to(cells_root_resolved) or cell_dir == cells_root_resolved:
+                        raise ValueError(f"Cell directory escapes cells_root: {slug!r}")
+                    ws_name = f"{arm_label}-{task_id}-r{trial_id}"
+                    workspace_dir = (cell_dir / ws_name).resolve()
+                    if not workspace_dir.is_relative_to(cell_dir) or workspace_dir == cell_dir:
+                        raise ValueError(f"Workspace directory escapes cell_dir: {ws_name!r}")
+                    if workspace_dir.exists():
+                        shutil.rmtree(workspace_dir)
                     workspace_dir.mkdir(parents=True, exist_ok=True)
                     trace_path = cell_dir / "tool_trace.jsonl"
                     if trace_path.exists():

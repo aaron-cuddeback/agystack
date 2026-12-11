@@ -862,12 +862,14 @@ def check_python_shim_precedence(path_env=None, which_fn=None):
     if which_fn is not None and path_env is None:
         resolved_path = _call_which(which, "python3", None) or _call_which(which, "python", None)
     else:
-        for entry in effective_path.split(os.pathsep):
-            if not entry:
-                continue
-            cand = _call_which(which, "python3", entry) or _call_which(which, "python", entry)
-            if cand:
-                resolved_path = cand
+        path_entries = [entry for entry in effective_path.split(os.pathsep) if entry]
+        for exe_name in ("python3", "python"):
+            for entry in path_entries:
+                cand = _call_which(which, exe_name, entry)
+                if cand:
+                    resolved_path = cand
+                    break
+            if resolved_path:
                 break
 
     if resolved_path and _is_pyenv_shim_path(resolved_path):
