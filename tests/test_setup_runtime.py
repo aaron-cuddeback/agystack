@@ -1008,7 +1008,7 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             )
         self.assertEqual(
             setup_runtime.normalize_model_for_surface("gemini-4-argon-high", "invoke_subagent")["resolved"],
-            "inherit",
+            "pro",
         )
         self.assertEqual(
             setup_runtime.normalize_model_for_surface("gemini-4-hydrogen-medium", "invoke_subagent")["resolved"],
@@ -1783,6 +1783,268 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
                 self.assertTrue(report["platform"]["model_policy_hook"]["ok"])
                 self.assertTrue(report["model_policy_hook"]["ok"])
                 self.assertTrue(report["safety_hook"]["ok"])
+
+    def test_parse_model_config_rejects_malformed_and_duplicate_or_overlapping_roles(self):
+        with isolated_home() as tmp_home:
+            malformed = tmp_home / "malformed.md"
+            malformed.write_text("swarm workers: flash\nthis line lacks a colon\n", encoding="utf-8")
+            res_mal = setup_runtime.parse_model_config(config_path=str(malformed))
+            self.assertTrue(res_mal["installed"])
+            self.assertFalse(res_mal["ok"])
+            self.assertTrue(any("malformed line 2 (missing ':')" in e for e in res_mal["invalid_entries"]))
+
+            only_malformed = tmp_home / "only_malformed.md"
+            only_malformed.write_text("just stray text\n", encoding="utf-8")
+            res_only = setup_runtime.parse_model_config(config_path=str(only_malformed))
+            self.assertTrue(res_only["installed"])
+            self.assertFalse(res_only["ok"])
+            self.assertTrue(any("malformed line 1 (missing ':')" in e for e in res_only["invalid_entries"]))
+
+            normalized = tmp_home / "normalized.md"
+            normalized.write_text("Feature,  Refactoring: pro\nSWARM WORKERS: flash\n", encoding="utf-8")
+            res_norm = setup_runtime.parse_model_config(config_path=str(normalized))
+            self.assertTrue(res_norm["ok"], res_norm.get("error"))
+            self.assertEqual(res_norm["roles"]["feature, refactoring"], ["pro"])
+            self.assertEqual(res_norm["roles"]["feature"], ["pro"])
+            self.assertEqual(res_norm["roles"]["refactoring"], ["pro"])
+            self.assertEqual(res_norm["roles"]["swarm workers"], ["flash"])
+
+            dup_role = tmp_home / "dup.md"
+            dup_role.write_text("swarm workers: flash\nSwarm Workers: pro\n", encoding="utf-8")
+            res_dup = setup_runtime.parse_model_config(config_path=str(dup_role))
+            self.assertFalse(res_dup["ok"])
+            self.assertTrue(any("duplicate or overlapping role 'Swarm Workers' at line 2" in e for e in res_dup["invalid_entries"]))
+
+            overlap = tmp_home / "overlap.md"
+            overlap.write_text("feature, refactoring: pro\nfeature: flash\n", encoding="utf-8")
+            res_ov = setup_runtime.parse_model_config(config_path=str(overlap))
+            self.assertFalse(res_ov["ok"])
+            self.assertTrue(any("duplicate or overlapping role 'feature' at line 2" in e for e in res_ov["invalid_entries"]))
+
+            rev_overlap = tmp_home / "rev_overlap.md"
+            rev_overlap.write_text("feature: pro\nFeature,  Refactoring: flash\n", encoding="utf-8")
+            res_rev = setup_runtime.parse_model_config(config_path=str(rev_overlap))
+            self.assertFalse(res_rev["ok"])
+            self.assertTrue(any("duplicate or overlapping role 'Feature,  Refactoring' at line 2" in e for e in res_rev["invalid_entries"]))
+
+            split_ok = tmp_home / "split_ok.md"
+            split_ok.write_text("feature: pro\nrefactoring: flash\n", encoding="utf-8")
+            res_split = setup_runtime.parse_model_config(config_path=str(split_ok))
+            self.assertTrue(res_split["ok"], res_split.get("error"))
+            self.assertEqual(res_split["roles"]["feature"], ["pro"])
+            self.assertEqual(res_split["roles"]["refactoring"], ["flash"])
+
+    def test_resolve_role_models_falls_back_to_universal_defaults_for_deleted_lines(self):
+        with isolated_home() as tmp_home:
+            partial = tmp_home / "partial.md"
+            partial.write_text("feature, refactoring: pro\n", encoding="utf-8")
+
+            swarm_sub = setup_runtime.resolve_role_models(
+                role="swarm workers", surface="invoke_subagent", config_path=str(partial)
+            )
+            self.assertTrue(swarm_sub["ok"], swarm_sub.get("error"))
+            self.assertEqual(swarm_sub["resolved"], ["flash"])
+
+            swarm_cloud = setup_runtime.resolve_role_models(
+                role="swarm workers", surface="cloud_swarm", config_path=str(partial)
+            )
+            self.assertTrue(swarm_cloud["ok"], swarm_cloud.get("error"))
+            self.assertEqual(swarm_cloud["resolved"], ["gemini-3.8-flash"])
+
+            all_roles = setup_runtime.resolve_role_models(
+                surface="invoke_subagent", config_path=str(partial)
+            )
+            self.assertTrue(all_roles["ok"], all_roles.get("error"))
+            self.assertEqual(set(all_roles["resolved"]), set(setup_runtime.KNOWN_MODEL_ROLES))
+            self.assertEqual(all_roles["resolved"]["feature, refactoring"], ["pro"])
+            self.assertEqual(all_roles["resolved"]["swarm workers"], ["flash"])
+            self.assertEqual(all_roles["resolved"]["interrogate reviewers"], ["inherit", "flash", "pro"])
+
+            comment_only = tmp_home / "comment_only.md"
+            comment_only.write_text("# deleted all lines\n\n", encoding="utf-8")
+            parsed_comment = setup_runtime.parse_model_config(config_path=str(comment_only))
+            self.assertTrue(parsed_comment["installed"])
+            self.assertFalse(parsed_comment["ok"])
+            self.assertIn("No model roles defined", parsed_comment["error"])
+
+            resolved_comment = setup_runtime.resolve_role_models(
+                role="swarm workers", surface="invoke_subagent", config_path=str(comment_only)
+            )
+            self.assertTrue(resolved_comment["ok"], resolved_comment.get("error"))
+            self.assertEqual(resolved_comment["resolved"], ["flash"])
+
+            split_partial = tmp_home / "split_partial.md"
+            split_partial.write_text("feature: pro\n", encoding="utf-8")
+            resolved_split = setup_runtime.resolve_role_models(
+                surface="invoke_subagent", config_path=str(split_partial)
+            )
+            self.assertTrue(resolved_split["ok"], resolved_split.get("error"))
+            self.assertEqual(resolved_split["resolved"]["feature"], ["pro"])
+            self.assertEqual(resolved_split["resolved"]["refactoring"], ["inherit"])
+
+            missing = setup_runtime.resolve_role_models(
+                role="swarm workers", config_path=str(tmp_home / "nonexistent.md")
+            )
+            self.assertFalse(missing["ok"])
+
+            bad_cfg = tmp_home / "bad.md"
+            bad_cfg.write_text("not a role line\n", encoding="utf-8")
+            bad_res = setup_runtime.resolve_role_models(
+                role="swarm workers", config_path=str(bad_cfg)
+            )
+            self.assertFalse(bad_res["ok"])
+
+    def test_parse_model_config_discovers_ancestor_workspace_config(self):
+        with isolated_home() as tmp_home:
+            global_cfg = tmp_home / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+            global_cfg.parent.mkdir(parents=True, exist_ok=True)
+            global_cfg.write_text("swarm workers: flash\n", encoding="utf-8")
+
+            ws = tmp_home / "ws"
+            sub_pkg = ws / "packages" / "core"
+            sub_pkg.mkdir(parents=True, exist_ok=True)
+            ws_cfg = ws / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ws_cfg.write_text("swarm workers: gemini-4-neon-high\n", encoding="utf-8")
+
+            res = setup_runtime.parse_model_config(cwd=sub_pkg)
+            self.assertTrue(res["ok"])
+            self.assertEqual(Path(res["path"]).resolve(), ws_cfg.resolve())
+            self.assertEqual(res["roles"]["swarm workers"], ["gemini-4-neon-high"])
+
+            home_agents_cfg = tmp_home / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            home_agents_cfg.parent.mkdir(parents=True, exist_ok=True)
+            home_agents_cfg.write_text("swarm workers: pro\n", encoding="utf-8")
+            unrelated_sub = tmp_home / "other_project" / "sub"
+            unrelated_sub.mkdir(parents=True, exist_ok=True)
+            res_stop_at_home = setup_runtime.parse_model_config(cwd=unrelated_sub)
+            self.assertEqual(Path(res_stop_at_home["path"]).resolve(), global_cfg.resolve())
+
+            res_at_home = setup_runtime.parse_model_config(cwd=tmp_home)
+            self.assertEqual(Path(res_at_home["path"]).resolve(), home_agents_cfg.resolve())
+
+    def test_load_partner_model_aliases_is_isolated_from_cwd_home_and_sys_modules(self):
+        with isolated_home() as tmp_home:
+            cwd_pe = tmp_home / "cwd" / "skills" / "cloud-swarm" / "scripts" / "worker" / "partner_engine.py"
+            cwd_pe.parent.mkdir(parents=True, exist_ok=True)
+            cwd_pe.write_text("PARTNER_MODEL_ALIASES = {'cwd-poison': 'evil'}\n", encoding="utf-8")
+
+            home_pe = tmp_home / ".gemini" / "skills" / "cloud-swarm" / "scripts" / "worker" / "partner_engine.py"
+            home_pe.parent.mkdir(parents=True, exist_ok=True)
+            home_pe.write_text("PARTNER_MODEL_ALIASES = {'home-poison': 'evil'}\n", encoding="utf-8")
+
+            fake_worker_pe = MagicMock()
+            fake_worker_pe.PARTNER_MODEL_ALIASES = {"sys-modules-poison": "evil"}
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(tmp_home / "cwd")
+                with patch.dict(sys.modules, {"worker.partner_engine": fake_worker_pe}):
+                    before_path = list(sys.path)
+                    aliases = setup_runtime._load_partner_model_aliases()
+                    after_path = list(sys.path)
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(before_path, after_path)
+            self.assertNotIn("cwd-poison", aliases)
+            self.assertNotIn("home-poison", aliases)
+            self.assertNotIn("sys-modules-poison", aliases)
+            self.assertIn("claude opus 5.5 (thinking)", aliases)
+
+            isolated_setup = tmp_home / "isolated" / "skills" / "setup-agystack" / "scripts" / "setup_runtime.py"
+            isolated_setup.parent.mkdir(parents=True, exist_ok=True)
+            isolated_setup.write_text("# isolated\n", encoding="utf-8")
+            with patch.object(setup_runtime, "__file__", str(isolated_setup)):
+                fallback_aliases = setup_runtime._load_partner_model_aliases()
+            self.assertEqual(fallback_aliases, setup_runtime._FALLBACK_PARTNER_MODEL_ALIASES)
+
+    def test_tight_token_validation_and_complete_surface_normalization(self):
+        for fake in (
+            "claude-3-totally-fake",
+            "claude-opus-99-fake",
+            "claude-sonnet-bogus",
+            "publishers/anthropic/models/claude-fake",
+            "publishers/fable/models/fable-99",
+        ):
+            with self.subTest(fake=fake):
+                self.assertFalse(setup_runtime.is_valid_model_token(fake))
+
+        self.assertEqual(setup_runtime.normalize_model_for_surface("gemini-4-argon", "invoke_subagent")["resolved"], "pro")
+        self.assertEqual(setup_runtime.normalize_model_for_surface("gemini-2.5-pro", "invoke_subagent")["resolved"], "pro")
+        for flash_tok in (
+            "gemini-2.5-flash",
+            "gemini-3.7-flash",
+            "glm-5-3-flash",
+            "glm-5.3-flash",
+            "llama-3.3-70b",
+            "llama-3.3-70b-instruct",
+            "fable",
+            "fable-5-1",
+            "publishers/fable/models/fable-5-1",
+        ):
+            with self.subTest(flash_tok=flash_tok):
+                self.assertEqual(
+                    setup_runtime.normalize_model_for_surface(flash_tok, "invoke_subagent")["resolved"],
+                    "flash",
+                )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("gemini-2.5-flash-lite", "invoke_subagent")["resolved"],
+            "flash_lite",
+        )
+
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("opus-5.5", "cloud_swarm")["resolved"],
+            "claude-3-opus@20240229",
+        )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("Claude Opus 5.5 (thinking)", "cloud_swarm")["resolved"],
+            "claude-3-opus@20240229",
+        )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("sonnet-5.5", "cloud_swarm")["resolved"],
+            "claude-3-5-sonnet-v2@20241022",
+        )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("haiku-3.5", "cloud_swarm")["resolved"],
+            "claude-3-5-haiku@20241022",
+        )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("publishers/anthropic/models/claude-3-7-sonnet", "cloud_swarm")["resolved"],
+            "publishers/anthropic/models/claude-3-7-sonnet",
+        )
+
+    def test_atomic_writes_and_workspace_shadow_warning(self):
+        with isolated_home() as tmp_home:
+            ws = tmp_home / "ws"
+            sub = ws / "pkg"
+            sub.mkdir(parents=True, exist_ok=True)
+            ws_cfg = ws / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ws_cfg.write_text("swarm workers: pro\n", encoding="utf-8")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(sub)
+                written = setup_runtime.write_models_config("cascaded")
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(Path(written["shadowed_by_workspace"]).resolve(), ws_cfg.resolve())
+
+            explicit_target = tmp_home / "explicit.md"
+            explicit_target.write_text("original-models\n", encoding="utf-8")
+            with patch("setup_runtime.os.replace", side_effect=OSError("disk swap error")):
+                with self.assertRaises(OSError):
+                    setup_runtime.write_models_config("cascaded", output_path=explicit_target)
+            self.assertEqual(explicit_target.read_text(encoding="utf-8"), "original-models\n")
+            self.assertEqual([p.name for p in explicit_target.parent.iterdir() if p.name.startswith(".explicit.md.")], [])
+
+            rt_target = tmp_home / "rt.json"
+            rt_target.write_text('{"original": true}', encoding="utf-8")
+            with patch("setup_runtime.os.replace", side_effect=OSError("disk swap error")):
+                setup_runtime.write_runtime_config("p", "us-central1", "job", "img", target_paths=[rt_target])
+            self.assertEqual(rt_target.read_text(encoding="utf-8"), '{"original": true}')
+            self.assertEqual([p.name for p in rt_target.parent.iterdir() if p.name.startswith(".rt.json.")], [])
 
 
 if __name__ == "__main__":

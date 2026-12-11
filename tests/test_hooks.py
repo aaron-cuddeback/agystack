@@ -1169,6 +1169,174 @@ class TestPreToolModelPolicyHook(unittest.TestCase):
             self.assertEqual(parsed_arena.get("decision"), "deny")
             self.assertIn("arena runners", parsed_arena.get("reason", ""))
 
+    def test_rule_b_hardening_mixed_browser_collapse_size_and_cross_judge(self):
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "setup-agystack" / "scripts"))
+        import setup_runtime
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            cascaded_path = tmp_path / "cascaded.md"
+            setup_runtime.write_models_config("cascaded", cascaded_path)
+            universal_path = tmp_path / "universal.md"
+            setup_runtime.write_models_config("universal", universal_path)
+
+            mixed_browser_drifted = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "browser", "Role": "UI Verifier", "Prompt": "open", "Model": "flash"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Neon)", "Prompt": "r1", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Carbon)", "Prompt": "r2", "Model": "inherit"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Hydrogen)", "Prompt": "r3", "Model": "flash"},
+                        ]
+                    },
+                }
+            }
+            res_mixed_deny = run_model_policy_hook(
+                json.dumps(mixed_browser_drifted),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_mixed_deny.stdout.strip()).get("decision"), "deny")
+
+            mixed_browser_ok = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "browser", "Role": "UI Verifier", "Prompt": "open", "Model": "flash"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Neon)", "Prompt": "r1", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Carbon)", "Prompt": "r2", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Hydrogen)", "Prompt": "r3", "Model": "flash"},
+                        ]
+                    },
+                }
+            }
+            res_mixed_ok = run_model_policy_hook(
+                json.dumps(mixed_browser_ok),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_mixed_ok.stdout.strip()), {})
+
+            for browser_entry in (
+                {"TypeName": "browser", "Role": "Runner", "Prompt": "open"},
+                {"TypeName": "browser", "Role": "Runner", "Prompt": "open", "Model": "inherit"},
+            ):
+                res_b = run_model_policy_hook(
+                    json.dumps({"toolCall": {"name": "invoke_subagent", "args": {"Subagents": [browser_entry]}}}),
+                    env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+                )
+                self.assertEqual(json.loads(res_b.stdout.strip()), {})
+
+            for collapsed in (
+                ["flash", "flash", "flash"],
+                ["pro", "flash", "flash"],
+            ):
+                payload = {
+                    "toolCall": {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "Subagents": [
+                                {"TypeName": "self", "Role": f"Adversarial Reviewer {i}", "Prompt": f"r{i}", "Model": m}
+                                for i, m in enumerate(collapsed)
+                            ]
+                        },
+                    }
+                }
+                res_col = run_model_policy_hook(
+                    json.dumps(payload),
+                    env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+                )
+                self.assertEqual(json.loads(res_col.stdout.strip()).get("decision"), "deny")
+
+            wrong_size = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "self", "Role": "Adversarial Reviewer 1", "Prompt": "r1", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer 2", "Prompt": "r2", "Model": "pro"},
+                        ]
+                    },
+                }
+            }
+            res_size = run_model_policy_hook(
+                json.dumps(wrong_size),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_size.stdout.strip()).get("decision"), "deny")
+
+            uniform_inherit = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "self", "Role": f"Adversarial Reviewer {i}", "Prompt": f"r{i}", "Model": "inherit"}
+                            for i in range(3)
+                        ]
+                    },
+                }
+            }
+            res_uniform = run_model_policy_hook(
+                json.dumps(uniform_inherit),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_uniform.stdout.strip()), {})
+
+            for judge_model, expected_decision in (
+                ("pro", None),
+                ("flash", None),
+                ("flash_lite", "deny"),
+                ("inherit", "deny"),
+            ):
+                judge_payload = {
+                    "toolCall": {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "Subagents": [
+                                {"TypeName": "research", "Role": "Arena Cross-Judge", "Prompt": "judge", "Model": judge_model}
+                            ]
+                        },
+                    }
+                }
+                res_j = run_model_policy_hook(
+                    json.dumps(judge_payload),
+                    env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+                )
+                self.assertEqual(json.loads(res_j.stdout.strip()).get("decision"), expected_decision)
+
+            judge_fallback = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "research", "Role": "Arena Cross-Judge (429 fallback)", "Prompt": "judge", "Model": "inherit"}
+                        ]
+                    },
+                }
+            }
+            res_jf = run_model_policy_hook(
+                json.dumps(judge_fallback),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_jf.stdout.strip()), {})
+
+            judge_univ = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "research", "Role": "Arena Cross-Judge", "Prompt": "judge", "Model": "inherit"}
+                        ]
+                    },
+                }
+            }
+            res_ju = run_model_policy_hook(
+                json.dumps(judge_univ),
+                env={"AGYSTACK_MODELS_PATH": str(universal_path)},
+            )
+            self.assertEqual(json.loads(res_ju.stdout.strip()), {})
+
 
 if __name__ == "__main__":
     unittest.main()

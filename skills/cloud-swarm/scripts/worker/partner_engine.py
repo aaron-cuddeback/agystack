@@ -110,6 +110,8 @@ PARTNER_MODEL_ALIASES = {
     "publishers/anthropic/models/claude-3-5-sonnet-v2@20241022": "claude-3-5-sonnet-v2@20241022",
     "publishers/anthropic/models/claude-5-5-sonnet": "claude-3-5-sonnet-v2@20241022",
     "publishers/anthropic/models/claude-5.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude sonnet 5.5 (thinking)": "claude-3-5-sonnet-v2@20241022",
+    "claude sonnet 5.5": "claude-3-5-sonnet-v2@20241022",
 
     # Claude 3.5 Haiku
     "claude-3-5-haiku": "claude-3-5-haiku@20241022",
@@ -134,6 +136,8 @@ PARTNER_MODEL_ALIASES = {
     "publishers/anthropic/models/claude-3-opus@20240229": "claude-3-opus@20240229",
     "publishers/anthropic/models/claude-5-5-opus": "claude-3-opus@20240229",
     "publishers/anthropic/models/claude-5.5-opus": "claude-3-opus@20240229",
+    "claude opus 5.5 (thinking)": "claude-3-opus@20240229",
+    "claude opus 5.5": "claude-3-opus@20240229",
 
     # Fable
     "fable": "fable-5-1",

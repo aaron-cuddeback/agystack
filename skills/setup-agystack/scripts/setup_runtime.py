@@ -1,11 +1,14 @@
 import argparse
 import importlib
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import types
 from pathlib import Path
 
 def run_cmd(cmd, check=True, capture_output=True):
@@ -278,6 +281,10 @@ _FALLBACK_PARTNER_MODEL_ALIASES: dict[str, str] = {
     "deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "deepseek-v4.1-flash-maas@001": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "claude opus 5.5 (thinking)": "claude-3-opus@20240229",
+    "claude opus 5.5": "claude-3-opus@20240229",
+    "claude sonnet 5.5 (thinking)": "claude-3-5-sonnet-v2@20241022",
+    "claude sonnet 5.5": "claude-3-5-sonnet-v2@20241022",
 }
 
 _PARTNER_DISPLAY_ALIASES: dict[str, str] = {
@@ -289,47 +296,65 @@ _PARTNER_DISPLAY_ALIASES: dict[str, str] = {
 
 
 def _load_partner_model_aliases() -> dict[str, str]:
-    existing = sys.modules.get("worker.partner_engine")
-    if existing is not None and isinstance(getattr(existing, "PARTNER_MODEL_ALIASES", None), dict):
-        return dict(existing.PARTNER_MODEL_ALIASES)
+    pe_path = (
+        Path(__file__).resolve().parents[2]
+        / "cloud-swarm"
+        / "scripts"
+        / "worker"
+        / "partner_engine.py"
+    )
+    if not pe_path.is_file():
+        return dict(_FALLBACK_PARTNER_MODEL_ALIASES)
 
-    candidates = [
-        Path(__file__).resolve().parents[2] / "cloud-swarm" / "scripts",
-        Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "cloud-swarm" / "scripts",
-        Path.home() / ".gemini" / "skills" / "cloud-swarm" / "scripts",
-        Path(".agents/plugins/agystack/skills/cloud-swarm/scripts"),
-        Path(".agents/skills/cloud-swarm/scripts"),
-        Path("skills/cloud-swarm/scripts"),
-    ]
-    for scripts_dir in candidates:
-        partner_path = scripts_dir / "worker" / "partner_engine.py"
-        if partner_path.is_file():
-            scripts_str = str(scripts_dir)
-            added = False
-            try:
-                if scripts_str not in sys.path:
-                    sys.path.insert(0, scripts_str)
-                    added = True
-                mod = importlib.import_module("worker.partner_engine")
-                aliases = getattr(mod, "PARTNER_MODEL_ALIASES", None)
-                if isinstance(aliases, dict) and aliases:
-                    return dict(aliases)
-            except Exception:
-                pass
-            finally:
-                if added and scripts_str in sys.path:
-                    sys.path.remove(scripts_str)
+    private_pkg = "_setup_rt_worker"
+    private_exec = f"{private_pkg}.execution"
+    private_mod = "_setup_rt_partner_engine"
+    private_mod_full = f"{private_pkg}.{private_mod}"
+    saved_sys_path = list(sys.path)
+    had_pre_tool_safety = "pre_tool_safety" in sys.modules
+    saved_modules = {
+        name: sys.modules[name]
+        for name in (private_pkg, private_exec, private_mod, private_mod_full)
+        if name in sys.modules
+    }
+    try:
+        pkg = types.ModuleType(private_pkg)
+        pkg.__path__ = [str(pe_path.parent)]
+        sys.modules[private_pkg] = pkg
+
+        exec_path = pe_path.parent / "execution.py"
+        if exec_path.is_file():
+            exec_spec = importlib.util.spec_from_file_location(private_exec, exec_path)
+            if exec_spec is not None and exec_spec.loader is not None:
+                exec_mod = importlib.util.module_from_spec(exec_spec)
+                sys.modules[private_exec] = exec_mod
+                exec_spec.loader.exec_module(exec_mod)
+
+        spec = importlib.util.spec_from_file_location(private_mod, pe_path)
+        if spec is not None and spec.loader is not None:
+            mod = importlib.util.module_from_spec(spec)
+            mod.__package__ = private_pkg
+            spec.name = private_mod_full
+            sys.modules[private_mod_full] = mod
+            spec.loader.exec_module(mod)
+            aliases = getattr(mod, "PARTNER_MODEL_ALIASES", None)
+            if isinstance(aliases, dict) and aliases:
+                return dict(aliases)
+    except Exception:
+        pass
+    finally:
+        for name in (private_mod_full, private_mod, private_exec, private_pkg):
+            if name in saved_modules:
+                sys.modules[name] = saved_modules[name]
+            else:
+                sys.modules.pop(name, None)
+        if not had_pre_tool_safety:
+            sys.modules.pop("pre_tool_safety", None)
+        sys.path[:] = saved_sys_path
     return dict(_FALLBACK_PARTNER_MODEL_ALIASES)
 
 
 _PARTNER_MODEL_ALIASES: dict[str, str] = _load_partner_model_aliases()
-_PARTNER_MODEL_PREFIXES = (
-    "claude-opus",
-    "claude-sonnet",
-    "claude-3",
-    "publishers/anthropic/models/claude-",
-    "publishers/fable/models/fable-",
-)
 _TIER3_DEDICATED_MODELS = frozenset({
     "glm-5-3-flash",
     "glm-5.3-flash",
@@ -346,6 +371,9 @@ _CLOUD_SWARM_LEGACY_AND_TIER3_MODELS = frozenset({
     "gemini-1.5-flash",
     "gemini-1.5-pro",
     "gemini-2.0-flash",
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "gpt-oss-120b",
     "deepseek-r1-maas",
     "deepseek-v4.1-flash-maas@001",
     "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
@@ -380,13 +408,11 @@ def is_valid_model_token(raw_model: str) -> bool:
         return False
     if thought_level is not None:
         return base_token in _EFFORT_CAPABLE_TOKENS
-    if base_token in _PARTNER_MODEL_ALIASES or base_token in _PARTNER_DISPLAY_ALIASES:
-        return True
-    is_partner = base_token.startswith(_PARTNER_MODEL_PREFIXES) or base_token == "gpt-oss-120b"
     return (
         (base_token in _CANONICAL_BASE_MODELS and base_token != "")
+        or base_token in _PARTNER_MODEL_ALIASES
+        or base_token in _PARTNER_DISPLAY_ALIASES
         or base_token in _CLOUD_SWARM_LEGACY_AND_TIER3_MODELS
-        or is_partner
     )
 
 
@@ -408,18 +434,29 @@ def normalize_model_for_surface(
         ):
             resolved = "flash"
         elif (
-            base_model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro")
+            base_model in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-3.1-pro", "gemini-2.5-pro", "gemini-1.5-pro")
             or "opus" in partner_target
             or "sonnet" in partner_target
             or base_token.startswith(("claude-opus", "claude-sonnet", "claude-3"))
         ):
             resolved = "pro"
         elif (
-            base_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "deepseek-v4.1-flash")
+            base_model in (
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.7-flash",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                "gemini-1.5-flash",
+                "deepseek-v4.1-flash",
+                "gpt-oss-120b",
+            )
             or "deepseek" in base_token
+            or base_token.startswith(("glm-", "llama-", "fable"))
+            or partner_target.startswith("fable")
         ):
             resolved = "flash"
-        elif base_model == "gemini-3.1-flash-lite":
+        elif base_model in ("gemini-3.1-flash-lite", "gemini-2.5-flash-lite"):
             resolved = "flash_lite"
         else:
             resolved = "inherit"
@@ -429,7 +466,16 @@ def normalize_model_for_surface(
         normalized_default_model = (
             "gemini-3.8-flash" if (not def_canonical or def_canonical == "inherit") else def_canonical
         )
-        resolved = normalized_default_model if base_model == "inherit" else base_model
+        if base_model == "inherit":
+            resolved = normalized_default_model
+        elif (
+            partner_resolved
+            and not base_token.startswith("publishers/")
+            and "deepseek" not in base_token
+        ):
+            resolved = partner_resolved
+        else:
+            resolved = base_model
     elif surface == "native_swarm":
         if thought_level is not None or norm_raw == "gemini-pro-orchestrator" or norm_raw.startswith("gemini-pro-orchestrator-"):
             resolved = norm_raw
@@ -946,6 +992,60 @@ def check_artifact_dir(brain_dir=None):
     }
 
 
+def _iter_workspace_model_config_candidates(base_cwd: Path) -> list[Path]:
+    resolved_cwd = base_cwd.resolve()
+    home_resolved = Path.home().resolve()
+    candidates: list[Path] = []
+    for ancestor in (resolved_cwd, *resolved_cwd.parents):
+        if ancestor == ancestor.parent:
+            break
+        if ancestor == home_resolved and resolved_cwd != home_resolved:
+            break
+        candidates.extend([
+            ancestor / ".agents" / "plugins" / "agystack" / "agystack-models.md",
+            ancestor / ".agents" / "plugins" / "agystack" / "rules" / "agystack-models.md",
+        ])
+        if ancestor == home_resolved:
+            break
+    return candidates
+
+
+def _normalize_role_key(raw_role: str) -> str:
+    stripped = raw_role.strip()
+    if not stripped:
+        return ""
+    parts = [part.strip().lower() for part in stripped.split(",")]
+    if not all(parts):
+        return ""
+    return ", ".join(parts)
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 def parse_model_config(config_path=None, cwd=None):
     if config_path:
         raw_paths = [Path(config_path).expanduser()]
@@ -954,14 +1054,13 @@ def parse_model_config(config_path=None, cwd=None):
         home_plugin = Path.home() / ".gemini" / "config" / "plugins" / "agystack"
         script_parents = Path(__file__).resolve().parents
         bundled_root = script_parents[3] if len(script_parents) > 3 else None
-        raw_paths = [
-            base_cwd / ".agents" / "plugins" / "agystack" / "agystack-models.md",
-            base_cwd / ".agents" / "plugins" / "agystack" / "rules" / "agystack-models.md",
+        raw_paths = _iter_workspace_model_config_candidates(base_cwd)
+        raw_paths.extend([
             home_plugin / "agystack-models.md",
             home_plugin / "rules" / "agystack-models.md",
             base_cwd / "agystack-models.md",
             base_cwd / "rules" / "agystack-models.md",
-        ]
+        ])
         if bundled_root is not None:
             raw_paths.extend([
                 bundled_root / "agystack-models.md",
@@ -996,36 +1095,51 @@ def parse_model_config(config_path=None, cwd=None):
 
     roles = {}
     invalid_entries = []
+    defined_leaf_roles: set[str] = set()
     try:
         content = target.read_text(encoding="utf-8")
-        for line in content.splitlines():
-            line = line.strip()
+        for lineno, raw_line in enumerate(content.splitlines(), 1):
+            line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
-            if ":" in line:
-                role_part, model_part = line.split(":", 1)
-                role_key = role_part.strip()
-                models = [x.strip() for x in model_part.split(",") if x.strip()]
-                line_invalid = False
-                if role_key not in VALID_ROLE_KEYS:
-                    invalid_entries.append(f"unknown role {role_key!r}")
+            if ":" not in line:
+                invalid_entries.append(f"malformed line {lineno} (missing ':'): {line!r}")
+                continue
+
+            role_part, model_part = line.split(":", 1)
+            raw_role = role_part.strip()
+            norm_role = _normalize_role_key(raw_role)
+            matched_role = norm_role if norm_role in VALID_ROLE_KEYS else None
+            effective_role = matched_role if matched_role is not None else raw_role
+            leaf_roles = [
+                r.strip()
+                for r in (matched_role or norm_role).split(",")
+                if r.strip()
+            ]
+            models = [x.strip() for x in model_part.split(",") if x.strip()]
+            line_invalid = False
+            if matched_role is None:
+                invalid_entries.append(f"unknown role {raw_role!r}")
+                line_invalid = True
+            if leaf_roles and any(r in defined_leaf_roles for r in leaf_roles):
+                invalid_entries.append(f"duplicate or overlapping role {raw_role!r} at line {lineno}")
+                line_invalid = True
+            defined_leaf_roles.update(leaf_roles)
+            if not models:
+                invalid_entries.append(f"empty model list for {effective_role!r}")
+                line_invalid = True
+            else:
+                bad_tokens = [tok for tok in models if not is_valid_model_token(tok)]
+                if bad_tokens:
+                    invalid_entries.append(
+                        f"invalid model(s) {', '.join(repr(t) for t in bad_tokens)} for {effective_role!r}"
+                    )
                     line_invalid = True
-                if not models:
-                    invalid_entries.append(f"empty model list for {role_key!r}")
-                    line_invalid = True
-                else:
-                    bad_tokens = [tok for tok in models if not is_valid_model_token(tok)]
-                    if bad_tokens:
-                        invalid_entries.append(
-                            f"invalid model(s) {', '.join(repr(t) for t in bad_tokens)} for {role_key!r}"
-                        )
-                        line_invalid = True
-                if not line_invalid:
-                    roles[role_key] = models
-                    for r in role_part.split(","):
-                        r_clean = r.strip()
-                        if r_clean and r_clean not in roles:
-                            roles[r_clean] = models
+            if not line_invalid and matched_role is not None:
+                roles[matched_role] = models
+                for r_clean in leaf_roles:
+                    if r_clean not in roles:
+                        roles[r_clean] = models
 
         if invalid_entries:
             details = "; ".join(invalid_entries)
@@ -1085,19 +1199,24 @@ def render_models_markdown(preset: str) -> str:
 
 def write_models_config(preset: str, output_path: str | Path | None = None) -> dict:
     content = render_models_markdown(preset)
-    target = (
-        Path(output_path).expanduser()
-        if output_path is not None and str(output_path).strip()
-        else Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
-    )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    return {
+    default_global = Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+    is_default_global = output_path is None or not str(output_path).strip()
+    target = default_global if is_default_global else Path(output_path).expanduser()
+    _atomic_write_text(target, content)
+    result = {
         "ok": True,
         "preset": preset,
         "path": str(target),
         "roles_count": len(MODEL_PRESETS[preset]),
     }
+    if is_default_global or target.resolve() == default_global.resolve():
+        ws_path = next(
+            (cand.resolve() for cand in _iter_workspace_model_config_candidates(Path.cwd()) if cand.is_file()),
+            None,
+        )
+        if ws_path is not None:
+            result["shadowed_by_workspace"] = str(ws_path)
+    return result
 
 
 def resolve_role_models(
@@ -1108,7 +1227,7 @@ def resolve_role_models(
     cwd: str | Path | None = None,
 ) -> dict:
     parsed = parse_model_config(config_path=config_path, cwd=cwd)
-    if not parsed.get("ok"):
+    if not parsed.get("installed") or parsed.get("invalid_entries"):
         return {
             "ok": False,
             "surface": surface,
@@ -1117,11 +1236,27 @@ def resolve_role_models(
             "resolved": {},
         }
 
-    roles_map = parsed.get("roles", {})
+    roles_map: dict[str, list[str]] = {k: list(v) for k, v in (parsed.get("roles") or {}).items()}
+    for canon_role in KNOWN_MODEL_ROLES:
+        default_models = list(MODEL_PRESETS["universal"][canon_role])
+        parts = [p.strip() for p in canon_role.split(",") if p.strip()]
+        if canon_role not in roles_map:
+            if not any(p in roles_map for p in parts):
+                roles_map[canon_role] = list(default_models)
+                for p in parts:
+                    roles_map[p] = list(default_models)
+            else:
+                for p in parts:
+                    if p not in roles_map:
+                        roles_map[p] = list(default_models)
+
     if role is not None:
-        role_clean = role.strip().lower()
+        role_clean = _normalize_role_key(role) or role.strip().lower()
         matched_key = next((k for k in roles_map if k.lower() == role_clean), None)
-        if matched_key is None:
+        if matched_key is None and role_clean in MODEL_PRESETS["universal"]:
+            matched_key = role_clean
+            raw_list = list(MODEL_PRESETS["universal"][role_clean])
+        elif matched_key is None:
             valid_roles = ", ".join(KNOWN_MODEL_ROLES)
             return {
                 "ok": False,
@@ -1131,7 +1266,8 @@ def resolve_role_models(
                 "error": f"Unknown or unconfigured role {role.strip()!r}. Valid roles: {valid_roles}",
                 "resolved": [],
             }
-        raw_list = list(roles_map[matched_key])
+        else:
+            raw_list = list(roles_map[matched_key])
         resolved_list = [
             normalize_model_for_surface(m, surface=surface, default_model=default_model)["resolved"]
             for m in raw_list
@@ -1788,9 +1924,7 @@ def write_runtime_config(project_id, region, job_name, image_tag, auth_mode="ver
     for p in paths:
         p = Path(p)
         try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
+            _atomic_write_text(p, json.dumps(config, indent=2))
             print(f"Wrote configuration to {p}")
         except Exception as e:
             print(f"Notice: Could not write to {p}: {e}")
