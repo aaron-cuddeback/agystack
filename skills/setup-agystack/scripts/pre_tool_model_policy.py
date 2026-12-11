@@ -123,6 +123,15 @@ def evaluate_model_policy(payload: dict) -> dict:
                                 "or set AGYSTACK_ALLOW_INHERIT_FALLBACK=1 on HTTP 429 / single-tier fallback."
                             ),
                         }
+            else:
+                if resolved_info.get("path") is not None or config_path is not None:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Invalid agystack-models.md configuration while validating {panel_role!r}: "
+                            f"{resolved_info.get('error') or 'unknown error'}"
+                        ),
+                    }
 
     return {}
 

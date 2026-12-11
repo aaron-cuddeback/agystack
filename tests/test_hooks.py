@@ -1337,7 +1337,63 @@ class TestPreToolModelPolicyHook(unittest.TestCase):
             )
             self.assertEqual(json.loads(res_ju.stdout.strip()), {})
 
+    def test_rule_b_fails_closed_on_invalid_or_missing_explicit_config(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            panel_payload = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "self", "Role": "Adversarial Reviewer 1", "Prompt": "r1", "Model": "inherit"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer 2", "Prompt": "r2", "Model": "inherit"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer 3", "Prompt": "r3", "Model": "inherit"},
+                        ]
+                    },
+                }
+            }
+
+            malformed_path = tmp_path / "malformed.md"
+            malformed_path.write_text(
+                "interrogate reviewers: pro, pro, flash\nswarm workers = bogus\n",
+                encoding="utf-8",
+            )
+            res_mal = run_model_policy_hook(
+                json.dumps(panel_payload),
+                env={"AGYSTACK_MODELS_PATH": str(malformed_path)},
+            )
+            self.assertEqual(res_mal.returncode, 0)
+            parsed_mal = json.loads(res_mal.stdout.strip())
+            self.assertEqual(parsed_mal.get("decision"), "deny")
+            self.assertIn("Invalid agystack-models.md configuration", parsed_mal.get("reason", ""))
+            self.assertIn("interrogate reviewers", parsed_mal.get("reason", ""))
+
+            dup_path = tmp_path / "duplicate.md"
+            dup_path.write_text(
+                "interrogate reviewers: pro, pro, flash\nInterrogate Reviewers: flash, flash, flash\n",
+                encoding="utf-8",
+            )
+            res_dup = run_model_policy_hook(
+                json.dumps(panel_payload),
+                env={"AGYSTACK_MODELS_PATH": str(dup_path)},
+            )
+            self.assertEqual(res_dup.returncode, 0)
+            parsed_dup = json.loads(res_dup.stdout.strip())
+            self.assertEqual(parsed_dup.get("decision"), "deny")
+            self.assertIn("Invalid agystack-models.md configuration", parsed_dup.get("reason", ""))
+
+            missing_path = tmp_path / "missing.md"
+            res_missing = run_model_policy_hook(
+                json.dumps(panel_payload),
+                env={"AGYSTACK_MODELS_PATH": str(missing_path)},
+            )
+            self.assertEqual(res_missing.returncode, 0)
+            parsed_missing = json.loads(res_missing.stdout.strip())
+            self.assertEqual(parsed_missing.get("decision"), "deny")
+            self.assertIn("Invalid agystack-models.md configuration", parsed_missing.get("reason", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

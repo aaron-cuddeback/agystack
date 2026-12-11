@@ -1237,6 +1237,7 @@ def resolve_role_models(
         }
 
     roles_map: dict[str, list[str]] = {k: list(v) for k, v in (parsed.get("roles") or {}).items()}
+    divergent_compounds: dict[str, list[str]] = {}
     for canon_role in KNOWN_MODEL_ROLES:
         default_models = list(MODEL_PRESETS["universal"][canon_role])
         parts = [p.strip() for p in canon_role.split(",") if p.strip()]
@@ -1249,9 +1250,27 @@ def resolve_role_models(
                 for p in parts:
                     if p not in roles_map:
                         roles_map[p] = list(default_models)
+                if all(roles_map[p] == roles_map[parts[0]] for p in parts):
+                    roles_map[canon_role] = list(roles_map[parts[0]])
+                else:
+                    divergent_compounds[canon_role] = parts
 
     if role is not None:
         role_clean = _normalize_role_key(role) or role.strip().lower()
+        if role_clean in divergent_compounds:
+            div_parts = divergent_compounds[role_clean]
+            return {
+                "ok": False,
+                "surface": surface,
+                "path": parsed.get("path"),
+                "role": role_clean,
+                "error": (
+                    f"Compound role {role_clean!r} has divergent leaf configurations "
+                    f"({', '.join(f'{p}: {roles_map[p]}' for p in div_parts)}); "
+                    f"query a specific leaf role ({', '.join(div_parts)})."
+                ),
+                "resolved": [],
+            }
         matched_key = next((k for k in roles_map if k.lower() == role_clean), None)
         if matched_key is None and role_clean in MODEL_PRESETS["universal"]:
             matched_key = role_clean

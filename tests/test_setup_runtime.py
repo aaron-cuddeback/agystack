@@ -2046,6 +2046,67 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
             self.assertEqual(rt_target.read_text(encoding="utf-8"), '{"original": true}')
             self.assertEqual([p.name for p in rt_target.parent.iterdir() if p.name.startswith(".rt.json.")], [])
 
+    def test_resolve_role_models_compound_leaf_uniform_and_divergent(self):
+        with isolated_home() as tmp_home:
+            uniform_cfg = tmp_home / "uniform_leaves.md"
+            uniform_cfg.write_text("feature: pro\nrefactoring: pro\n", encoding="utf-8")
+
+            res_compound = setup_runtime.resolve_role_models(
+                role="feature, refactoring",
+                surface="invoke_subagent",
+                config_path=str(uniform_cfg),
+            )
+            self.assertTrue(res_compound["ok"], res_compound.get("error"))
+            self.assertEqual(res_compound["resolved"], ["pro"])
+
+            res_all_uniform = setup_runtime.resolve_role_models(
+                surface="invoke_subagent",
+                config_path=str(uniform_cfg),
+            )
+            self.assertTrue(res_all_uniform["ok"], res_all_uniform.get("error"))
+            self.assertEqual(res_all_uniform["resolved"]["feature, refactoring"], ["pro"])
+
+            divergent_cfg = tmp_home / "divergent_leaves.md"
+            divergent_cfg.write_text("feature: pro\nrefactoring: flash\n", encoding="utf-8")
+
+            res_feat = setup_runtime.resolve_role_models(
+                role="feature",
+                surface="invoke_subagent",
+                config_path=str(divergent_cfg),
+            )
+            self.assertTrue(res_feat["ok"], res_feat.get("error"))
+            self.assertEqual(res_feat["resolved"], ["pro"])
+
+            res_ref = setup_runtime.resolve_role_models(
+                role="refactoring",
+                surface="invoke_subagent",
+                config_path=str(divergent_cfg),
+            )
+            self.assertTrue(res_ref["ok"], res_ref.get("error"))
+            self.assertEqual(res_ref["resolved"], ["flash"])
+
+            res_div_compound = setup_runtime.resolve_role_models(
+                role="feature, refactoring",
+                surface="invoke_subagent",
+                config_path=str(divergent_cfg),
+            )
+            self.assertFalse(res_div_compound["ok"])
+            self.assertEqual(res_div_compound["role"], "feature, refactoring")
+            self.assertEqual(res_div_compound["resolved"], [])
+            self.assertIn("divergent leaf configurations", res_div_compound["error"])
+            self.assertIn("feature", res_div_compound["error"])
+            self.assertIn("refactoring", res_div_compound["error"])
+
+            res_all_div = setup_runtime.resolve_role_models(
+                surface="invoke_subagent",
+                config_path=str(divergent_cfg),
+            )
+            self.assertTrue(res_all_div["ok"], res_all_div.get("error"))
+            self.assertEqual(res_all_div["resolved"]["feature"], ["pro"])
+            self.assertEqual(res_all_div["resolved"]["refactoring"], ["flash"])
+            self.assertNotIn("feature, refactoring", res_all_div["resolved"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
