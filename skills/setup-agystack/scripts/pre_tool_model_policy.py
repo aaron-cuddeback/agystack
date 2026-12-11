@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -65,11 +66,14 @@ def evaluate_model_policy(payload: dict) -> dict:
                 ),
             }
 
-    if len(subagents) >= 2 and not _is_truthy(os.environ.get("AGYSTACK_ALLOW_INHERIT_FALLBACK")):
-        if any(str(entry.get("TypeName") or "").strip().lower() == "browser" for entry in subagents):
-            return {}
-        panel_role = _detect_panel_role(subagents)
-        if panel_role is not None:
+    non_browser = [
+        entry
+        for entry in subagents
+        if str(entry.get("TypeName") or "").strip().lower() != "browser"
+    ]
+    if non_browser and not _is_truthy(os.environ.get("AGYSTACK_ALLOW_INHERIT_FALLBACK")):
+        panel_role = _detect_panel_role(non_browser)
+        if panel_role is not None and (panel_role == "arena cross-judge pool" or len(non_browser) >= 2):
             config_path = os.environ.get("AGYSTACK_MODELS_PATH") or None
             resolved_info = setup_runtime.resolve_role_models(
                 role=panel_role,
@@ -78,9 +82,39 @@ def evaluate_model_policy(payload: dict) -> dict:
             )
             if resolved_info.get("ok"):
                 expected_list = resolved_info.get("resolved", [])
-                if len(expected_list) == len(subagents) and "inherit" not in expected_list:
-                    actual_models = [entry.get("Model") or "inherit" for entry in subagents]
-                    if "inherit" in actual_models:
+                actual_models = [entry.get("Model") or "inherit" for entry in non_browser]
+                if panel_role == "arena cross-judge pool" and len(non_browser) == 1:
+                    actual_model = actual_models[0]
+                    role_text = str(non_browser[0].get("Role") or "").strip().lower()
+                    allow_single_inherit = "inherit" in expected_list or any(
+                        tok in role_text for tok in ("429", "fallback", "single-tier")
+                    )
+                    if actual_model not in set(expected_list) and not (
+                        actual_model == "inherit" and allow_single_inherit
+                    ):
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"Panel Model mismatch for {panel_role!r}: active agystack-models.md "
+                                f"resolves to {expected_list}, got {actual_model!r}. Pick one of "
+                                f"{expected_list} or set AGYSTACK_ALLOW_INHERIT_FALLBACK=1 on HTTP 429 / "
+                                "single-tier fallback."
+                            ),
+                        }
+                elif len(non_browser) >= 2:
+                    if len(non_browser) != len(expected_list):
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"Panel size mismatch for {panel_role!r}: active agystack-models.md "
+                                f"configures {len(expected_list)} slots {expected_list}, got "
+                                f"{len(non_browser)} ({actual_models}). Set AGYSTACK_ALLOW_INHERIT_FALLBACK=1 "
+                                "if overriding panel size."
+                            ),
+                        }
+                    if Counter(actual_models) != Counter(expected_list) and not all(
+                        m == "inherit" for m in actual_models
+                    ):
                         return {
                             "decision": "deny",
                             "reason": (
@@ -89,6 +123,15 @@ def evaluate_model_policy(payload: dict) -> dict:
                                 "or set AGYSTACK_ALLOW_INHERIT_FALLBACK=1 on HTTP 429 / single-tier fallback."
                             ),
                         }
+            else:
+                if resolved_info.get("path") is not None or config_path is not None:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Invalid agystack-models.md configuration while validating {panel_role!r}: "
+                            f"{resolved_info.get('error') or 'unknown error'}"
+                        ),
+                    }
 
     return {}
 

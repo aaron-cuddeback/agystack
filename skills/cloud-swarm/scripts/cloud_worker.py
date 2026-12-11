@@ -738,21 +738,19 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
         or os.environ.get("DEFAULT_MODEL", "").strip()
     )
     stripped_default = _strip_effort_suffix(raw_default)
-    if not stripped_default or stripped_default.lower().replace("_", "-") in (
+    inherit_tokens = {
         "inherit",
         "auto",
         "inherit-parent",
+        "inherit_parent",
         "orchestrator",
         "gemini-pro-orchestrator",
         "gemini-pro-orchestrator-g1-pro",
         "gemini-pro-orchestrator-neon",
         "gemini-pro-orchestrator-carbon",
-    ):
-        default_model = "gemini-3.8-flash"
-    else:
-        default_model = stripped_default
-
-    alias_map = {
+        "",
+    }
+    concrete_aliases = {
         "neon": "gemini-4-neon",
         "gemini-neon": "gemini-4-neon",
         "gemini-4-neon": "gemini-4-neon",
@@ -779,18 +777,22 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
         "deepseek-v4.1-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-v4.1-flash-maas@001": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
-        "auto": default_model,
-        "inherit": default_model,
-        "inherit-parent": default_model,
-        "inherit_parent": default_model,
-        "orchestrator": default_model,
-        "gemini-pro-orchestrator": default_model,
-        "gemini-pro-orchestrator-g1-pro": default_model,
-        "gemini-pro-orchestrator-neon": default_model,
-        "gemini-pro-orchestrator-carbon": default_model,
-        "": default_model,
     }
-    alias_map.update(PARTNER_MODEL_ALIASES)
+    concrete_aliases.update(PARTNER_MODEL_ALIASES)
+
+    norm_default = stripped_default.lower()
+    if norm_default.replace("_", "-") in inherit_tokens:
+        default_model = "gemini-3.8-flash"
+    elif norm_default in concrete_aliases:
+        default_model = concrete_aliases[norm_default]
+    elif norm_default.replace("_", "-") in concrete_aliases:
+        default_model = concrete_aliases[norm_default.replace("_", "-")]
+    else:
+        default_model = stripped_default
+
+    alias_map = dict(concrete_aliases)
+    for tok in inherit_tokens:
+        alias_map[tok] = default_model
 
     stripped_candidate = _strip_effort_suffix(candidate)
     norm = stripped_candidate.lower()

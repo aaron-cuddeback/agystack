@@ -1248,7 +1248,10 @@ def run_preflight(
             raise RuntimeError(str(exc)) from exc
         use_vertex = False
     elif _is_vertex_only_model(model) or any(
-        isinstance(task, dict) and _is_vertex_only_model(task.get("model"))
+        isinstance(task, dict)
+        and isinstance(task.get("model"), str)
+        and task["model"].strip()
+        and _is_vertex_only_model(resolve_swarm_model(cli_model=task["model"].strip(), parent_model=model))
         for task in tasks
     ):
         use_vertex = True
@@ -1444,11 +1447,13 @@ def _import_setup_runtime() -> Any:
 
 def _resolve_configured_swarm_model(agystack_models_path: Optional[Path] = None) -> Optional[str]:
     setup_rt = _import_setup_runtime()
-    explicit_path = (
-        str(agystack_models_path)
-        if agystack_models_path and Path(agystack_models_path).is_file()
-        else None
-    )
+    if agystack_models_path is not None:
+        models_path = Path(agystack_models_path).expanduser()
+        if not models_path.is_file():
+            raise ValueError(f"Model configuration file not found: {agystack_models_path}")
+        explicit_path: Optional[str] = str(models_path)
+    else:
+        explicit_path = None
     parsed = setup_rt.parse_model_config(config_path=explicit_path)
     if parsed.get("installed") and not parsed.get("ok") and parsed.get("invalid_entries"):
         raise ValueError(parsed.get("error") or "Invalid model configuration in agystack-models.md")
@@ -1456,6 +1461,10 @@ def _resolve_configured_swarm_model(agystack_models_path: Optional[Path] = None)
     for role_key, models in roles.items():
         if "swarm worker" in role_key.lower() and models:
             return models[0]
+    if parsed.get("installed") and not parsed.get("invalid_entries"):
+        default_swarm = setup_rt.MODEL_PRESETS.get("universal", {}).get("swarm workers")
+        if default_swarm:
+            return default_swarm[0]
     return None
 
 
@@ -1915,7 +1924,13 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         except ValueError as exc:
             parser.error(str(exc))
     else:
-        if any(isinstance(task, dict) and _is_vertex_only_model(task.get("model")) for task in tasks_list):
+        if any(
+            isinstance(task, dict)
+            and isinstance(task.get("model"), str)
+            and task["model"].strip()
+            and _is_vertex_only_model(resolve_swarm_model(cli_model=task["model"].strip(), parent_model=model))
+            for task in tasks_list
+        ):
             use_vertex = True
         if not explicit_vertex_loc and tasks_list:
             vertex_location = _resolve_manifest_vertex_location(

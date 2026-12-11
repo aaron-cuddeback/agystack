@@ -3643,6 +3643,71 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_claude_55_display_aliases_per_task_vertex_and_models_path_hardening(self):
+        from worker.partner_engine import PARTNER_MODEL_ALIASES, is_partner_model
+
+        for disp, target in (
+            ("Claude Opus 5.5 (thinking)", "claude-3-opus@20240229"),
+            ("Claude Opus 5.5", "claude-3-opus@20240229"),
+            ("Claude Sonnet 5.5 (thinking)", "claude-3-5-sonnet-v2@20241022"),
+            ("Claude Sonnet 5.5", "claude-3-5-sonnet-v2@20241022"),
+        ):
+            self.assertEqual(PARTNER_MODEL_ALIASES.get(disp.lower()), target)
+            self.assertTrue(is_partner_model(disp))
+            self.assertEqual(resolve_worker_model(disp), target)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ws = Path(tmp_dir).resolve()
+            missing_cfg = ws / "does_not_exist.md"
+            with self.assertRaises(ValueError) as ctx_missing:
+                resolve_swarm_model(agystack_models_path=missing_cfg)
+            self.assertIn("Model configuration file not found", str(ctx_missing.exception))
+
+            partial_cfg = ws / "partial.md"
+            partial_cfg.write_text("feature, refactoring: gemini-4-neon-high\n", encoding="utf-8")
+            self.assertEqual(
+                resolve_swarm_model(agystack_models_path=partial_cfg, parent_model="gemini-4-neon"),
+                "gemini-3.8-flash",
+            )
+
+            manifest_path = ws / "manifest_opus.json"
+            manifest_path.write_text(
+                json.dumps([{"type": "agent", "brief": "hard", "model": "Claude Opus 5.5 (thinking)"}]),
+                encoding="utf-8",
+            )
+            dispatch_script = (
+                Path(__file__).resolve().parent.parent
+                / "skills"
+                / "cloud-swarm"
+                / "scripts"
+                / "cloud_dispatch.py"
+            )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(dispatch_script),
+                    "--dry-run",
+                    "--model",
+                    "gemini-3.8-flash",
+                    "--region",
+                    "us-central1",
+                    "--project",
+                    "test-proj",
+                    "--manifest",
+                    str(manifest_path),
+                    "--repo",
+                    "https://github.com/test/repo.git",
+                ],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                check=True,
+                env=dict(os.environ, GH_TOKEN="test_tok", GEMINI_API_KEY="AIzaPaidKey"),
+            )
+            env_vars = json.loads(res.stdout)["env_vars"]
+            self.assertEqual(env_vars.get("USE_VERTEX_AI"), "1")
+            self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "us-central1")
+
 
 if __name__ == "__main__":
     unittest.main()
