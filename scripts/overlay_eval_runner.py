@@ -61,7 +61,7 @@ _TSV_MODEL_HINT_RE = re.compile(
     rf")",
     re.IGNORECASE,
 )
-_AGENT_ID_TOKEN_RE = re.compile(r"\b(?:[0-9a-f]{16,64}|(?:agent|sub|conv|task)[-_a-z0-9]{2,})\b", re.IGNORECASE)
+_AGENT_ID_TOKEN_RE = re.compile(r"\b(?:[0-9a-f]{16,64}|(?:agent|sub|conv|task)[-_][a-z0-9][-_a-z0-9]*)\b", re.IGNORECASE)
 
 
 def _extract_tsv_model_hint(text: str) -> str | None:
@@ -1009,14 +1009,14 @@ class SubagentTraceRecorder:
             "after_tool_call": after_tool_call,
         }
 
-    def ingest_brain_dir(self, brain_dir: Path | str) -> list[ToolTraceEvent]:
+    def ingest_brain_dir(self, brain_dir: Path | str, *, default_model: str = "") -> list[ToolTraceEvent]:
         """Ingest session or devbox logs from brain_dir into this recorder's trace_path."""
         events = ingest_brain_dir(
             brain_dir,
             run_id=self.run_id,
             arm_label=self.arm_label,
             trial_id=self.trial_id,
-            default_model=self.expected_model,
+            default_model=default_model,
             root_agent_id=self.root_agent_id,
             root_role=self.root_role,
         )
@@ -1040,50 +1040,61 @@ def _find_transcript_file(brain_path: Path) -> Path | None:
 
 _CONV_URL_RE = re.compile(r"conversation://([a-zA-Z0-9_-]+)")
 _CONV_KEY_TEXT_RE = re.compile(
-    r"\b(?:conversationId|conversation_id|subagent_id|child_id)\s*[:=]\s*[\"']?([a-zA-Z0-9_-]+)"
+    r"\b(?:conversationId|conversation_id|subagent_id|child_id)[\"']?\s*[:=]\s*[\"']?([a-zA-Z0-9_-]+)"
 )
+_CHILD_ID_CONTAINER_KEYS = ("subagents", "Subagents", "created", "output", "result", "content", "response", "data", "items")
 
 
 def _extract_child_conversation_ids(payload: Any) -> list[str]:
     found: list[str] = []
-    seen: set[str] = set()
+    fallback_urls: list[str] = []
 
-    def _add(val: Any) -> None:
-        if isinstance(val, str):
-            cleaned = val.strip()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                found.append(cleaned)
+    def _add(val: Any, target: list[str] = found) -> bool:
+        if isinstance(val, str) and (cleaned := val.strip()):
+            if cleaned not in target:
+                target.append(cleaned)
+            return True
+        return False
 
     def _walk(obj: Any) -> None:
         if isinstance(obj, Mapping):
+            has_direct = False
             for key in ("conversationId", "conversation_id", "subagent_id", "child_id"):
-                if key in obj:
-                    _add(obj[key])
+                if key in obj and _add(obj[key]):
+                    has_direct = True
             for list_key in ("conversationIds", "conversation_ids", "subagent_ids", "child_ids"):
                 raw_list = obj.get(list_key)
                 if isinstance(raw_list, (list, tuple)):
                     for item in raw_list:
-                        _add(item)
-            for val in obj.values():
-                _walk(val)
+                        if _add(item):
+                            has_direct = True
+            for key in _CHILD_ID_CONTAINER_KEYS:
+                if key in obj and not (has_direct and isinstance(obj[key], str)):
+                    _walk(obj[key])
         elif isinstance(obj, (list, tuple)):
             for item in obj:
                 _walk(item)
         elif isinstance(obj, str):
-            stripped = obj.strip()
-            if stripped.startswith("{") or stripped.startswith("["):
+            stripped, decoder, idx, non_json = obj.strip(), json.JSONDecoder(), 0, []
+            for m in re.finditer(r"[\[{]", stripped):
+                if m.start() < idx:
+                    continue
                 try:
-                    _walk(json.loads(stripped))
-                    return
+                    parsed, end = decoder.raw_decode(stripped, m.start())
                 except json.JSONDecodeError:
-                    pass
-            for pattern in (_CONV_URL_RE, _CONV_KEY_TEXT_RE):
-                for match in pattern.finditer(stripped):
-                    _add(match.group(1))
+                    continue
+                non_json.append(stripped[idx : m.start()])
+                idx = end
+                _walk(parsed)
+            tail = "".join([*non_json, stripped[idx:]])
+            for match in _CONV_KEY_TEXT_RE.finditer(tail):
+                _add(match.group(1))
+            if not found:
+                for match in _CONV_URL_RE.finditer(tail):
+                    _add(match.group(1), fallback_urls)
 
     _walk(payload)
-    return found
+    return found or fallback_urls
 
 
 def _extract_result_payload(record: Mapping[str, Any]) -> Any:
@@ -1840,6 +1851,10 @@ def ingest_brain_dir(
                                     cfg_val=raw_cfg,
                                     res_val=raw_res,
                                 )
+                            if (raw_res and not _is_inherit_model(raw_res)) or (
+                                not raw_res and raw_cfg and not _is_inherit_model(raw_cfg)
+                            ):
+                                agent_resolved_models[ev_agent_id] = ev_res
                             success = payload.get("success", True)
                             dur_ms = payload.get("duration_ms")
                             if dur_ms is None and payload.get("duration_s") is not None:
@@ -2523,6 +2538,10 @@ class OverlayEvalRunner:
                             raw_cfg=raw_cfg,
                             raw_res=raw_res,
                         )
+                    if (raw_res and not _is_inherit_model(raw_res)) or (
+                        not raw_res and raw_cfg and not _is_inherit_model(raw_cfg)
+                    ):
+                        agent_resolved_models[ev_agent_id] = ev_res
 
                     dur_ms = payload.get("duration_ms")
                     if dur_ms is None and payload.get("duration_s") is not None:
