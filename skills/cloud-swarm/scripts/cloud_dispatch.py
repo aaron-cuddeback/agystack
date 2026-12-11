@@ -57,6 +57,7 @@ DEEPSEEK_CANONICAL_ALIASES = {
     "deepseek-4.1",
     "deepseek-v4.1",
     "deepseek-4.1-flash",
+    "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-maas",
     "deepseek-v4.1-flash-maas@001",
 }

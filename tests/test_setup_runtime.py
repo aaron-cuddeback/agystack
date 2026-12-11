@@ -1559,6 +1559,22 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
                 "pro",
             )
 
+    def test_deepseek_publisher_ids_normalize_across_surfaces(self):
+        for token in (
+            "deepseek-v4.1-flash-maas@001",
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+        ):
+            with self.subTest(token=token):
+                self.assertTrue(setup_runtime.is_valid_model_token(token))
+                self.assertEqual(
+                    setup_runtime.normalize_model_for_surface(token, "cloud_swarm")["resolved"],
+                    token,
+                )
+                self.assertEqual(
+                    setup_runtime.normalize_model_for_surface(token, "invoke_subagent")["resolved"],
+                    "flash",
+                )
+
     def test_parse_model_config_rejects_invalid_tokens_unknown_roles_and_empty_lists(self):
         cases = [
             ("swarm workers: gemini-99-bogus\n", "gemini-99-bogus"),

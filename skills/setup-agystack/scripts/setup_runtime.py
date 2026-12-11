@@ -148,8 +148,6 @@ _CANONICAL_BASE_MODELS = {
     "deepseek-4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-maas": "deepseek-v4.1-flash",
-    "deepseek-v4.1-flash-maas@001": "deepseek-v4.1-flash",
-    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas": "deepseek-v4.1-flash",
     "claude opus 5.5 (thinking)": "claude-3-opus@20240229",
     "claude opus 5.5": "claude-3-opus@20240229",
     "claude sonnet 5.5 (thinking)": "claude-3-5-sonnet-v2@20241022",
@@ -350,6 +348,7 @@ _CLOUD_SWARM_LEGACY_AND_TIER3_MODELS = frozenset({
     "gemini-2.0-flash",
     "deepseek-r1-maas",
     "deepseek-v4.1-flash-maas@001",
+    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "fable",
     "fable-5-1",
     "fable-5.1",
@@ -415,7 +414,10 @@ def normalize_model_for_surface(
             or base_token.startswith(("claude-opus", "claude-sonnet", "claude-3"))
         ):
             resolved = "pro"
-        elif base_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "deepseek-v4.1-flash"):
+        elif (
+            base_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "deepseek-v4.1-flash")
+            or "deepseek" in base_token
+        ):
             resolved = "flash"
         elif base_model == "gemini-3.1-flash-lite":
             resolved = "flash_lite"

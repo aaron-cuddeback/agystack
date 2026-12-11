@@ -3577,6 +3577,72 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
 
             self.assertIn("Winning Candidate #1", out.getvalue())
 
+    def test_deepseek_publisher_ids_preserved_and_canonical_override(self):
+        self.assertEqual(
+            resolve_swarm_model(cli_model="deepseek-v4.1-flash-maas@001"),
+            "deepseek-v4.1-flash-maas@001",
+        )
+        self.assertEqual(
+            resolve_swarm_model(cli_model="publishers/deepseek-ai/models/deepseek-v4.1-flash-maas"),
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+        )
+        self.assertIn("deepseek-v4.1-flash", cloud_dispatch.DEEPSEEK_CANONICAL_ALIASES)
+        self.assertEqual(
+            cloud_worker.resolve_worker_model("deepseek-v4.1-flash"),
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("cloud_dispatch.run_preflight"):
+            ws = Path(tmp_dir).resolve()
+            manifest_path = ws / "manifest.json"
+            manifest_path.write_text(
+                json.dumps([{"type": "agent", "brief": "deepseek override test"}]),
+                encoding="utf-8",
+            )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                for cli_model in (
+                    "deepseek",
+                    "deepseek-v4.1-flash-maas@001",
+                    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+                ):
+                    with self.subTest(cli_model=cli_model):
+                        out = io.StringIO()
+                        with patch.dict(
+                            os.environ,
+                            {"HOME": str(ws), "GH_TOKEN": "test_tok"},
+                            clear=False,
+                        ), patch(
+                            "sys.argv",
+                            [
+                                "cloud_dispatch.py",
+                                "--manifest",
+                                str(manifest_path),
+                                "--model",
+                                cli_model,
+                                "--project",
+                                "test-proj",
+                                "--gcs-bucket",
+                                "test-bkt",
+                                "--repo",
+                                "https://github.com/test/repo.git",
+                                "--dry-run",
+                            ],
+                        ), patch("sys.stdout", out):
+                            cloud_dispatch.main()
+                        env_vars = json.loads(out.getvalue())["env_vars"]
+                        self.assertEqual(
+                            env_vars.get("MODEL_OVERRIDE"),
+                            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+                        )
+                        self.assertEqual(
+                            env_vars.get("DEFAULT_SWARM_MODEL"),
+                            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+                        )
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()
