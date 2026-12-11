@@ -995,26 +995,29 @@ def _load_setup_runtime(repo_root: Path, target_ref: str | None = None) -> Any:
         sr_bytes = _read_target_bytes(
             repo_root, "skills/setup-agystack/scripts/setup_runtime.py", target_ref
         )
-        if sr_bytes is not None:
-            source_label = f"{target_ref}:skills/setup-agystack/scripts/setup_runtime.py"
-            with tempfile.TemporaryDirectory(prefix="purity-setup-runtime-") as tmp_dir:
-                tmp_path = Path(tmp_dir) / "setup_runtime.py"
-                tmp_path.write_bytes(sr_bytes)
-                spec = importlib.util.spec_from_file_location(
-                    "_purity_target_setup_runtime", tmp_path
+        if sr_bytes is None:
+            raise RuntimeError(
+                f"Missing skills/setup-agystack/scripts/setup_runtime.py at --target-ref {target_ref!r}"
+            )
+        source_label = f"{target_ref}:skills/setup-agystack/scripts/setup_runtime.py"
+        with tempfile.TemporaryDirectory(prefix="purity-setup-runtime-") as tmp_dir:
+            tmp_path = Path(tmp_dir) / "setup_runtime.py"
+            tmp_path.write_bytes(sr_bytes)
+            spec = importlib.util.spec_from_file_location(
+                "_purity_target_setup_runtime", tmp_path
+            )
+            if spec is None or spec.loader is None:
+                raise RuntimeError(
+                    f"Unable to load setup_runtime from {source_label}"
                 )
-                if spec is None or spec.loader is None:
-                    raise RuntimeError(
-                        f"Unable to load setup_runtime from {source_label}"
-                    )
-                module = importlib.util.module_from_spec(spec)
-                try:
-                    spec.loader.exec_module(module)
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Unable to load setup_runtime from {source_label}: {exc}"
-                    ) from exc
-                return _validate_loaded_setup_runtime(module, source_label)
+            module = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(module)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Unable to load setup_runtime from {source_label}: {exc}"
+                ) from exc
+            return _validate_loaded_setup_runtime(module, source_label)
 
     candidate = repo_root / "skills" / "setup-agystack" / "scripts" / "setup_runtime.py"
     if not candidate.is_file():

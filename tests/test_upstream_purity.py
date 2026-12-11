@@ -841,6 +841,12 @@ def test_check_model_and_overlay_purity_target_ref_reads_committed_blobs_and_rej
     tmp_path: Path,
 ) -> None:
     repo, _, _ = _build_synthetic_repo(tmp_path)
+    setup_runtime_rel = "skills/setup-agystack/scripts/setup_runtime.py"
+    _commit_files(
+        repo,
+        {setup_runtime_rel: (REPO_ROOT / setup_runtime_rel).read_text(encoding="utf-8")},
+        "test: include setup_runtime.py in target_ref fixture",
+    )
     clean_sha = _git(repo, "rev-parse", "HEAD")
 
     for bad_ref in (
@@ -920,3 +926,40 @@ def test_check_model_and_overlay_purity_target_ref_loads_committed_setup_runtime
     assert head_res.status == CheckStatus.PASS, head_res.violations
     cli_proc = _run_purity("--repo", str(repo), "--target-ref", "HEAD", "--json")
     assert cli_proc.returncode == 0, f"{cli_proc.stdout}\n{cli_proc.stderr}"
+
+
+def test_check_model_and_overlay_purity_target_ref_fails_when_setup_runtime_missing_in_ref(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    setup_runtime_rel = "skills/setup-agystack/scripts/setup_runtime.py"
+    clean_setup_runtime = (REPO_ROOT / setup_runtime_rel).read_text(encoding="utf-8")
+
+    # Case 1: setup_runtime.py is absent from HEAD even if an uncommitted copy exists in working tree.
+    uncommitted_path = repo / setup_runtime_rel
+    uncommitted_path.parent.mkdir(parents=True, exist_ok=True)
+    uncommitted_path.write_text(clean_setup_runtime, encoding="utf-8")
+
+    absent_res = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
+    assert absent_res.status == CheckStatus.FAIL
+    assert "Missing skills/setup-agystack/scripts/setup_runtime.py" in "\n".join(
+        absent_res.violations
+    )
+    assert _run_purity("--repo", str(repo), "--target-ref", "HEAD", "--json").returncode != 0
+
+    # Case 2: setup_runtime.py was committed and then deleted from HEAD while working tree still has it.
+    _commit_files(
+        repo,
+        {setup_runtime_rel: clean_setup_runtime},
+        "test: commit setup_runtime.py",
+    )
+    _git(repo, "rm", setup_runtime_rel)
+    _git(repo, "commit", "-m", "test: remove setup_runtime.py from HEAD")
+    uncommitted_path.parent.mkdir(parents=True, exist_ok=True)
+    uncommitted_path.write_text(clean_setup_runtime, encoding="utf-8")
+
+    deleted_res = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
+    assert deleted_res.status == CheckStatus.FAIL
+    assert "Missing skills/setup-agystack/scripts/setup_runtime.py" in "\n".join(
+        deleted_res.violations
+    )
