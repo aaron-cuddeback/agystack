@@ -889,3 +889,34 @@ def test_check_model_and_overlay_purity_target_ref_reads_committed_blobs_and_rej
     assert "docs/guide/01-setup.md:1" in bad_joined
     assert _run_purity("--repo", str(repo), "--target-ref", bad_sha, "--json").returncode != 0
 
+
+def test_check_model_and_overlay_purity_target_ref_loads_committed_setup_runtime(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    setup_runtime_rel = "skills/setup-agystack/scripts/setup_runtime.py"
+    clean_setup_runtime = (REPO_ROOT / setup_runtime_rel).read_text(encoding="utf-8")
+    _commit_files(
+        repo,
+        {setup_runtime_rel: clean_setup_runtime},
+        "test: commit setup_runtime.py matching agystack-models.md",
+    )
+
+    dirty_setup_runtime = clean_setup_runtime.replace(
+        '"swarm workers": ["flash"],',
+        '"swarm workers": ["pro"],',
+        1,
+    )
+    assert dirty_setup_runtime != clean_setup_runtime
+    (repo / setup_runtime_rel).write_text(dirty_setup_runtime, encoding="utf-8")
+
+    # Working tree (target_ref=None) must fail against dirty setup_runtime.py.
+    wt_res = check_model_and_overlay_purity(repo_root=repo)
+    assert wt_res.status == CheckStatus.FAIL
+    assert "swarm workers" in "\n".join(wt_res.violations)
+
+    # Committed target_ref="HEAD" must load committed setup_runtime.py and pass.
+    head_res = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
+    assert head_res.status == CheckStatus.PASS, head_res.violations
+    cli_proc = _run_purity("--repo", str(repo), "--target-ref", "HEAD", "--json")
+    assert cli_proc.returncode == 0, f"{cli_proc.stdout}\n{cli_proc.stderr}"

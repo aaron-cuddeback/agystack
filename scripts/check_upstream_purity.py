@@ -976,7 +976,46 @@ def _extract_preset_block(skill_text: str, preset_num: int) -> str | None:
     return None
 
 
-def _load_setup_runtime(repo_root: Path) -> Any:
+def _validate_loaded_setup_runtime(module: Any, source_label: str) -> Any:
+    missing_attrs = [
+        attr
+        for attr in ("parse_model_config", "MODEL_PRESETS", "KNOWN_MODEL_ROLES")
+        if not hasattr(module, attr)
+    ]
+    if missing_attrs:
+        raise RuntimeError(
+            f"setup_runtime at {source_label} is missing required symbol(s): "
+            f"{', '.join(missing_attrs)}"
+        )
+    return module
+
+
+def _load_setup_runtime(repo_root: Path, target_ref: str | None = None) -> Any:
+    if target_ref is not None:
+        sr_bytes = _read_target_bytes(
+            repo_root, "skills/setup-agystack/scripts/setup_runtime.py", target_ref
+        )
+        if sr_bytes is not None:
+            source_label = f"{target_ref}:skills/setup-agystack/scripts/setup_runtime.py"
+            with tempfile.TemporaryDirectory(prefix="purity-setup-runtime-") as tmp_dir:
+                tmp_path = Path(tmp_dir) / "setup_runtime.py"
+                tmp_path.write_bytes(sr_bytes)
+                spec = importlib.util.spec_from_file_location(
+                    "_purity_target_setup_runtime", tmp_path
+                )
+                if spec is None or spec.loader is None:
+                    raise RuntimeError(
+                        f"Unable to load setup_runtime from {source_label}"
+                    )
+                module = importlib.util.module_from_spec(spec)
+                try:
+                    spec.loader.exec_module(module)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Unable to load setup_runtime from {source_label}: {exc}"
+                    ) from exc
+                return _validate_loaded_setup_runtime(module, source_label)
+
     candidate = repo_root / "skills" / "setup-agystack" / "scripts" / "setup_runtime.py"
     if not candidate.is_file():
         candidate = (
@@ -992,13 +1031,18 @@ def _load_setup_runtime(repo_root: Path) -> Any:
     existing = sys.modules.get("setup_runtime")
     if existing is not None and getattr(existing, "__file__", None):
         if Path(existing.__file__).resolve() == resolved:
-            return existing
+            return _validate_loaded_setup_runtime(existing, str(resolved))
     spec = importlib.util.spec_from_file_location("_purity_setup_runtime", resolved)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load setup_runtime from {resolved}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to load setup_runtime from {resolved}: {exc}"
+        ) from exc
+    return _validate_loaded_setup_runtime(module, str(resolved))
 
 
 def _validate_models_block(
@@ -1040,7 +1084,12 @@ def _validate_models_block(
         violations.append(f"{label}: {detail} (regenerate with: {remediation})")
         return violations
 
-    expected_preset = setup_runtime_mod.MODEL_PRESETS[preset_name]
+    expected_preset = setup_runtime_mod.MODEL_PRESETS.get(preset_name)
+    if expected_preset is None:
+        violations.append(
+            f"{label}: setup_runtime.MODEL_PRESETS missing preset {preset_name!r}"
+        )
+        return violations
     roles = parsed.get("roles", {})
     for role in setup_runtime_mod.KNOWN_MODEL_ROLES:
         expected = expected_preset[role]
@@ -1082,7 +1131,7 @@ def check_model_and_overlay_purity(
             )
 
     try:
-        setup_runtime_mod = _load_setup_runtime(repo_root)
+        setup_runtime_mod = _load_setup_runtime(repo_root, target_ref=target_ref)
         docs = _iter_layer2_markdown_docs(repo_root, target_ref)
     except RuntimeError as exc:
         return CheckResult(
