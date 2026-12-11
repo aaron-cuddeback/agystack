@@ -148,6 +148,7 @@ PARTNER_MODEL_ALIASES = {
     "deepseek-4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "deepseek-v4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "deepseek-4.1-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-v4.1-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "deepseek-v4.1-flash-maas@001": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
     "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",

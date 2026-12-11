@@ -28,6 +28,20 @@
       }
     ]
   },
+  "agystack-model-policy": {
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/plugins/agystack/skills/setup-agystack/scripts/pre_tool_model_policy.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
   "agystack-formatter": {
     "PostToolUse": [
       {

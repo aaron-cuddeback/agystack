@@ -938,6 +938,65 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         finally:
             f_path.unlink(missing_ok=True)
 
+    def test_resolve_swarm_model_rejects_invalid_agystack_models_entries(self):
+        for content in (
+            "swarm workers: gemini-99-bogus\n",
+            "swarm workers:\n",
+        ):
+            with self.subTest(content=content.strip()):
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+                    f.write(content)
+                    bad_file = Path(f.name)
+                try:
+                    with self.assertRaises(ValueError) as ctx:
+                        resolve_swarm_model(runtime_model="inherit", agystack_models_path=bad_file)
+                    self.assertIn("Invalid model configuration", str(ctx.exception))
+                finally:
+                    bad_file.unlink(missing_ok=True)
+
+    def test_resolve_swarm_model_comment_only_agystack_models_falls_back(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+            f.write("# empty\n")
+            comment_file = Path(f.name)
+        try:
+            env_clean = {k: v for k, v in os.environ.items() if k not in ("ANTIGRAVITY_MODEL", "ACTIVE_PARENT_MODEL", "GEMINI_MODEL")}
+            with patch.dict(os.environ, env_clean, clear=True):
+                resolved = resolve_swarm_model(runtime_model="inherit", agystack_models_path=comment_file)
+                self.assertEqual(resolved, "gemini-3.8-flash")
+        finally:
+            comment_file.unlink(missing_ok=True)
+
+    def test_resolve_swarm_model_accepts_legacy_cloud_swarm_models_in_config(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+            f.write("swarm workers: gemini-2.5-flash\n")
+            cfg_file = Path(f.name)
+        try:
+            resolved = resolve_swarm_model(runtime_model="inherit", agystack_models_path=cfg_file)
+            self.assertEqual(resolved, "gemini-2.5-flash")
+        finally:
+            cfg_file.unlink(missing_ok=True)
+
+    def test_cloud_dispatch_main_exits_cleanly_on_invalid_agystack_models(self):
+        import cloud_dispatch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ws = Path(tmp_dir)
+            bad_cfg = ws / "agystack-models.md"
+            bad_cfg.write_text("swarm workers: gemini-99-bogus\n", encoding="utf-8")
+            stderr_buf = io.StringIO()
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                with patch.dict(os.environ, {"HOME": str(ws)}, clear=False), patch(
+                    "sys.argv", ["cloud_dispatch.py", "--dry-run"]
+                ), patch("sys.stderr", stderr_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        cloud_dispatch.main()
+                    self.assertEqual(cm.exception.code, 1)
+            finally:
+                os.chdir(old_cwd)
+            self.assertIn("Error: Invalid model configuration", stderr_buf.getvalue())
+
     def test_worker_resolve_model_per_task_and_alias(self):
         # 1. Per-task override in task_item takes highest precedence
         task_with_model = {"type": "agent", "model": "gemini-3.1-pro"}
@@ -3449,6 +3508,140 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         env_vars = json.loads(res.stdout)["env_vars"]
         self.assertEqual(env_vars.get("VERTEXAI_LOCATION"), "us-central1")
         self.assertNotIn("VERTEXAI_LOCATION_EXPLICIT", env_vars)
+
+
+class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
+    def test_resolve_swarm_model_uses_setup_runtime_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp_home:
+            home_path = Path(tmp_home).resolve()
+            ws = home_path / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+            global_cfg = home_path / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+            global_cfg.parent.mkdir(parents=True, exist_ok=True)
+            global_cfg.write_text("swarm workers: gemini-4-hydrogen-medium\n", encoding="utf-8")
+
+            ws_cfg = ws / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ws_cfg.write_text("swarm workers: gemini-4-neon-high\n", encoding="utf-8")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                with patch.dict(os.environ, {"HOME": str(home_path)}, clear=False):
+                    self.assertEqual(resolve_swarm_model(), "gemini-4-neon")
+                    ws_cfg.unlink()
+                    self.assertEqual(resolve_swarm_model(), "gemini-4-hydrogen")
+            finally:
+                os.chdir(old_cwd)
+
+    def test_harvest_session_succeeds_with_invalid_agystack_models_config(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir).resolve()
+            ws = root / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+            ws_cfg = ws / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ws_cfg.write_text("swarm workers: gemini-99-bogus\n", encoding="utf-8")
+
+            storage_dir = root / "storage"
+            session_id = "sess-invalid-cfg-harvest"
+            bucket = "test-bkt"
+            task_dir = storage_dir / bucket / f"swarms/{session_id}" / "task-0"
+            task_dir.mkdir(parents=True, exist_ok=True)
+            (task_dir / "status.json").write_text(json.dumps({"task_index": 0, "status": "PASS"}), encoding="utf-8")
+            (task_dir / "patch.diff").write_text("--- a/f\n+++ b/f\n+ok\n", encoding="utf-8")
+
+            old_cwd = Path.cwd()
+            out = io.StringIO()
+            try:
+                os.chdir(ws)
+                with patch.dict(
+                    os.environ,
+                    {"HOME": str(root), "STORAGE_MESSENGER_LOCAL_DIR": str(storage_dir)},
+                    clear=False,
+                ), patch(
+                    "sys.argv",
+                    [
+                        "cloud_dispatch.py",
+                        "--harvest-session",
+                        session_id,
+                        "--tasks",
+                        "1",
+                        "--gcs-bucket",
+                        bucket,
+                    ],
+                ), patch("sys.stdout", out):
+                    cloud_dispatch.main()
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertIn("Winning Candidate #1", out.getvalue())
+
+    def test_deepseek_publisher_ids_preserved_and_canonical_override(self):
+        self.assertEqual(
+            resolve_swarm_model(cli_model="deepseek-v4.1-flash-maas@001"),
+            "deepseek-v4.1-flash-maas@001",
+        )
+        self.assertEqual(
+            resolve_swarm_model(cli_model="publishers/deepseek-ai/models/deepseek-v4.1-flash-maas"),
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+        )
+        self.assertIn("deepseek-v4.1-flash", cloud_dispatch.DEEPSEEK_CANONICAL_ALIASES)
+        self.assertEqual(
+            cloud_worker.resolve_worker_model("deepseek-v4.1-flash"),
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir, patch("cloud_dispatch.run_preflight"):
+            ws = Path(tmp_dir).resolve()
+            manifest_path = ws / "manifest.json"
+            manifest_path.write_text(
+                json.dumps([{"type": "agent", "brief": "deepseek override test"}]),
+                encoding="utf-8",
+            )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                for cli_model in (
+                    "deepseek",
+                    "deepseek-v4.1-flash-maas@001",
+                    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+                ):
+                    with self.subTest(cli_model=cli_model):
+                        out = io.StringIO()
+                        with patch.dict(
+                            os.environ,
+                            {"HOME": str(ws), "GH_TOKEN": "test_tok"},
+                            clear=False,
+                        ), patch(
+                            "sys.argv",
+                            [
+                                "cloud_dispatch.py",
+                                "--manifest",
+                                str(manifest_path),
+                                "--model",
+                                cli_model,
+                                "--project",
+                                "test-proj",
+                                "--gcs-bucket",
+                                "test-bkt",
+                                "--repo",
+                                "https://github.com/test/repo.git",
+                                "--dry-run",
+                            ],
+                        ), patch("sys.stdout", out):
+                            cloud_dispatch.main()
+                        env_vars = json.loads(out.getvalue())["env_vars"]
+                        self.assertEqual(
+                            env_vars.get("MODEL_OVERRIDE"),
+                            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+                        )
+                        self.assertEqual(
+                            env_vars.get("DEFAULT_SWARM_MODEL"),
+                            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+                        )
+            finally:
+                os.chdir(old_cwd)
 
 
 if __name__ == "__main__":

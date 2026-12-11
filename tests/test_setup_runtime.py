@@ -1410,5 +1410,380 @@ class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
             self.assertEqual(Path(res["resolved_python"]).resolve(), direct_py3.resolve())
 
 
+class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
+    def test_known_roles_valid_keys_and_presets(self):
+        self.assertEqual(
+            setup_runtime.KNOWN_MODEL_ROLES,
+            (
+                "feature, refactoring",
+                "bug-fix",
+                "perf-issue",
+                "hillclimb",
+                "judgment and prose",
+                "hardest tasks",
+                "how explorer",
+                "why investigators",
+                "reflect tooling",
+                "reflect judgment, divergent, synthesizer",
+                "arena runners",
+                "arena cross-judge pool",
+                "swarm workers",
+                "interrogate reviewers",
+            ),
+        )
+        for alias in ("feature", "refactoring", "reflect judgment", "divergent", "synthesizer"):
+            self.assertIn(alias, setup_runtime.VALID_ROLE_KEYS)
+        for role in setup_runtime.KNOWN_MODEL_ROLES:
+            self.assertIn(role, setup_runtime.VALID_ROLE_KEYS)
+            self.assertIn(role, setup_runtime.MODEL_PRESETS["universal"])
+            self.assertIn(role, setup_runtime.MODEL_PRESETS["cascaded"])
+
+        self.assertEqual(setup_runtime.MODEL_PRESETS["universal"]["swarm workers"], ["flash"])
+        self.assertEqual(
+            setup_runtime.MODEL_PRESETS["universal"]["interrogate reviewers"],
+            ["inherit", "flash", "pro"],
+        )
+        self.assertEqual(
+            setup_runtime.MODEL_PRESETS["cascaded"]["hardest tasks"],
+            ["gemini-4-neon-xhigh"],
+        )
+        self.assertEqual(
+            setup_runtime.MODEL_PRESETS["cascaded"]["perf-issue"],
+            ["gemini-4-carbon-high"],
+        )
+        self.assertEqual(
+            setup_runtime.MODEL_PRESETS["cascaded"]["swarm workers"],
+            ["gemini-4-hydrogen-medium"],
+        )
+        self.assertEqual(
+            setup_runtime.MODEL_PRESETS["cascaded"]["interrogate reviewers"],
+            ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-medium"],
+        )
+
+    def test_is_valid_model_token(self):
+        for valid in (
+            "inherit",
+            "pro",
+            "flash",
+            "flash_lite",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-argon-high",
+            "gemini-3.8-flash-high",
+            "deepseek-v4.1-flash",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-3-7-sonnet@20250219",
+            "gpt-oss-120b",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-3.7-flash",
+            "glm-5-3-flash",
+            "deepseek-r1-maas",
+            "opus-5.5",
+            "sonnet-5.5",
+            "claude-5.5-opus",
+            "claude-5.5-sonnet",
+            "haiku-3.5",
+            "publishers/anthropic/models/claude-3-7-sonnet",
+            "publishers/anthropic/models/claude-5.5-opus",
+            "publishers/anthropic/models/claude-5.5-sonnet",
+            "publishers/anthropic/models/claude-3-5-haiku",
+            "publishers/fable/models/fable-5-1",
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+            "deepseek-v4.1-flash-maas@001",
+            "glm-5.3-flash",
+            "llama-3.3-70b-instruct",
+            "Claude Opus 5.5 (thinking)",
+            "Claude Sonnet 5.5 (thinking)",
+        ):
+            with self.subTest(valid=valid):
+                self.assertTrue(setup_runtime.is_valid_model_token(valid))
+
+        for invalid in (
+            "",
+            "   ",
+            "gemini-99-bogus",
+            "pro-ultra",
+            "bogus-high",
+            "inherit-high",
+            "flash-lite-high",
+            "deepseek-v4.1-flash-high",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(setup_runtime.is_valid_model_token(invalid))
+
+    def test_partner_aliases_parse_and_normalize_for_invoke_subagent(self):
+        with isolated_home() as tmp_home:
+            cfg = tmp_home / "partner-models.md"
+            cfg.write_text(
+                "\n".join([
+                    "feature, refactoring: opus-5.5",
+                    "bug-fix: sonnet-5.5",
+                    "perf-issue: claude-5.5-opus",
+                    "judgment and prose: claude-5.5-sonnet",
+                    "how explorer: haiku-3.5",
+                    "why investigators: claude-3-5-haiku@20241022",
+                    "swarm workers: opus-5.5",
+                    "interrogate reviewers: claude-5.5-opus, claude-5.5-sonnet, haiku-3.5",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            parsed = setup_runtime.parse_model_config(config_path=str(cfg))
+            self.assertTrue(parsed["ok"], parsed.get("error"))
+            self.assertEqual(parsed["invalid_entries"], [])
+
+            resolved = setup_runtime.resolve_role_models(
+                surface="invoke_subagent",
+                config_path=str(cfg),
+            )
+            self.assertTrue(resolved["ok"], resolved.get("error"))
+            self.assertEqual(resolved["resolved"]["feature, refactoring"], ["pro"])
+            self.assertEqual(resolved["resolved"]["bug-fix"], ["pro"])
+            self.assertEqual(resolved["resolved"]["perf-issue"], ["pro"])
+            self.assertEqual(resolved["resolved"]["judgment and prose"], ["pro"])
+            self.assertEqual(resolved["resolved"]["how explorer"], ["flash"])
+            self.assertEqual(resolved["resolved"]["why investigators"], ["flash"])
+            self.assertEqual(
+                resolved["resolved"]["interrogate reviewers"],
+                ["pro", "pro", "flash"],
+            )
+            self.assertEqual(
+                setup_runtime.normalize_model_for_surface("Claude Opus 5.5 (thinking)", "invoke_subagent")["resolved"],
+                "pro",
+            )
+            self.assertEqual(
+                setup_runtime.normalize_model_for_surface("Claude Sonnet 5.5 (thinking)", "invoke_subagent")["resolved"],
+                "pro",
+            )
+
+    def test_deepseek_publisher_ids_normalize_across_surfaces(self):
+        for token in (
+            "deepseek-v4.1-flash-maas@001",
+            "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+        ):
+            with self.subTest(token=token):
+                self.assertTrue(setup_runtime.is_valid_model_token(token))
+                self.assertEqual(
+                    setup_runtime.normalize_model_for_surface(token, "cloud_swarm")["resolved"],
+                    token,
+                )
+                self.assertEqual(
+                    setup_runtime.normalize_model_for_surface(token, "invoke_subagent")["resolved"],
+                    "flash",
+                )
+
+    def test_parse_model_config_rejects_invalid_tokens_unknown_roles_and_empty_lists(self):
+        cases = [
+            ("swarm workers: gemini-99-bogus\n", "gemini-99-bogus"),
+            ("swarm workers: bogus-high\n", "bogus-high"),
+            ("swarm workers: pro-ultra\n", "pro-ultra"),
+            ("bogus role: inherit\n", "bogus role"),
+            ("swarm workers:   \n", "swarm workers"),
+        ]
+        with isolated_home() as tmp_home:
+            for idx, (content, expected_detail) in enumerate(cases):
+                with self.subTest(content=content.strip()):
+                    bad_cfg = tmp_home / f"bad_{idx}.md"
+                    bad_cfg.write_text(content, encoding="utf-8")
+                    res = setup_runtime.parse_model_config(config_path=str(bad_cfg))
+                    self.assertTrue(res["installed"])
+                    self.assertFalse(res["ok"])
+                    self.assertTrue(res["invalid_entries"])
+                    self.assertIn(expected_detail, res["error"])
+                    self.assertIn("--preset universal", res["error"])
+                    self.assertIn("--preset cascaded", res["error"])
+
+            bad_global = tmp_home / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+            bad_global.parent.mkdir(parents=True, exist_ok=True)
+            bad_global.write_text("swarm workers: gemini-99-bogus\n", encoding="utf-8")
+            with patch("setup_runtime.check_dependencies", return_value={"bun": {"ok": True, "required": True}, "gh": {"ok": True, "required": True}}):
+                with patch("sys.argv", ["setup_runtime.py", "--doctor"]):
+                    with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                        with self.assertRaises(SystemExit) as cm:
+                            setup_runtime.main()
+                        self.assertEqual(cm.exception.code, 1)
+                        report = json.loads(mock_out.getvalue())
+                        self.assertEqual(report["status"], "ERROR")
+                        self.assertFalse(report["model_config"]["ok"])
+                        self.assertIn("gemini-99-bogus", report["model_config"]["error"])
+                        self.assertIn("--preset", report["model_config"]["error"])
+
+    def test_parse_model_config_precedence_workspace_beats_global_beats_bundled(self):
+        with isolated_home() as tmp_home:
+            ws = tmp_home / "workspace"
+            ws.mkdir(parents=True, exist_ok=True)
+
+            global_cfg = tmp_home / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+            global_cfg.parent.mkdir(parents=True, exist_ok=True)
+            global_cfg.write_text("swarm workers: pro\n", encoding="utf-8")
+
+            res_global = setup_runtime.parse_model_config(cwd=ws)
+            self.assertTrue(res_global["ok"])
+            self.assertEqual(Path(res_global["path"]).resolve(), global_cfg.resolve())
+            self.assertEqual(res_global["roles"]["swarm workers"], ["pro"])
+
+            ws_cfg = ws / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ws_cfg.write_text("swarm workers: gemini-4-neon-high\n", encoding="utf-8")
+
+            res_ws = setup_runtime.parse_model_config(cwd=ws)
+            self.assertTrue(res_ws["ok"])
+            self.assertEqual(Path(res_ws["path"]).resolve(), ws_cfg.resolve())
+            self.assertEqual(res_ws["roles"]["swarm workers"], ["gemini-4-neon-high"])
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                res_cwd = setup_runtime.parse_model_config()
+                self.assertEqual(Path(res_cwd["path"]).resolve(), ws_cfg.resolve())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_preset_write_roundtrip_and_resolve_models_cli(self):
+        with isolated_home() as tmp_home:
+            for preset in ("universal", "cascaded"):
+                out_file = tmp_home / f"{preset}.md"
+                with patch(
+                    "sys.argv",
+                    ["setup_runtime.py", "--preset", preset, "--models-output", str(out_file)],
+                ):
+                    with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                        with self.assertRaises(SystemExit) as cm:
+                            setup_runtime.main()
+                        self.assertEqual(cm.exception.code, 0)
+                        written = json.loads(mock_out.getvalue())
+                        self.assertTrue(written["ok"])
+                        self.assertEqual(written["preset"], preset)
+                        self.assertEqual(Path(written["path"]).resolve(), out_file.resolve())
+
+                parsed = setup_runtime.parse_model_config(config_path=str(out_file))
+                self.assertTrue(parsed["ok"], parsed.get("error"))
+                self.assertEqual(parsed["invalid_entries"], [])
+                for role, expected_models in setup_runtime.MODEL_PRESETS[preset].items():
+                    self.assertEqual(parsed["roles"][role], expected_models)
+
+                for surface in ("invoke_subagent", "cloud_swarm", "native_swarm"):
+                    with patch(
+                        "sys.argv",
+                        [
+                            "setup_runtime.py",
+                            "--resolve-models",
+                            "--surface",
+                            surface,
+                            "--models-config",
+                            str(out_file),
+                        ],
+                    ):
+                        with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                            with self.assertRaises(SystemExit) as cm:
+                                setup_runtime.main()
+                            self.assertEqual(cm.exception.code, 0)
+                            resolved = json.loads(mock_out.getvalue())
+                            self.assertTrue(resolved["ok"])
+                            self.assertEqual(set(resolved["resolved"]), set(setup_runtime.KNOWN_MODEL_ROLES))
+
+            cascaded_file = tmp_home / "cascaded.md"
+            self.assertEqual(
+                setup_runtime.resolve_role_models(
+                    role="interrogate reviewers",
+                    surface="invoke_subagent",
+                    config_path=str(cascaded_file),
+                )["resolved"],
+                ["pro", "pro", "flash"],
+            )
+            self.assertEqual(
+                setup_runtime.resolve_role_models(
+                    role="Feature",
+                    surface="invoke_subagent",
+                    config_path=str(cascaded_file),
+                )["resolved"],
+                ["pro"],
+            )
+            self.assertEqual(
+                setup_runtime.resolve_role_models(
+                    role="swarm workers",
+                    surface="cloud_swarm",
+                    config_path=str(cascaded_file),
+                )["resolved"],
+                ["gemini-4-hydrogen"],
+            )
+            self.assertEqual(
+                setup_runtime.resolve_role_models(
+                    role="hardest tasks",
+                    surface="native_swarm",
+                    config_path=str(cascaded_file),
+                )["resolved"],
+                ["gemini-4-neon-xhigh"],
+            )
+
+            unknown_res = setup_runtime.resolve_role_models(
+                role="nonexistent role",
+                config_path=str(cascaded_file),
+            )
+            self.assertFalse(unknown_res["ok"])
+            self.assertIn("swarm workers", unknown_res["error"])
+
+            with patch(
+                "sys.argv",
+                [
+                    "setup_runtime.py",
+                    "--resolve-models",
+                    "--role",
+                    "nonexistent role",
+                    "--models-config",
+                    str(cascaded_file),
+                ],
+            ):
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    with self.assertRaises(SystemExit) as cm:
+                        setup_runtime.main()
+                    self.assertEqual(cm.exception.code, 1)
+
+            default_written = setup_runtime.write_models_config("cascaded")
+            expected_default = tmp_home / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+            self.assertEqual(Path(default_written["path"]).resolve(), expected_default.resolve())
+            self.assertTrue(expected_default.is_file())
+
+            with self.assertRaises(ValueError):
+                setup_runtime.write_models_config("invalid-preset")
+
+    def test_check_model_policy_hook_contract_and_doctor(self):
+        res = setup_runtime.check_model_policy_hook_contract()
+        self.assertTrue(res["installed"])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["decision"], "deny")
+        self.assertIsNone(res["error"])
+
+        missing = setup_runtime.check_model_policy_hook_contract(
+            hook_path="/nonexistent/pre_tool_model_policy.py"
+        )
+        self.assertFalse(missing["installed"])
+        self.assertFalse(missing["ok"])
+
+        bad_proc = MagicMock(returncode=0, stdout=json.dumps({}), stderr="")
+        failed = setup_runtime.check_model_policy_hook_contract(
+            hook_path=REPO_ROOT / "skills" / "setup-agystack" / "scripts" / "pre_tool_model_policy.py",
+            run_cmd_fn=lambda *a, **kw: bad_proc,
+        )
+        self.assertFalse(failed["ok"])
+
+        with isolated_home():
+            with patch(
+                "setup_runtime.check_dependencies",
+                return_value={
+                    "bun": {"ok": True, "required": True},
+                    "gh": {"ok": True, "required": True},
+                },
+            ):
+                report, overall_ok = setup_runtime.run_doctor()
+                self.assertTrue(overall_ok)
+                self.assertTrue(report["platform"]["model_policy_hook"]["ok"])
+                self.assertTrue(report["model_policy_hook"]["ok"])
+                self.assertTrue(report["safety_hook"]["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

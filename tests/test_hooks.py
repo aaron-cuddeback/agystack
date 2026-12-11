@@ -972,6 +972,204 @@ class TestPreToolDelegationHook(unittest.TestCase):
             )
 
 
+MODEL_POLICY_HOOK_SCRIPT = (
+    REPO_ROOT / "skills" / "setup-agystack" / "scripts" / "pre_tool_model_policy.py"
+)
+
+
+def run_model_policy_hook(
+    stdin_data: str, env: dict | None = None, cwd: str | Path | None = None
+) -> subprocess.CompletedProcess:
+    run_env = os.environ.copy()
+    run_env.pop("AGYSTACK_ALLOW_INHERIT_FALLBACK", None)
+    run_env.pop("AGYSTACK_MODELS_PATH", None)
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        [sys.executable, str(MODEL_POLICY_HOOK_SCRIPT)],
+        input=stdin_data,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=run_env,
+        cwd=str(cwd) if cwd is not None else None,
+    )
+
+
+class TestPreToolModelPolicyHook(unittest.TestCase):
+    def test_model_policy_hook_script_exists_and_executable(self):
+        self.assertTrue(MODEL_POLICY_HOOK_SCRIPT.is_file())
+        self.assertTrue(os.access(MODEL_POLICY_HOOK_SCRIPT, os.X_OK))
+
+    def test_non_matching_and_malformed_inputs_allow(self):
+        for raw in (
+            "",
+            "not json {{",
+            json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}),
+        ):
+            result = run_model_policy_hook(raw)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout.strip()), {})
+
+    def test_rule_a_denies_untranslated_models_and_allows_valid_tiers(self):
+        bad_payload = {
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "Subagents": [
+                        {
+                            "TypeName": "self",
+                            "Role": "Feature Worker",
+                            "Prompt": "implement",
+                            "Model": "gemini-4-neon-high",
+                        }
+                    ]
+                },
+            }
+        }
+        res_bad = run_model_policy_hook(json.dumps(bad_payload))
+        self.assertEqual(res_bad.returncode, 0)
+        parsed_bad = json.loads(res_bad.stdout.strip())
+        self.assertEqual(parsed_bad.get("decision"), "deny")
+        self.assertIn("'pro'", parsed_bad.get("reason", ""))
+        self.assertIn("setup_runtime.py --resolve-models --surface invoke_subagent", parsed_bad.get("reason", ""))
+
+        for valid_model in (None, "inherit", "pro", "flash", "flash_lite"):
+            entry = {"TypeName": "self", "Role": "Worker", "Prompt": "work"}
+            if valid_model is not None:
+                entry["Model"] = valid_model
+            res_ok = run_model_policy_hook(
+                json.dumps({"toolCall": {"name": "invoke_subagent", "args": {"Subagents": [entry]}}})
+            )
+            self.assertEqual(res_ok.returncode, 0)
+            self.assertEqual(json.loads(res_ok.stdout.strip()), {})
+
+    def test_rule_b_panel_drift_guard_under_cascaded_and_fallbacks(self):
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "setup-agystack" / "scripts"))
+        import setup_runtime
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            cascaded_path = tmp_path / "cascaded.md"
+            setup_runtime.write_models_config("cascaded", cascaded_path)
+            universal_path = tmp_path / "universal.md"
+            setup_runtime.write_models_config("universal", universal_path)
+
+            drifted_panel = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Neon)", "Prompt": "r1", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Carbon)", "Prompt": "r2", "Model": "inherit"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Hydrogen)", "Prompt": "r3", "Model": "flash"},
+                        ]
+                    },
+                }
+            }
+            res_deny = run_model_policy_hook(
+                json.dumps(drifted_panel),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(res_deny.returncode, 0)
+            parsed_deny = json.loads(res_deny.stdout.strip())
+            self.assertEqual(parsed_deny.get("decision"), "deny")
+            self.assertIn("['pro', 'pro', 'flash']", parsed_deny.get("reason", ""))
+            self.assertIn("AGYSTACK_ALLOW_INHERIT_FALLBACK=1", parsed_deny.get("reason", ""))
+
+            compliant_panel = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Neon)", "Prompt": "r1", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Carbon)", "Prompt": "r2", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Adversarial Reviewer (Hydrogen)", "Prompt": "r3", "Model": "flash"},
+                        ]
+                    },
+                }
+            }
+            res_ok = run_model_policy_hook(
+                json.dumps(compliant_panel),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_ok.stdout.strip()), {})
+
+            res_fallback = run_model_policy_hook(
+                json.dumps(drifted_panel),
+                env={
+                    "AGYSTACK_MODELS_PATH": str(cascaded_path),
+                    "AGYSTACK_ALLOW_INHERIT_FALLBACK": "1",
+                },
+            )
+            self.assertEqual(json.loads(res_fallback.stdout.strip()), {})
+
+            res_universal = run_model_policy_hook(
+                json.dumps(drifted_panel),
+                env={"AGYSTACK_MODELS_PATH": str(universal_path)},
+            )
+            self.assertEqual(json.loads(res_universal.stdout.strip()), {})
+
+            mixed_payload = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "self", "Role": "Adversarial Reviewer", "Prompt": "r1", "Model": "pro"},
+                            {"TypeName": "research", "Role": "Codebase Researcher", "Prompt": "r2", "Model": "inherit"},
+                            {"TypeName": "browser", "Role": "UI Verifier", "Prompt": "r3", "Model": "flash"},
+                        ]
+                    },
+                }
+            }
+            res_mixed = run_model_policy_hook(
+                json.dumps(mixed_payload),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_mixed.stdout.strip()), {})
+
+            browser_payload = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "browser", "Role": "Browser Runner", "Prompt": "open", "Model": "flash"},
+                        ]
+                    },
+                }
+            }
+            res_browser = run_model_policy_hook(
+                json.dumps(browser_payload),
+                env={"AGYSTACK_MODELS_PATH": str(cascaded_path)},
+            )
+            self.assertEqual(json.loads(res_browser.stdout.strip()), {})
+
+            ws_dir = tmp_path / "ws_project"
+            ws_cfg = ws_dir / ".agents" / "plugins" / "agystack" / "agystack-models.md"
+            ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+            setup_runtime.write_models_config("cascaded", ws_cfg)
+            arena_drift = {
+                "toolCall": {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Subagents": [
+                            {"TypeName": "self", "Role": "Arena Runner 1", "Prompt": "a1", "Model": "pro"},
+                            {"TypeName": "self", "Role": "Arena Runner 2", "Prompt": "a2"},
+                            {"TypeName": "self", "Role": "Arena Runner 3", "Prompt": "a3", "Model": "flash"},
+                        ]
+                    },
+                }
+            }
+            res_arena = run_model_policy_hook(
+                json.dumps(arena_drift),
+                env={"HOME": str(tmp_path)},
+                cwd=ws_dir,
+            )
+            parsed_arena = json.loads(res_arena.stdout.strip())
+            self.assertEqual(parsed_arena.get("decision"), "deny")
+            self.assertIn("arena runners", parsed_arena.get("reason", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
 

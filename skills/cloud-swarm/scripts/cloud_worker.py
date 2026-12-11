@@ -776,6 +776,7 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
         "deepseek-4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-v4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-4.1-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+        "deepseek-v4.1-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-v4.1-flash-maas@001": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "auto": default_model,

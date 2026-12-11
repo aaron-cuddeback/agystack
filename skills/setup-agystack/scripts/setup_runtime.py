@@ -1,4 +1,5 @@
 import argparse
+import importlib
 import json
 import os
 import re
@@ -147,6 +148,10 @@ _CANONICAL_BASE_MODELS = {
     "deepseek-4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-maas": "deepseek-v4.1-flash",
+    "claude opus 5.5 (thinking)": "claude-3-opus@20240229",
+    "claude opus 5.5": "claude-3-opus@20240229",
+    "claude sonnet 5.5 (thinking)": "claude-3-5-sonnet-v2@20241022",
+    "claude sonnet 5.5": "claude-3-5-sonnet-v2@20241022",
     "inherit": "inherit",
     "auto": "inherit",
     "inherit-parent": "inherit",
@@ -158,6 +163,232 @@ _CANONICAL_BASE_MODELS = {
     "": "inherit",
 }
 
+KNOWN_MODEL_ROLES: tuple[str, ...] = (
+    "feature, refactoring",
+    "bug-fix",
+    "perf-issue",
+    "hillclimb",
+    "judgment and prose",
+    "hardest tasks",
+    "how explorer",
+    "why investigators",
+    "reflect tooling",
+    "reflect judgment, divergent, synthesizer",
+    "arena runners",
+    "arena cross-judge pool",
+    "swarm workers",
+    "interrogate reviewers",
+)
+
+VALID_ROLE_KEYS: frozenset[str] = frozenset(
+    key
+    for role in KNOWN_MODEL_ROLES
+    for key in (role, *(part.strip() for part in role.split(",") if part.strip()))
+)
+
+MODEL_PRESETS: dict[str, dict[str, list[str]]] = {
+    "universal": {
+        "feature, refactoring": ["inherit"],
+        "bug-fix": ["inherit"],
+        "perf-issue": ["inherit"],
+        "hillclimb": ["inherit"],
+        "judgment and prose": ["inherit"],
+        "hardest tasks": ["inherit"],
+        "how explorer": ["flash"],
+        "why investigators": ["flash"],
+        "reflect tooling": ["inherit"],
+        "reflect judgment, divergent, synthesizer": ["inherit"],
+        "arena runners": ["inherit", "flash", "pro"],
+        "arena cross-judge pool": ["inherit", "flash", "pro"],
+        "swarm workers": ["flash"],
+        "interrogate reviewers": ["inherit", "flash", "pro"],
+    },
+    "cascaded": {
+        "feature, refactoring": ["gemini-4-neon-high"],
+        "bug-fix": ["gemini-4-neon-high"],
+        "perf-issue": ["gemini-4-carbon-high"],
+        "hillclimb": ["gemini-4-carbon-high"],
+        "judgment and prose": ["gemini-4-neon-high"],
+        "hardest tasks": ["gemini-4-neon-xhigh"],
+        "how explorer": ["gemini-4-hydrogen-medium"],
+        "why investigators": ["gemini-4-hydrogen-medium"],
+        "reflect tooling": ["gemini-4-hydrogen-medium"],
+        "reflect judgment, divergent, synthesizer": ["gemini-4-neon-high"],
+        "arena runners": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
+        "arena cross-judge pool": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
+        "swarm workers": ["gemini-4-hydrogen-medium"],
+        "interrogate reviewers": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-medium"],
+    },
+}
+
+_FALLBACK_PARTNER_MODEL_ALIASES: dict[str, str] = {
+    "claude-3-7-sonnet": "claude-3-7-sonnet@20250219",
+    "claude-3.7-sonnet": "claude-3-7-sonnet@20250219",
+    "claude-3-7-sonnet@20250219": "claude-3-7-sonnet@20250219",
+    "sonnet-3.7": "claude-3-7-sonnet@20250219",
+    "sonnet-3-7": "claude-3-7-sonnet@20250219",
+    "publishers/anthropic/models/claude-3-7-sonnet": "claude-3-7-sonnet@20250219",
+    "publishers/anthropic/models/claude-3.7-sonnet": "claude-3-7-sonnet@20250219",
+    "publishers/anthropic/models/claude-3-7-sonnet@20250219": "claude-3-7-sonnet@20250219",
+    "claude-3-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-3.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-3-5-sonnet-v2@20241022": "claude-3-5-sonnet-v2@20241022",
+    "claude-3.5-sonnet-v2@20241022": "claude-3-5-sonnet-v2@20241022",
+    "claude-3-5-sonnet-v2": "claude-3-5-sonnet-v2@20241022",
+    "claude-3.5-sonnet-v2": "claude-3-5-sonnet-v2@20241022",
+    "sonnet-5.5": "claude-3-5-sonnet-v2@20241022",
+    "sonnet-5-5": "claude-3-5-sonnet-v2@20241022",
+    "claude-5-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-5.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-3-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-3.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-3-5-sonnet-v2@20241022": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-5-5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "publishers/anthropic/models/claude-5.5-sonnet": "claude-3-5-sonnet-v2@20241022",
+    "claude-3-5-haiku": "claude-3-5-haiku@20241022",
+    "claude-3.5-haiku": "claude-3-5-haiku@20241022",
+    "claude-3-5-haiku@20241022": "claude-3-5-haiku@20241022",
+    "claude-3.5-haiku@20241022": "claude-3-5-haiku@20241022",
+    "haiku-3.5": "claude-3-5-haiku@20241022",
+    "haiku-3-5": "claude-3-5-haiku@20241022",
+    "publishers/anthropic/models/claude-3-5-haiku": "claude-3-5-haiku@20241022",
+    "publishers/anthropic/models/claude-3.5-haiku": "claude-3-5-haiku@20241022",
+    "publishers/anthropic/models/claude-3-5-haiku@20241022": "claude-3-5-haiku@20241022",
+    "claude-3-opus": "claude-3-opus@20240229",
+    "claude-3-opus@20240229": "claude-3-opus@20240229",
+    "opus-3": "claude-3-opus@20240229",
+    "opus-5.5": "claude-3-opus@20240229",
+    "opus-5-5": "claude-3-opus@20240229",
+    "claude-5-5-opus": "claude-3-opus@20240229",
+    "claude-5.5-opus": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-3-opus": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-3-opus@20240229": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-5-5-opus": "claude-3-opus@20240229",
+    "publishers/anthropic/models/claude-5.5-opus": "claude-3-opus@20240229",
+    "fable": "fable-5-1",
+    "fable-5-1": "fable-5-1",
+    "fable-5.1": "fable-5-1",
+    "publishers/fable/models/fable-5-1": "fable-5-1",
+    "publishers/fable/models/fable-5.1": "fable-5-1",
+    "deepseek": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-v4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-4.1-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "deepseek-v4.1-flash-maas@001": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+}
+
+_PARTNER_DISPLAY_ALIASES: dict[str, str] = {
+    "claude opus 5.5 (thinking)": "claude-3-opus@20240229",
+    "claude opus 5.5": "claude-3-opus@20240229",
+    "claude sonnet 5.5 (thinking)": "claude-3-5-sonnet-v2@20241022",
+    "claude sonnet 5.5": "claude-3-5-sonnet-v2@20241022",
+}
+
+
+def _load_partner_model_aliases() -> dict[str, str]:
+    existing = sys.modules.get("worker.partner_engine")
+    if existing is not None and isinstance(getattr(existing, "PARTNER_MODEL_ALIASES", None), dict):
+        return dict(existing.PARTNER_MODEL_ALIASES)
+
+    candidates = [
+        Path(__file__).resolve().parents[2] / "cloud-swarm" / "scripts",
+        Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "cloud-swarm" / "scripts",
+        Path.home() / ".gemini" / "skills" / "cloud-swarm" / "scripts",
+        Path(".agents/plugins/agystack/skills/cloud-swarm/scripts"),
+        Path(".agents/skills/cloud-swarm/scripts"),
+        Path("skills/cloud-swarm/scripts"),
+    ]
+    for scripts_dir in candidates:
+        partner_path = scripts_dir / "worker" / "partner_engine.py"
+        if partner_path.is_file():
+            scripts_str = str(scripts_dir)
+            added = False
+            try:
+                if scripts_str not in sys.path:
+                    sys.path.insert(0, scripts_str)
+                    added = True
+                mod = importlib.import_module("worker.partner_engine")
+                aliases = getattr(mod, "PARTNER_MODEL_ALIASES", None)
+                if isinstance(aliases, dict) and aliases:
+                    return dict(aliases)
+            except Exception:
+                pass
+            finally:
+                if added and scripts_str in sys.path:
+                    sys.path.remove(scripts_str)
+    return dict(_FALLBACK_PARTNER_MODEL_ALIASES)
+
+
+_PARTNER_MODEL_ALIASES: dict[str, str] = _load_partner_model_aliases()
+_PARTNER_MODEL_PREFIXES = (
+    "claude-opus",
+    "claude-sonnet",
+    "claude-3",
+    "publishers/anthropic/models/claude-",
+    "publishers/fable/models/fable-",
+)
+_TIER3_DEDICATED_MODELS = frozenset({
+    "glm-5-3-flash",
+    "glm-5.3-flash",
+    "glm-5.3",
+    "llama-3.3-70b",
+    "llama-3.3-70b-instruct",
+    "llama-3.3",
+})
+_CLOUD_SWARM_LEGACY_AND_TIER3_MODELS = frozenset({
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
+    "gemini-3.7-flash",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+    "gemini-2.0-flash",
+    "deepseek-r1-maas",
+    "deepseek-v4.1-flash-maas@001",
+    "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
+    "fable",
+    "fable-5-1",
+    "fable-5.1",
+}) | _TIER3_DEDICATED_MODELS
+_EFFORT_CAPABLE_TOKENS = frozenset({
+    "neon",
+    "gemini-neon",
+    "gemini-4-neon",
+    "carbon",
+    "gemini-carbon",
+    "gemini-4-carbon",
+    "argon",
+    "gemini-argon",
+    "gemini-4-argon",
+    "gemini-4",
+    "hydrogen",
+    "gemini-hydrogen",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.1-pro",
+})
+
+
+def is_valid_model_token(raw_model: str) -> bool:
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        return False
+    base_token, thought_level = _strip_effort_suffix(raw_model)
+    if not base_token:
+        return False
+    if thought_level is not None:
+        return base_token in _EFFORT_CAPABLE_TOKENS
+    if base_token in _PARTNER_MODEL_ALIASES or base_token in _PARTNER_DISPLAY_ALIASES:
+        return True
+    is_partner = base_token.startswith(_PARTNER_MODEL_PREFIXES) or base_token == "gpt-oss-120b"
+    return (
+        (base_token in _CANONICAL_BASE_MODELS and base_token != "")
+        or base_token in _CLOUD_SWARM_LEGACY_AND_TIER3_MODELS
+        or is_partner
+    )
+
 
 def normalize_model_for_surface(
     raw_model: str,
@@ -168,13 +399,25 @@ def normalize_model_for_surface(
     norm_raw = cleaned.lower().replace("_", "-")
     base_token, thought_level = _strip_effort_suffix(cleaned)
     base_model = _CANONICAL_BASE_MODELS.get(base_token, base_token)
+    partner_resolved = _PARTNER_MODEL_ALIASES.get(base_token) or _PARTNER_DISPLAY_ALIASES.get(base_token)
+    partner_target = partner_resolved or base_token
 
     if surface == "invoke_subagent":
-        if base_model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro") or base_token.startswith(
-            ("claude-opus", "claude-sonnet", "claude-3")
+        if "haiku" in partner_target or base_token.startswith(
+            ("haiku-", "claude-haiku", "claude-3-5-haiku", "claude-3.5-haiku")
+        ):
+            resolved = "flash"
+        elif (
+            base_model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3.1-pro")
+            or "opus" in partner_target
+            or "sonnet" in partner_target
+            or base_token.startswith(("claude-opus", "claude-sonnet", "claude-3"))
         ):
             resolved = "pro"
-        elif base_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "deepseek-v4.1-flash"):
+        elif (
+            base_model in ("gemini-4-hydrogen", "gemini-3.8-flash", "deepseek-v4.1-flash")
+            or "deepseek" in base_token
+        ):
             resolved = "flash"
         elif base_model == "gemini-3.1-flash-lite":
             resolved = "flash_lite"
@@ -527,6 +770,123 @@ def check_hook_contract(hook_path=None, run_cmd_fn=None):
         }
 
 
+def check_model_policy_hook_contract(hook_path=None, run_cmd_fn=None):
+    if hook_path:
+        paths = [Path(hook_path)]
+    else:
+        paths = [
+            Path("skills/setup-agystack/scripts/pre_tool_model_policy.py"),
+            Path(__file__).resolve().parents[3] / "skills" / "setup-agystack" / "scripts" / "pre_tool_model_policy.py",
+            Path(__file__).resolve().parents[2] / "setup-agystack" / "scripts" / "pre_tool_model_policy.py",
+            Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "setup-agystack" / "scripts" / "pre_tool_model_policy.py",
+            Path.home() / ".gemini" / "skills" / "setup-agystack" / "scripts" / "pre_tool_model_policy.py",
+            Path(".agents/plugins/agystack/skills/setup-agystack/scripts/pre_tool_model_policy.py"),
+            Path(".agents/skills/setup-agystack/scripts/pre_tool_model_policy.py"),
+        ]
+
+    target = None
+    for p in paths:
+        if p and p.is_file():
+            target = p.resolve()
+            break
+
+    if target is None:
+        return {
+            "installed": False,
+            "ok": False,
+            "path": None,
+            "decision": None,
+            "error": "Model policy hook script (pre_tool_model_policy.py) not found",
+            "required": True,
+        }
+
+    def _invoke(payload_obj):
+        payload = json.dumps(payload_obj)
+        env = os.environ.copy()
+        if run_cmd_fn:
+            return run_cmd_fn([sys.executable, str(target)], input=payload, env=env)
+        return subprocess.run(
+            [sys.executable, str(target)],
+            input=payload,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    try:
+        deny_res = _invoke({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "Subagents": [
+                        {"TypeName": "self", "Role": "Worker", "Prompt": "probe", "Model": "gemini-4-neon-high"}
+                    ]
+                },
+            }
+        })
+        deny_stdout = getattr(deny_res, "stdout", "") or ""
+        try:
+            deny_data = json.loads(deny_stdout.strip())
+        except Exception:
+            deny_data = {}
+        deny_decision = deny_data.get("decision") if isinstance(deny_data, dict) else None
+        deny_reason = str(deny_data.get("reason") or "") if isinstance(deny_data, dict) else ""
+        if deny_decision != "deny" or "'pro'" not in deny_reason:
+            return {
+                "installed": True,
+                "ok": False,
+                "path": str(target),
+                "decision": deny_decision,
+                "error": f"Expected decision 'deny' suggesting 'pro', got '{deny_decision}'. Output: {deny_stdout.strip()}",
+                "required": True,
+            }
+
+        allow_res = _invoke({
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "Subagents": [
+                        {"TypeName": "self", "Role": "Worker 1", "Prompt": "w1", "Model": "pro"},
+                        {"TypeName": "self", "Role": "Worker 2", "Prompt": "w2", "Model": "inherit"},
+                    ]
+                },
+            }
+        })
+        allow_stdout = getattr(allow_res, "stdout", "") or ""
+        try:
+            allow_data = json.loads(allow_stdout.strip())
+        except Exception:
+            allow_data = None
+        if allow_data != {}:
+            return {
+                "installed": True,
+                "ok": False,
+                "path": str(target),
+                "decision": allow_data.get("decision") if isinstance(allow_data, dict) else None,
+                "error": f"Expected empty decision '{{}}' for 'pro'/'inherit', got: {allow_stdout.strip()}",
+                "required": True,
+            }
+
+        return {
+            "installed": True,
+            "ok": True,
+            "path": str(target),
+            "decision": "deny",
+            "error": None,
+            "required": True,
+        }
+    except Exception as e:
+        return {
+            "installed": False,
+            "ok": False,
+            "path": str(target),
+            "decision": None,
+            "error": f"Failed to execute model policy hook: {e}",
+            "required": True,
+        }
+
+
 def check_artifact_dir(brain_dir=None):
     if brain_dir:
         candidates = [Path(brain_dir)]
@@ -586,27 +946,40 @@ def check_artifact_dir(brain_dir=None):
     }
 
 
-def parse_model_config(config_path=None):
+def parse_model_config(config_path=None, cwd=None):
     if config_path:
-        paths = [Path(config_path)]
+        raw_paths = [Path(config_path).expanduser()]
     else:
-        paths = [
-            # 1. Standard: Plugin root
-            Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md",
-            Path(__file__).resolve().parents[3] / "agystack-models.md",
-            Path("agystack-models.md"),
-            Path(".agents/plugins/agystack/agystack-models.md"),
-            # 2. Legacy fallback: rules/ subdirectory
-            Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "rules" / "agystack-models.md",
-            Path(__file__).resolve().parents[3] / "rules" / "agystack-models.md",
-            Path("rules/agystack-models.md"),
-            Path(".agents/plugins/agystack/rules/agystack-models.md"),
+        base_cwd = Path(cwd).expanduser() if cwd is not None else Path.cwd()
+        home_plugin = Path.home() / ".gemini" / "config" / "plugins" / "agystack"
+        script_parents = Path(__file__).resolve().parents
+        bundled_root = script_parents[3] if len(script_parents) > 3 else None
+        raw_paths = [
+            base_cwd / ".agents" / "plugins" / "agystack" / "agystack-models.md",
+            base_cwd / ".agents" / "plugins" / "agystack" / "rules" / "agystack-models.md",
+            home_plugin / "agystack-models.md",
+            home_plugin / "rules" / "agystack-models.md",
+            base_cwd / "agystack-models.md",
+            base_cwd / "rules" / "agystack-models.md",
         ]
+        if bundled_root is not None:
+            raw_paths.extend([
+                bundled_root / "agystack-models.md",
+                bundled_root / "rules" / "agystack-models.md",
+            ])
+
+    paths = []
+    seen_paths = set()
+    for p in raw_paths:
+        resolved = p.resolve()
+        if resolved not in seen_paths:
+            seen_paths.add(resolved)
+            paths.append(resolved)
 
     target = None
     for p in paths:
-        if p and p.is_file():
-            target = p.resolve()
+        if p.is_file():
+            target = p
             break
 
     if target is None:
@@ -616,11 +989,13 @@ def parse_model_config(config_path=None):
             "path": None,
             "roles": {},
             "roles_count": 0,
+            "invalid_entries": [],
             "error": "Model configuration file (agystack-models.md) not found",
             "required": True,
         }
 
     roles = {}
+    invalid_entries = []
     try:
         content = target.read_text(encoding="utf-8")
         for line in content.splitlines():
@@ -629,12 +1004,45 @@ def parse_model_config(config_path=None):
                 continue
             if ":" in line:
                 role_part, model_part = line.split(":", 1)
+                role_key = role_part.strip()
                 models = [x.strip() for x in model_part.split(",") if x.strip()]
-                roles[role_part.strip()] = models
-                for r in role_part.split(","):
-                    r_clean = r.strip()
-                    if r_clean and r_clean not in roles:
-                        roles[r_clean] = models
+                line_invalid = False
+                if role_key not in VALID_ROLE_KEYS:
+                    invalid_entries.append(f"unknown role {role_key!r}")
+                    line_invalid = True
+                if not models:
+                    invalid_entries.append(f"empty model list for {role_key!r}")
+                    line_invalid = True
+                else:
+                    bad_tokens = [tok for tok in models if not is_valid_model_token(tok)]
+                    if bad_tokens:
+                        invalid_entries.append(
+                            f"invalid model(s) {', '.join(repr(t) for t in bad_tokens)} for {role_key!r}"
+                        )
+                        line_invalid = True
+                if not line_invalid:
+                    roles[role_key] = models
+                    for r in role_part.split(","):
+                        r_clean = r.strip()
+                        if r_clean and r_clean not in roles:
+                            roles[r_clean] = models
+
+        if invalid_entries:
+            details = "; ".join(invalid_entries)
+            return {
+                "installed": True,
+                "ok": False,
+                "path": str(target),
+                "roles": roles,
+                "roles_count": len(roles),
+                "invalid_entries": invalid_entries,
+                "error": (
+                    f"Invalid model configuration in {target}: {details}. "
+                    "Run 'python3 setup_runtime.py --preset universal' or '--preset cascaded' "
+                    "to write a valid agystack-models.md."
+                ),
+                "required": True,
+            }
 
         return {
             "installed": True,
@@ -642,6 +1050,7 @@ def parse_model_config(config_path=None):
             "path": str(target),
             "roles": roles,
             "roles_count": len(roles),
+            "invalid_entries": [],
             "error": None if roles else "No model roles defined in configuration",
             "required": True,
         }
@@ -652,9 +1061,112 @@ def parse_model_config(config_path=None):
             "path": str(target),
             "roles": {},
             "roles_count": 0,
+            "invalid_entries": [],
             "error": f"Failed to parse model configuration: {e}",
             "required": True,
         }
+
+
+def render_models_markdown(preset: str) -> str:
+    if preset not in MODEL_PRESETS:
+        valid = ", ".join(sorted(MODEL_PRESETS.keys()))
+        raise ValueError(f"Unknown model preset {preset!r}. Expected one of: {valid}")
+    preset_roles = MODEL_PRESETS[preset]
+    lines = [
+        f"# agystack model configuration ({preset} preset). One line per role.",
+        "# Universal tiers: inherit, pro, flash, flash_lite",
+        "# Gemini 4 effort-balanced: gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-4-hydrogen-{low,medium,high,xhigh}",
+        "",
+    ]
+    for role in KNOWN_MODEL_ROLES:
+        lines.append(f"{role}: {', '.join(preset_roles[role])}")
+    return "\n".join(lines) + "\n"
+
+
+def write_models_config(preset: str, output_path: str | Path | None = None) -> dict:
+    content = render_models_markdown(preset)
+    target = (
+        Path(output_path).expanduser()
+        if output_path is not None and str(output_path).strip()
+        else Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return {
+        "ok": True,
+        "preset": preset,
+        "path": str(target),
+        "roles_count": len(MODEL_PRESETS[preset]),
+    }
+
+
+def resolve_role_models(
+    role: str | None = None,
+    surface: str = "invoke_subagent",
+    config_path: str | None = None,
+    default_model: str = "gemini-3.8-flash",
+    cwd: str | Path | None = None,
+) -> dict:
+    parsed = parse_model_config(config_path=config_path, cwd=cwd)
+    if not parsed.get("ok"):
+        return {
+            "ok": False,
+            "surface": surface,
+            "path": parsed.get("path"),
+            "error": parsed.get("error"),
+            "resolved": {},
+        }
+
+    roles_map = parsed.get("roles", {})
+    if role is not None:
+        role_clean = role.strip().lower()
+        matched_key = next((k for k in roles_map if k.lower() == role_clean), None)
+        if matched_key is None:
+            valid_roles = ", ".join(KNOWN_MODEL_ROLES)
+            return {
+                "ok": False,
+                "surface": surface,
+                "path": parsed.get("path"),
+                "role": role.strip(),
+                "error": f"Unknown or unconfigured role {role.strip()!r}. Valid roles: {valid_roles}",
+                "resolved": [],
+            }
+        raw_list = list(roles_map[matched_key])
+        resolved_list = [
+            normalize_model_for_surface(m, surface=surface, default_model=default_model)["resolved"]
+            for m in raw_list
+        ]
+        return {
+            "ok": True,
+            "surface": surface,
+            "path": parsed.get("path"),
+            "role": matched_key,
+            "raw": raw_list,
+            "resolved": resolved_list,
+        }
+
+    resolved_map: dict[str, list[str]] = {}
+    covered_aliases: set[str] = set()
+    for canon_role in KNOWN_MODEL_ROLES:
+        if canon_role in roles_map:
+            resolved_map[canon_role] = [
+                normalize_model_for_surface(m, surface=surface, default_model=default_model)["resolved"]
+                for m in roles_map[canon_role]
+            ]
+            for part in canon_role.split(","):
+                covered_aliases.add(part.strip())
+    for key, raw_list in roles_map.items():
+        if key not in resolved_map and key not in covered_aliases:
+            resolved_map[key] = [
+                normalize_model_for_surface(m, surface=surface, default_model=default_model)["resolved"]
+                for m in raw_list
+            ]
+    return {
+        "ok": True,
+        "surface": surface,
+        "path": parsed.get("path"),
+        "resolved": resolved_map,
+    }
 
 
 def check_skill_collisions(plugin_root=None):
@@ -917,8 +1429,12 @@ def check_platform(
     runtime_config_path=None,
     path_env=None,
     which_fn=None,
+    model_policy_hook_path=None,
 ):
     hook_result = check_hook_contract(hook_path=hook_path, run_cmd_fn=run_cmd_fn)
+    model_policy_result = check_model_policy_hook_contract(
+        hook_path=model_policy_hook_path, run_cmd_fn=run_cmd_fn
+    )
     artifact_result = check_artifact_dir(brain_dir=brain_dir)
     model_result = parse_model_config(config_path=model_config_path)
     collision_result = check_skill_collisions(plugin_root=plugin_root)
@@ -927,6 +1443,7 @@ def check_platform(
 
     checks = {
         "hook_contract": hook_result,
+        "model_policy_hook": model_policy_result,
         "artifact_dir": artifact_result,
         "model_config": model_result,
         "skill_collisions": collision_result,
@@ -950,6 +1467,7 @@ def run_doctor(
     runtime_config_path=None,
     path_env=None,
     which_fn=None,
+    model_policy_hook_path=None,
 ):
     deps = check_dependencies(run_cmd_fn=run_cmd_fn, include_python=include_python, import_fn=import_fn)
     platform = check_platform(
@@ -962,11 +1480,13 @@ def run_doctor(
         runtime_config_path=runtime_config_path,
         path_env=path_env,
         which_fn=which_fn,
+        model_policy_hook_path=model_policy_hook_path,
     )
 
     result = dict(deps)
     result["platform"] = platform
     result["safety_hook"] = platform["hook_contract"]
+    result["model_policy_hook"] = platform["model_policy_hook"]
     result["artifact_dir"] = platform["artifact_dir"]
     result["model_config"] = platform["model_config"]
     result["skill_collisions"] = platform["skill_collisions"]
@@ -1345,8 +1865,28 @@ def main():
     parser.add_argument("--bucket", type=str, help="GCS bucket name for swarm results")
     parser.add_argument("--service-account", type=str, help="Cloud Run compute service account")
     parser.add_argument("--check-model-garden", action="store_true", help="Check Vertex AI Model Garden partner model availability and permissions")
+    parser.add_argument("--preset", choices=sorted(MODEL_PRESETS.keys()), help="Write a preset agystack-models.md configuration")
+    parser.add_argument("--models-output", type=str, default=None, help="Target path for --preset agystack-models.md")
+    parser.add_argument("--resolve-models", action="store_true", help="Resolve configured agystack-models.md roles for a surface")
+    parser.add_argument("--role", type=str, default=None, help="Specific role key to resolve with --resolve-models")
+    parser.add_argument("--surface", choices=["invoke_subagent", "cloud_swarm", "native_swarm"], default="invoke_subagent", help="Target tool surface for --resolve-models")
+    parser.add_argument("--models-config", type=str, default=None, help="Explicit path to agystack-models.md for --resolve-models")
 
     args = parser.parse_args()
+
+    if args.preset:
+        res = write_models_config(args.preset, args.models_output)
+        print(json.dumps(res, indent=2))
+        sys.exit(0)
+
+    if args.resolve_models:
+        res = resolve_role_models(
+            role=args.role,
+            surface=args.surface,
+            config_path=args.models_config,
+        )
+        print(json.dumps(res, indent=2))
+        sys.exit(0 if res.get("ok") else 1)
 
     if args.check_model_garden:
         proj = args.project or get_active_project()
