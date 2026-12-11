@@ -601,3 +601,80 @@ def test_check_antigravity_tool_allowlist_tightens_browser_sandbox_read_file_gua
     joined = "\n".join(fail_res.violations)
     for lineno in range(1, 7):
         assert f"docs/guide/07-overnight.md:{lineno}" in joined
+
+
+def test_check_antigravity_tool_allowlist_fails_on_invalid_target_ref(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+
+    for bad_ref in ("nonexistent-ref", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"):
+        res = check_antigravity_tool_allowlist(repo_root=repo, target_ref=bad_ref)
+        assert res.status == CheckStatus.FAIL
+        assert res.violations
+        assert "ls-tree" in res.violations[0]
+        assert bad_ref in res.violations[0]
+
+
+def test_check_antigravity_tool_allowlist_scans_legacy_mapping_rows_in_antigravity_tools(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    tools_ref = repo / "skills" / "poteto-mode" / "references" / "antigravity-tools.md"
+
+    # Legitimate legacy Cursor -> Antigravity mapping rows remain allowed.
+    tools_ref.write_text(
+        "| `AskQuestion` | `ask_question` tool for interactive questions |\n"
+        '| `subagent_type: generalPurpose` | `TypeName: "self"` |\n'
+        "| `run_in_background: true` | Default. Antigravity subagents run concurrently |\n",
+        encoding="utf-8",
+    )
+    clean_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert clean_res.status == CheckStatus.PASS, clean_res.violations
+    assert _run_purity("--repo", str(repo), "--json").returncode == 0
+
+    # Phantom Antigravity tools inside otherwise-allowed mapping rows must fail Check 4.
+    tools_ref.write_text(
+        '| `subagent_type: bad1` | `TypeName: "self"` with schedule(DurationSeconds: 300) |\n'
+        '| `subagent_type: bad2` | `TypeName: "self"` with `schedule` |\n'
+        "| `AskQuestion` | `ask_question` or `edit_file` |\n"
+        "| `run_in_background: true` | Default. Antigravity subagents call `read_file` |\n",
+        encoding="utf-8",
+    )
+    bad_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert bad_res.status == CheckStatus.FAIL
+    joined = "\n".join(bad_res.violations)
+    for lineno in range(1, 5):
+        assert f"skills/poteto-mode/references/antigravity-tools.md:{lineno}" in joined
+
+
+def test_check_antigravity_tool_allowlist_rejects_single_out_of_scope_read_file_clause(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    guide = repo / "docs" / "guide" / "07-overnight.md"
+    guide.parent.mkdir(parents=True, exist_ok=True)
+
+    guide.write_text(
+        "Use `read_file` on repo files, and stage images in `browser_sandbox/references`.\n"
+        "Use `read_file` on `src/app.py`, and stage images in `browser_sandbox/references`.\n"
+        "Stage images in `browser_sandbox/references` or call `read_file` on `src/app.py`.\n"
+        "Stage images in `browser_sandbox/references`, then call `read_file` on `src/app.py`.\n"
+        "Use `read_file` on `src/app.py`. Stage images in `browser_sandbox/references`.\n",
+        encoding="utf-8",
+    )
+    fail_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert fail_res.status == CheckStatus.FAIL
+    joined = "\n".join(fail_res.violations)
+    for lineno in range(1, 6):
+        assert f"docs/guide/07-overnight.md:{lineno}" in joined
+
+    # Legitimate single-clause browser_sandbox/references doc and the real repo still pass.
+    guide.write_text(
+        "Stage files in `browser_sandbox/references/mock.png` for `read_file` inspection.\n",
+        encoding="utf-8",
+    )
+    pass_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert pass_res.status == CheckStatus.PASS, pass_res.violations
+    repo_res = check_antigravity_tool_allowlist(repo_root=REPO_ROOT)
+    assert repo_res.status == CheckStatus.PASS, repo_res.violations

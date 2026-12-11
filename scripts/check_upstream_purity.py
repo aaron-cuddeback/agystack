@@ -809,11 +809,7 @@ def _is_allowed_browser_sandbox_read_file(line: str) -> bool:
     )
     if not has_ref_anchor:
         return False
-    for stmt in re.split(r";\s+", line):
-        if _READ_FILE_RE.search(stmt) and "browser_sandbox" not in stmt:
-            return False
-    matches = list(_READ_FILE_RE.finditer(line))
-    if len(matches) > 1:
+    if _READ_FILE_RE.search(line):
         clauses = re.split(r"[;.]\s+|\b(?:and|or|then)\b", line)
         if not all(
             "browser_sandbox" in clause
@@ -856,10 +852,8 @@ def _iter_layer2_markdown_docs(
             "docs",
             "skills",
         ],
-        check=False,
+        check=True,
     )
-    if proc.returncode != 0:
-        return docs
     for raw in sorted(proc.stdout.splitlines()):
         rel_posix = raw.strip()
         if not rel_posix.endswith(".md"):
@@ -878,7 +872,15 @@ def check_antigravity_tool_allowlist(
     *, repo_root: Path, target_ref: str | None = None
 ) -> CheckResult:
     """Check 4: Enforce live Antigravity tool allowlist across Layer-2 docs and agents."""
-    docs = _iter_layer2_markdown_docs(repo_root, target_ref)
+    try:
+        docs = _iter_layer2_markdown_docs(repo_root, target_ref)
+    except RuntimeError as exc:
+        return CheckResult(
+            name="antigravity_tool_allowlist",
+            status=CheckStatus.FAIL,
+            summary=str(exc),
+            violations=[str(exc)],
+        )
     violations: list[str] = []
 
     for rel_posix, content in docs:
@@ -898,8 +900,6 @@ def check_antigravity_tool_allowlist(
 
         for lineno, line in enumerate(content.splitlines(), 1):
             if lineno in tools_line_numbers:
-                continue
-            if _is_allowed_legacy_mapping_row(rel_posix, line):
                 continue
             for pattern_name, pattern in BANNED_ANTIGRAVITY_TOOL_PATTERNS:
                 match = pattern.search(line)
