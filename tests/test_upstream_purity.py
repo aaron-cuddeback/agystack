@@ -494,3 +494,110 @@ def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_al
     assert "bogus_agent_tool" in ref_joined
     assert _run_purity("--repo", str(repo), "--target-ref", sha, "--json").returncode != 0
 
+
+def test_check_antigravity_tool_allowlist_rejects_unclosed_and_duplicate_agent_frontmatter(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+
+    # Empty closed frontmatter and indented scalar lines must still pass.
+    (repo / "agents" / "empty-fm.md").write_text("---\n---\nBody.\n", encoding="utf-8")
+    (repo / "agents" / "nested-ok.md").write_text(
+        "---\n"
+        "name: nested-ok\n"
+        "description: |\n"
+        "  example:\n"
+        "  tools: [view_file]\n"
+        "tools: [view_file]\n"
+        "---\n"
+        "Body.\n",
+        encoding="utf-8",
+    )
+    ok_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert ok_res.status == CheckStatus.PASS, ok_res.violations
+
+    # (a) Unclosed YAML frontmatter must fail Check 4.
+    (repo / "agents" / "unclosed.md").write_text(
+        "---\nname: unclosed\ntools: [view_file]\n",
+        encoding="utf-8",
+    )
+    unclosed_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert unclosed_res.status == CheckStatus.FAIL
+    unclosed_joined = "\n".join(unclosed_res.violations)
+    assert "agents/unclosed.md:1" in unclosed_joined
+    assert "unclosed YAML frontmatter" in unclosed_joined
+    (repo / "agents" / "unclosed.md").unlink()
+
+    # (b) Duplicate tools: keys must fail Check 4 and validate every tool across frontmatter.
+    (repo / "agents" / "dup.md").write_text(
+        "---\n"
+        "name: dup\n"
+        "tools: [view_file]\n"
+        "tools: [grep_search]\n"
+        "---\n"
+        "Body.\n",
+        encoding="utf-8",
+    )
+    dup_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert dup_res.status == CheckStatus.FAIL
+    dup_joined = "\n".join(dup_res.violations)
+    assert "agents/dup.md:4" in dup_joined
+    assert "duplicate tools: key in frontmatter" in dup_joined
+
+    # Duplicate tools: across intervening keys and multiline blocks must also catch phantom tools.
+    (repo / "agents" / "dup.md").write_text(
+        "---\n"
+        "name: dup\n"
+        "tools:\n"
+        "  - view_file\n"
+        "  - phantom_first\n"
+        "model: inherit\n"
+        "tools: [\n"
+        "  grep_search,\n"
+        "  phantom_second,\n"
+        "]\n"
+        "---\n"
+        "Body.\n",
+        encoding="utf-8",
+    )
+    dup_phantom_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert dup_phantom_res.status == CheckStatus.FAIL
+    dup_phantom_joined = "\n".join(dup_phantom_res.violations)
+    assert "agents/dup.md:7: duplicate tools: key in frontmatter" in dup_phantom_joined
+    assert "agents/dup.md:5" in dup_phantom_joined
+    assert "phantom_first" in dup_phantom_joined
+    assert "agents/dup.md:9" in dup_phantom_joined
+    assert "phantom_second" in dup_phantom_joined
+
+
+def test_check_antigravity_tool_allowlist_tightens_browser_sandbox_read_file_guard(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    guide = repo / "docs" / "guide" / "07-overnight.md"
+    guide.parent.mkdir(parents=True, exist_ok=True)
+
+    # Legitimate browser_sandbox/references and browser subagent reference staging docs pass.
+    guide.write_text(
+        "Stage files in `browser_sandbox/references/mock.png` for `read_file` inspection.\n"
+        "Use `read_file` only for `browser` subagent `browser_sandbox` reference staging.\n",
+        encoding="utf-8",
+    )
+    pass_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert pass_res.status == CheckStatus.PASS, pass_res.violations
+
+    # Unanchored browser_sandbox + workspace/host/second-target/tools: read_file mentions fail.
+    guide.write_text(
+        "Use `read_file` on arbitrary workspace files alongside `browser_sandbox`.\n"
+        "Use `read_file` on workspace files when using `browser_sandbox`.\n"
+        "Use `read_file` on host files with `browser_sandbox/references`.\n"
+        "Stage `browser_sandbox/references/a.png` for `read_file` and call `read_file` on `src/app.py`.\n"
+        "tools: [read_file]\n"
+        "tools: [read_file] # browser_sandbox/references\n",
+        encoding="utf-8",
+    )
+    fail_res = check_antigravity_tool_allowlist(repo_root=repo)
+    assert fail_res.status == CheckStatus.FAIL
+    joined = "\n".join(fail_res.violations)
+    for lineno in range(1, 7):
+        assert f"docs/guide/07-overnight.md:{lineno}" in joined

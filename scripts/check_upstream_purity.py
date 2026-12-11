@@ -637,9 +637,20 @@ def check_cursor_leakage(
     )
 
 
-_AGENT_FRONTMATTER_RE = re.compile(
-    r"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL
+_FRONTMATTER_OPEN_RE = re.compile(r"\A---[ \t]*(?:\r?\n|\Z)")
+_FRONTMATTER_DELIM_LINE_RE = re.compile(r"---[ \t]*")
+
+_BROWSER_SANDBOX_REFERENCES_RE = re.compile(r"\bbrowser_sandbox/references(?:/|\b)")
+_BROWSER_SUBAGENT_RE = re.compile(
+    r"\bbrowser(?:_subagent|\W+subagent)\b|\bsandboxed\s+browser\b",
+    re.IGNORECASE,
 )
+_REFERENCE_STAGING_RE = re.compile(r"\breferences?\b", re.IGNORECASE)
+_DISALLOWED_READ_FILE_CONTEXT_RE = re.compile(
+    r"(?:^|\s)[\"']?tools[\"']?\s*:|\b(?:workspace|host|codebase|repo(?:sitory)?|arbitrary)\b|\blocal\s+files?\b",
+    re.IGNORECASE,
+)
+_READ_FILE_RE = re.compile(r"\bread_file\b")
 
 
 def _strip_yaml_inline_comment(line: str) -> str:
@@ -666,46 +677,65 @@ def _strip_yaml_quotes(value: str) -> str:
     return value
 
 
+def _split_frontmatter_lines(content: str) -> tuple[list[str] | None, str | None]:
+    if not _FRONTMATTER_OPEN_RE.match(content):
+        return None, None
+    lines = content.splitlines()
+    for close_idx in range(1, len(lines)):
+        if _FRONTMATTER_DELIM_LINE_RE.fullmatch(lines[close_idx]):
+            return lines[1:close_idx], None
+    return None, "1: unclosed YAML frontmatter"
+
+
 def _extract_agent_tools(
     content: str,
 ) -> tuple[list[tuple[int, str]], set[int], str | None]:
-    match = _AGENT_FRONTMATTER_RE.match(content)
-    if match is None:
+    fm_lines, fm_err = _split_frontmatter_lines(content)
+    if fm_err is not None:
+        return [], set(), fm_err
+    if fm_lines is None:
         return [], set(), None
 
-    fm_lines = match.group(1).splitlines()
     tools_with_lines: list[tuple[int, str]] = []
     tools_line_numbers: set[int] = set()
+    parse_errors: list[str] = []
     mode: str | None = None  # "flow" | "block"
     saw_tools_key = False
     tools_key_lineno = 0
+    current_block_tools = 0
+    current_flow_lines: set[int] = set()
+
+    def _check_non_empty() -> None:
+        if current_block_tools == 0:
+            parse_errors.append(
+                f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list"
+            )
 
     for idx, raw_line in enumerate(fm_lines):
         lineno = idx + 2
         cleaned = _strip_yaml_inline_comment(raw_line)
         stripped = cleaned.strip()
         if not stripped:
-            if mode is not None:
+            if mode == "flow":
+                current_flow_lines.add(lineno)
+            elif mode == "block":
                 tools_line_numbers.add(lineno)
             continue
 
         if mode == "flow":
-            tools_line_numbers.add(lineno)
+            current_flow_lines.add(lineno)
             closing = stripped.endswith("]")
             chunk = stripped[:-1] if closing else stripped
             for piece in chunk.split(","):
                 item = _strip_yaml_quotes(piece.strip())
                 if item:
                     tools_with_lines.append((lineno, item))
+                    current_block_tools += 1
             if closing:
+                tools_line_numbers.update(current_flow_lines)
+                current_flow_lines.clear()
                 mode = None
-                if not tools_with_lines:
-                    return (
-                        [],
-                        tools_line_numbers,
-                        f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list",
-                    )
-                return tools_with_lines, tools_line_numbers, None
+                _check_non_empty()
             continue
 
         if mode == "block":
@@ -714,65 +744,84 @@ def _extract_agent_tools(
                 item = _strip_yaml_quotes(stripped[1:])
                 if item:
                     tools_with_lines.append((lineno, item))
+                    current_block_tools += 1
                 continue
             mode = None
-            if not tools_with_lines:
-                return (
-                    [],
-                    tools_line_numbers,
-                    f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list",
-                )
-            return tools_with_lines, tools_line_numbers, None
+            _check_non_empty()
 
-        if ":" in cleaned:
+        if ":" in cleaned and not cleaned[0].isspace():
             key, val = cleaned.split(":", 1)
             if key.strip() == "tools":
+                if saw_tools_key:
+                    parse_errors.append(
+                        f"{lineno}: duplicate tools: key in frontmatter"
+                    )
                 saw_tools_key = True
                 tools_key_lineno = lineno
-                tools_line_numbers.add(lineno)
+                current_block_tools = 0
                 val_s = val.strip()
                 if val_s.startswith("["):
                     if val_s.endswith("]"):
+                        tools_line_numbers.add(lineno)
                         inner = val_s[1:-1].strip()
                         for piece in inner.split(","):
                             item = _strip_yaml_quotes(piece.strip())
                             if item:
                                 tools_with_lines.append((lineno, item))
-                        if not tools_with_lines:
-                            return (
-                                [],
-                                tools_line_numbers,
-                                f"{lineno}: agent frontmatter 'tools' must be a non-empty list",
-                            )
-                        return tools_with_lines, tools_line_numbers, None
-                    inner = val_s[1:].strip()
-                    for piece in inner.split(","):
-                        item = _strip_yaml_quotes(piece.strip())
-                        if item:
-                            tools_with_lines.append((lineno, item))
-                    mode = "flow"
+                                current_block_tools += 1
+                        _check_non_empty()
+                    else:
+                        current_flow_lines = {lineno}
+                        inner = val_s[1:].strip()
+                        for piece in inner.split(","):
+                            item = _strip_yaml_quotes(piece.strip())
+                            if item:
+                                tools_with_lines.append((lineno, item))
+                                current_block_tools += 1
+                        mode = "flow"
                 elif not val_s:
+                    tools_line_numbers.add(lineno)
                     mode = "block"
                 else:
-                    return (
-                        [],
-                        tools_line_numbers,
-                        f"{lineno}: agent frontmatter 'tools' must be a list",
+                    parse_errors.append(
+                        f"{lineno}: agent frontmatter 'tools' must be a list"
                     )
 
     if mode == "flow":
-        return (
-            [],
-            tools_line_numbers,
-            f"{tools_key_lineno}: unclosed flow list for agent frontmatter 'tools'",
+        tools_line_numbers.update(current_flow_lines)
+        parse_errors.append(
+            f"{tools_key_lineno}: unclosed flow list for agent frontmatter 'tools'"
         )
-    if saw_tools_key and not tools_with_lines:
-        return (
-            [],
-            tools_line_numbers,
-            f"{tools_key_lineno}: agent frontmatter 'tools' must be a non-empty list",
-        )
-    return tools_with_lines, tools_line_numbers, None
+    elif mode == "block":
+        _check_non_empty()
+
+    parse_err = "; ".join(parse_errors) if parse_errors else None
+    return tools_with_lines, tools_line_numbers, parse_err
+
+
+def _is_allowed_browser_sandbox_read_file(line: str) -> bool:
+    if _DISALLOWED_READ_FILE_CONTEXT_RE.search(line):
+        return False
+    has_ref_anchor = bool(_BROWSER_SANDBOX_REFERENCES_RE.search(line)) or (
+        "browser_sandbox" in line
+        and bool(_BROWSER_SUBAGENT_RE.search(line))
+        and bool(_REFERENCE_STAGING_RE.search(line))
+    )
+    if not has_ref_anchor:
+        return False
+    for stmt in re.split(r";\s+", line):
+        if _READ_FILE_RE.search(stmt) and "browser_sandbox" not in stmt:
+            return False
+    matches = list(_READ_FILE_RE.finditer(line))
+    if len(matches) > 1:
+        clauses = re.split(r"[;.]\s+|\b(?:and|or|then)\b", line)
+        if not all(
+            "browser_sandbox" in clause
+            for clause in clauses
+            if _READ_FILE_RE.search(clause)
+        ):
+            return False
+    return True
 
 
 def _iter_layer2_markdown_docs(
@@ -840,14 +889,12 @@ def check_antigravity_tool_allowlist(
             )
             if parse_err is not None:
                 violations.append(f"{rel_posix}:{parse_err}")
-                tools_line_numbers = set()
-            else:
-                for lineno, tool_name in tools_with_lines:
-                    if tool_name not in ANTIGRAVITY_TOOL_ALLOWLIST:
-                        violations.append(
-                            f"{rel_posix}:{lineno}: agent frontmatter tool {tool_name!r} "
-                            f"is not in ANTIGRAVITY_TOOL_ALLOWLIST"
-                        )
+            for lineno, tool_name in tools_with_lines:
+                if tool_name not in ANTIGRAVITY_TOOL_ALLOWLIST:
+                    violations.append(
+                        f"{rel_posix}:{lineno}: agent frontmatter tool {tool_name!r} "
+                        f"is not in ANTIGRAVITY_TOOL_ALLOWLIST"
+                    )
 
         for lineno, line in enumerate(content.splitlines(), 1):
             if lineno in tools_line_numbers:
@@ -858,7 +905,10 @@ def check_antigravity_tool_allowlist(
                 match = pattern.search(line)
                 if not match:
                     continue
-                if pattern_name == "legacy_read_file_tool" and "browser_sandbox" in line:
+                if (
+                    pattern_name == "legacy_read_file_tool"
+                    and _is_allowed_browser_sandbox_read_file(line)
+                ):
                     continue
                 violations.append(
                     f"{rel_posix}:{lineno}: disallowed {pattern_name} ({match.group(0)!r})"
