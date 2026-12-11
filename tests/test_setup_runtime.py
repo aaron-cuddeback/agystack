@@ -2106,6 +2106,55 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
             self.assertEqual(res_all_div["resolved"]["refactoring"], ["flash"])
             self.assertNotIn("feature, refactoring", res_all_div["resolved"])
 
+            single_leaf_div = tmp_home / "single_leaf_div.md"
+            single_leaf_div.write_text("feature: pro\n", encoding="utf-8")
+
+            res_single_feat = setup_runtime.resolve_role_models(
+                role="feature",
+                surface="invoke_subagent",
+                config_path=str(single_leaf_div),
+            )
+            self.assertTrue(res_single_feat["ok"], res_single_feat.get("error"))
+            self.assertEqual(res_single_feat["resolved"], ["pro"])
+
+            res_single_ref = setup_runtime.resolve_role_models(
+                role="refactoring",
+                surface="invoke_subagent",
+                config_path=str(single_leaf_div),
+            )
+            self.assertTrue(res_single_ref["ok"], res_single_ref.get("error"))
+            self.assertEqual(res_single_ref["resolved"], ["inherit"])
+
+            res_single_all = setup_runtime.resolve_role_models(
+                surface="invoke_subagent",
+                config_path=str(single_leaf_div),
+            )
+            self.assertTrue(res_single_all["ok"], res_single_all.get("error"))
+            self.assertEqual(res_single_all["resolved"]["feature"], ["pro"])
+            self.assertEqual(res_single_all["resolved"]["refactoring"], ["inherit"])
+            self.assertNotIn("feature, refactoring", res_single_all["resolved"])
+
+            res_single_compound = setup_runtime.resolve_role_models(
+                role="feature, refactoring",
+                surface="invoke_subagent",
+                config_path=str(single_leaf_div),
+            )
+            self.assertFalse(res_single_compound["ok"])
+            self.assertEqual(res_single_compound["resolved"], [])
+            self.assertIn("feature: ['pro']", res_single_compound["error"])
+            self.assertIn("refactoring: ['inherit'] (default)", res_single_compound["error"])
+
+            single_leaf_match = tmp_home / "single_leaf_match.md"
+            single_leaf_match.write_text("feature: inherit\n", encoding="utf-8")
+
+            res_single_match = setup_runtime.resolve_role_models(
+                role="feature, refactoring",
+                surface="invoke_subagent",
+                config_path=str(single_leaf_match),
+            )
+            self.assertTrue(res_single_match["ok"], res_single_match.get("error"))
+            self.assertEqual(res_single_match["resolved"], ["inherit"])
+
 
 if __name__ == "__main__":
     unittest.main()
