@@ -18,10 +18,12 @@ export type GhRunner = (
 ) => Promise<CommandResult>;
 export class WatcherQueryError extends Error {
   readonly failure: T.QueryFailure;
-  constructor(failure: T.QueryFailure) {
+  readonly hasStderr: boolean;
+  constructor(failure: T.QueryFailure, hasStderr = true) {
     super(failure.detail);
     this.name = "WatcherQueryError";
     this.failure = failure;
+    this.hasStderr = hasStderr;
   }
 }
 export class ChecksUnavailable extends WatcherQueryError {
@@ -32,6 +34,8 @@ export class ChecksUnavailable extends WatcherQueryError {
 }
 const firstLine = (value: string): string =>
   value.trim().split(/\r?\n/, 1)[0]?.slice(0, 240) ?? "";
+const commandLabel = (argv: readonly [string, ...string[]]): string =>
+  argv.map((arg) => (arg.startsWith("query=") ? "query=..." : arg)).join(" ");
 function run(argv: readonly [string, ...string[]]): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
@@ -67,15 +71,19 @@ async function runJson(
   runner: GhRunner = run
 ): Promise<unknown> {
   const result = await runner(argv);
-  if (result.code !== 0)
-    throw new WatcherQueryError({
-      kind: "command-exit",
-      retryable: true,
-      code: result.code,
-      detail:
-        firstLine(result.stderr) || `${argv.join(" ")} exited ${result.code}`,
-    });
-  return parseJson(result.stdout, argv.join(" "));
+  if (result.code !== 0) {
+    const stderrLine = firstLine(result.stderr);
+    throw new WatcherQueryError(
+      {
+        kind: "command-exit",
+        retryable: true,
+        code: result.code,
+        detail: stderrLine || `${commandLabel(argv)} exited ${result.code}`,
+      },
+      stderrLine.length > 0
+    );
+  }
+  return parseJson(result.stdout, commandLabel(argv));
 }
 function raw(value: unknown): string {
   try {
@@ -476,8 +484,11 @@ function graphqlArgs(
 }
 
 const MAX_REST_PAGES = 100;
+const RATE_LIMIT_RE = /\brate\s*limit/i;
 const GRAPHQL_REJECTION_RE =
-  /resource not accessible|forbidden|403|401|unauthorized|insufficient|scope|permission|blocked|denied|graphql|statuscheckrollup|reviewthreads|cannot query field|doesn't exist/i;
+  /resource not accessible|forbidden|\b403\b|\b401\b|unauthorized|insufficient|scope|permission|blocked|denied|statuscheckrollup|reviewthreads|cannot query field|does(?:n't| not) exist|\b(?:field|type)\b[^\n;]*\bnot[\s_]found\b|\bnot[\s_]found\b[^\n;]*\bfield\b/i;
+const REST_PERMISSION_DENIAL_RE =
+  /resource not accessible|forbidden|\b403\b|\b401\b|unauthorized|insufficient|scope|permission|denied/i;
 const ZERO_ISSUE_COUNT = "(?:no|zero|0)";
 const POSITIVE_ISSUE_COUNT = "[1-9]\\d*";
 const BOT_ISSUE_NOUN =
@@ -503,19 +514,23 @@ function hasGraphqlErrors(
 ): value is { readonly errors: readonly [unknown, ...unknown[]] } {
   return isRecord(value) && Array.isArray(value.errors) && value.errors.length > 0;
 }
+function formatGraphqlErrorItem(item: unknown): string {
+  if (!isRecord(item)) return raw(item);
+  const parts: string[] = [];
+  if (typeof item.type === "string" && item.type) parts.push(item.type);
+  if (typeof item.message === "string" && item.message) parts.push(item.message);
+  if (Array.isArray(item.path) && item.path.length > 0)
+    parts.push(item.path.map(String).join("."));
+  return parts.length > 0 ? parts.join(": ") : raw(item);
+}
 function graphqlError(
   errors: readonly [unknown, ...unknown[]]
 ): WatcherQueryError {
-  const first = errors[0];
-  const detail =
-    isRecord(first) && typeof first.message === "string" && first.message
-      ? first.message
-      : raw(errors);
   return new WatcherQueryError({
     kind: "command-exit",
     retryable: true,
     code: 1,
-    detail,
+    detail: errors.map(formatGraphqlErrorItem).join("; "),
   });
 }
 function isGraphqlRejection(
@@ -524,7 +539,11 @@ function isGraphqlRejection(
 ): boolean {
   if (!(error instanceof WatcherQueryError)) return false;
   if (error.failure.kind === "command-exit")
-    return GRAPHQL_REJECTION_RE.test(error.failure.detail);
+    return (
+      error.hasStderr &&
+      !RATE_LIMIT_RE.test(error.failure.detail) &&
+      GRAPHQL_REJECTION_RE.test(error.failure.detail)
+    );
   if (error.failure.kind === "missing-key") {
     if (scope === "rollup") return true;
     return !/reviewThreads\.pageInfo|review thread\.|review comment\./.test(
@@ -532,6 +551,21 @@ function isGraphqlRejection(
     );
   }
   return false;
+}
+function isRestPermissionDenial(error: unknown): boolean {
+  return (
+    error instanceof WatcherQueryError &&
+    error.failure.kind === "command-exit" &&
+    error.hasStderr &&
+    !RATE_LIMIT_RE.test(error.failure.detail) &&
+    REST_PERMISSION_DENIAL_RE.test(error.failure.detail)
+  );
+}
+function extractBugbotBugIds(body: string): readonly string[] {
+  const ids: string[] = [];
+  for (const match of body.matchAll(/BUGBOT_BUG_ID:\s*([a-zA-Z0-9_.:-]+)/gi))
+    if (match[1]) ids.push(match[1]);
+  return ids;
 }
 function prCacheKey(context: T.PrContext): string {
   return `${context.owner}/${context.repo}#${context.number}`;
@@ -647,11 +681,26 @@ function isNewerWorkflowRun(
 interface CheckRunCoverage {
   readonly suiteIds: ReadonlySet<number>;
   readonly actionRunIds: ReadonlySet<string>;
+  readonly pendingSuiteIds: ReadonlySet<number>;
+  readonly pendingActionRunIds: ReadonlySet<string>;
+}
+function isCompletedStatus(status: unknown): boolean {
+  return typeof status === "string" && status.trim().toLowerCase() === "completed";
 }
 function isWorkflowRunCovered(
   run: ParsedWorkflowRun,
   coverage: CheckRunCoverage
 ): boolean {
+  if (!isCompletedStatus(run.status)) {
+    if (
+      run.checkSuiteId !== null &&
+      coverage.pendingSuiteIds.has(run.checkSuiteId)
+    )
+      return true;
+    if (run.id !== null && coverage.pendingActionRunIds.has(String(run.id)))
+      return true;
+    return false;
+  }
   if (run.checkSuiteId !== null && coverage.suiteIds.has(run.checkSuiteId))
     return true;
   if (run.id !== null && coverage.actionRunIds.has(String(run.id)))
@@ -807,9 +856,16 @@ interface RestRollupSnapshot {
   readonly hasCommitStatuses: boolean;
 }
 
+type ShaConsumer = "checks" | "threads" | "rollups";
+
+interface CachedHeadSha {
+  readonly sha: string;
+  readonly usedBy: Set<ShaConsumer>;
+}
+
 export class GhGitHubReader implements T.GitHubReader {
   private readonly runner: GhRunner;
-  private readonly headShaCache = new Map<string, string>();
+  private readonly headShaCache = new Map<string, CachedHeadSha>();
 
   constructor(runner: GhRunner = run) {
     this.runner = runner;
@@ -819,18 +875,25 @@ export class GhGitHubReader implements T.GitHubReader {
     return runJson(argv, this.runner);
   }
 
-  private async resolveHeadSha(context: T.PrContext): Promise<string> {
+  private async resolveHeadSha(
+    context: T.PrContext,
+    consumer: ShaConsumer
+  ): Promise<string> {
     const key = prCacheKey(context);
     const cached = this.headShaCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      if (!cached.usedBy.has(consumer)) {
+        cached.usedBy.add(consumer);
+        return cached.sha;
+      }
+      this.headShaCache.delete(key);
+    }
     const pr = await this.runJson([
       "gh",
       "api",
       `repos/${context.owner}/${context.repo}/pulls/${context.number}`,
     ]);
-    const sha = string(at(pr, ["head", "sha"]), "pull.head.sha");
-    this.headShaCache.set(key, sha);
-    return sha;
+    return string(at(pr, ["head", "sha"]), "pull.head.sha");
   }
 
   private async restListWrapped(
@@ -852,20 +915,28 @@ export class GhGitHubReader implements T.GitHubReader {
   }
 
   private async restRollupSnapshot(
-    context: T.PrContext
+    context: T.PrContext,
+    resolvedSha?: string
   ): Promise<RestRollupSnapshot> {
-    const sha = await this.resolveHeadSha(context);
+    const sha = resolvedSha ?? (await this.resolveHeadSha(context, "checks"));
     const rawCheckRuns = await this.restListWrapped(
       `repos/${context.owner}/${context.repo}/commits/${sha}/check-runs`,
       "check_runs"
     );
-    const rawWorkflowRuns = await this.restListWrapped(
-      `repos/${context.owner}/${context.repo}/actions/runs?head_sha=${sha}`,
-      "workflow_runs"
-    );
+    let rawWorkflowRuns: readonly unknown[] = [];
+    try {
+      rawWorkflowRuns = await this.restListWrapped(
+        `repos/${context.owner}/${context.repo}/actions/runs?head_sha=${sha}`,
+        "workflow_runs"
+      );
+    } catch (error) {
+      if (!isRestPermissionDenial(error)) throw error;
+    }
     const seenCheckRunIds = new Set<number>();
     const suiteIds = new Set<number>();
     const actionRunIds = new Set<string>();
+    const pendingSuiteIds = new Set<number>();
+    const pendingActionRunIds = new Set<string>();
     const checks: T.Check[] = [];
     for (let index = 0; index < rawCheckRuns.length; index += 1) {
       const object = record(rawCheckRuns[index], `check_runs[${index}]`);
@@ -874,16 +945,22 @@ export class GhGitHubReader implements T.GitHubReader {
         if (seenCheckRunIds.has(id)) continue;
         seenCheckRunIds.add(id);
       }
+      const checkPending = !isCompletedStatus(object.status);
       if (
         isRecord(object.check_suite) &&
         typeof object.check_suite.id === "number" &&
         Number.isInteger(object.check_suite.id)
-      )
+      ) {
         suiteIds.add(object.check_suite.id);
+        if (checkPending) pendingSuiteIds.add(object.check_suite.id);
+      }
       for (const field of [object.details_url, object.html_url]) {
         if (typeof field !== "string" || !field) continue;
         const runId = extractActionsRunId(field);
-        if (runId !== null) actionRunIds.add(runId);
+        if (runId !== null) {
+          actionRunIds.add(runId);
+          if (checkPending) pendingActionRunIds.add(runId);
+        }
       }
       checks.push(mapRestCheckRun(object, index));
     }
@@ -897,6 +974,8 @@ export class GhGitHubReader implements T.GitHubReader {
     const coverage: CheckRunCoverage = {
       suiteIds,
       actionRunIds,
+      pendingSuiteIds,
+      pendingActionRunIds,
     };
     for (const run of latestWorkflowRuns.values()) {
       if (!isWorkflowRunCovered(run, coverage)) {
@@ -957,7 +1036,7 @@ export class GhGitHubReader implements T.GitHubReader {
   private async restReviewThreadPage(
     context: T.PrContext
   ): Promise<T.ReviewThreadPage> {
-    const sha = await this.resolveHeadSha(context);
+    const sha = await this.resolveHeadSha(context, "threads");
     const prefix = `repos/${context.owner}/${context.repo}`;
     const [rawComments, rawReviews, rawIssueComments] = await Promise.all([
       this.restListAll(`${prefix}/pulls/${context.number}/comments`),
@@ -970,6 +1049,7 @@ export class GhGitHubReader implements T.GitHubReader {
     const inlineBugbotCommitIds = new Set<string>();
     const inlineBugbotPassKeys = new Set<string>();
     const seenPassKeys = new Set<string>();
+    const seenBugbotBugIds = new Set<string>();
     for (let index = 0; index < rawComments.length; index += 1) {
       const object = record(rawComments[index], `pull_comments[${index}]`);
       const id = nullableOptionalInt(object.id, `pull_comments[${index}].id`);
@@ -1039,6 +1119,10 @@ export class GhGitHubReader implements T.GitHubReader {
       const first = group[0];
       const key = passKey(first.comment);
       if (key !== null) seenPassKeys.add(key);
+      for (const item of group) {
+        for (const bugId of extractBugbotBugIds(item.comment.body))
+          seenBugbotBugIds.add(bugId);
+      }
       if (isBugbot(first.comment)) {
         const inlineCommitId = first.commitId ?? first.originalCommitId;
         if (inlineCommitId !== null && inlineCommitId.length > 0)
@@ -1129,6 +1213,8 @@ export class GhGitHubReader implements T.GitHubReader {
       if (inlineReviewIds.has(review.id) && !review.body.trim()) continue;
       const key = passKey(review.comment);
       if (key !== null) seenPassKeys.add(key);
+      for (const bugId of extractBugbotBugIds(review.comment.body))
+        seenBugbotBugIds.add(bugId);
       threads.push({
         id: `rest-review:${review.id}`,
         firstComment: review.comment,
@@ -1137,12 +1223,17 @@ export class GhGitHubReader implements T.GitHubReader {
     }
     for (const review of bugbotCommentReviews) {
       const key = passKey(review.comment);
+      const bugIds = extractBugbotBugIds(review.comment.body);
       const coveredByInline =
         inlineBugbotCommitIds.has(review.commitId) ||
         (key !== null && inlineBugbotPassKeys.has(key));
       if (isNonBlockingBugbotSummary(review.comment.body, coveredByInline))
         continue;
-      if (key !== null) {
+      if (bugIds.length > 0) {
+        if (bugIds.every((bugId) => seenBugbotBugIds.has(bugId))) continue;
+        for (const bugId of bugIds) seenBugbotBugIds.add(bugId);
+        if (key !== null) seenPassKeys.add(key);
+      } else if (key !== null) {
         if (seenPassKeys.has(key)) continue;
         seenPassKeys.add(key);
       }
@@ -1175,13 +1266,18 @@ export class GhGitHubReader implements T.GitHubReader {
       };
       if (!isBugbot(comment)) continue;
       const key = passKey(comment);
+      const bugIds = extractBugbotBugIds(body);
       const mentionedCommit = extractReviewedCommitSha(body);
       const coveredByInline =
         (key !== null && inlineBugbotPassKeys.has(key)) ||
         (mentionedCommit !== null &&
           hasMatchingCommitId(inlineBugbotCommitIds, mentionedCommit));
       if (isNonBlockingBugbotSummary(body, coveredByInline)) continue;
-      if (key !== null) {
+      if (bugIds.length > 0) {
+        if (bugIds.every((bugId) => seenBugbotBugIds.has(bugId))) continue;
+        for (const bugId of bugIds) seenBugbotBugIds.add(bugId);
+        if (key !== null) seenPassKeys.add(key);
+      } else if (key !== null) {
         if (seenPassKeys.has(key)) continue;
         seenPassKeys.add(key);
       }
@@ -1208,8 +1304,8 @@ export class GhGitHubReader implements T.GitHubReader {
     const oids = rawCommits.map((item, index) =>
       string(at(item, ["sha"]), `pull.commits[${index}].sha`)
     );
-    const headSha = await this.resolveHeadSha(context);
-    const snapshot = await this.restRollupSnapshot(context);
+    const headSha = await this.resolveHeadSha(context, "rollups");
+    const snapshot = await this.restRollupSnapshot(context, headSha);
     const headState = aggregateRollupState(
       snapshot.checks,
       snapshot.combinedStatusState,
@@ -1253,8 +1349,10 @@ export class GhGitHubReader implements T.GitHubReader {
       ]),
       context
     );
+    const key = prCacheKey(context);
     if (facts.headRefOid !== null)
-      this.headShaCache.set(prCacheKey(context), facts.headRefOid);
+      this.headShaCache.set(key, { sha: facts.headRefOid, usedBy: new Set() });
+    else this.headShaCache.delete(key);
     return facts;
   }
   async openPullRequests(
@@ -1321,40 +1419,37 @@ export class GhGitHubReader implements T.GitHubReader {
     if (after !== null) argv.push("-f", `after=${after}`);
     try {
       const value = await this.runJson(argv);
-      if (hasGraphqlErrors(value)) {
-        if (after !== null) throw graphqlError(value.errors);
+      if (hasGraphqlErrors(value)) throw graphqlError(value.errors);
+      const commits = list(
+        at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
+        "commits.nodes"
+      );
+      if (commits.length === 0) return { checks: [], endCursor: null };
+      const commit = record(
+        at(commits[commits.length - 1], ["commit"]),
+        "commit"
+      );
+      if (commit.statusCheckRollup === null) {
+        if (after !== null) missing("commit.statusCheckRollup", null);
       } else {
-        const commits = list(
-          at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
-          "commits.nodes"
+        const contexts = record(
+          at(commit, ["statusCheckRollup", "contexts"]),
+          "contexts"
         );
-        if (commits.length === 0) return { checks: [], endCursor: null };
-        const commit = record(
-          at(commits[commits.length - 1], ["commit"]),
-          "commit"
+        const checks = list(contexts.nodes, "contexts.nodes")
+          .map(mapRollupNode)
+          .filter((check): check is T.Check => check !== null);
+        const page = record(contexts.pageInfo, "contexts.pageInfo");
+        if (typeof page.hasNextPage !== "boolean")
+          missing("contexts.pageInfo.hasNextPage", page.hasNextPage);
+        const cursor = optionalString(
+          page.endCursor,
+          "contexts.pageInfo.endCursor"
         );
-        if (commit.statusCheckRollup === null) {
-          if (after !== null) missing("commit.statusCheckRollup", null);
-        } else {
-          const contexts = record(
-            at(commit, ["statusCheckRollup", "contexts"]),
-            "contexts"
-          );
-          const checks = list(contexts.nodes, "contexts.nodes")
-            .map(mapRollupNode)
-            .filter((check): check is T.Check => check !== null);
-          const page = record(contexts.pageInfo, "contexts.pageInfo");
-          if (typeof page.hasNextPage !== "boolean")
-            missing("contexts.pageInfo.hasNextPage", page.hasNextPage);
-          const cursor = optionalString(
-            page.endCursor,
-            "contexts.pageInfo.endCursor"
-          );
-          return {
-            checks,
-            endCursor: page.hasNextPage && cursor ? cursor : null,
-          };
-        }
+        return {
+          checks,
+          endCursor: page.hasNextPage && cursor ? cursor : null,
+        };
       }
     } catch (error) {
       if (after !== null || !isGraphqlRejection(error, "rollup")) throw error;
@@ -1370,11 +1465,8 @@ export class GhGitHubReader implements T.GitHubReader {
     if (after !== null) argv.push("-f", `after=${after}`);
     try {
       const value = await this.runJson(argv);
-      if (hasGraphqlErrors(value)) {
-        if (after !== null) throw graphqlError(value.errors);
-      } else {
-        return parseReviewThreadPage(value);
-      }
+      if (hasGraphqlErrors(value)) throw graphqlError(value.errors);
+      return parseReviewThreadPage(value);
     } catch (error) {
       if (after !== null || !isGraphqlRejection(error, "threads")) throw error;
     }
@@ -1387,29 +1479,28 @@ export class GhGitHubReader implements T.GitHubReader {
       const value = await this.runJson(
         graphqlArgs(PR_COMMIT_STATUS_QUERY, context)
       );
-      if (!hasGraphqlErrors(value)) {
-        const commits = list(
-          at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
-          "commits.nodes"
-        );
-        const parsed = commits.map((item, index) => {
-          const commit = record(at(item, ["commit"]), `commits[${index}].commit`);
-          const rollup = commit.statusCheckRollup;
-          return {
-            oid: string(commit.oid, `commits[${index}].oid`),
-            state:
-              rollup === null
-                ? null
-                : nullableEnum(
-                    at(rollup, ["state"]),
-                    ROLLUP_STATES,
-                    `commits[${index}].statusCheckRollup.state`
-                  ),
-          };
-        });
-        if (!(parsed.length > 0 && parsed.every((commit) => commit.state === null)))
-          return parsed;
-      }
+      if (hasGraphqlErrors(value)) throw graphqlError(value.errors);
+      const commits = list(
+        at(value, ["data", "repository", "pullRequest", "commits", "nodes"]),
+        "commits.nodes"
+      );
+      const parsed = commits.map((item, index) => {
+        const commit = record(at(item, ["commit"]), `commits[${index}].commit`);
+        const rollup = commit.statusCheckRollup;
+        return {
+          oid: string(commit.oid, `commits[${index}].oid`),
+          state:
+            rollup === null
+              ? null
+              : nullableEnum(
+                  at(rollup, ["state"]),
+                  ROLLUP_STATES,
+                  `commits[${index}].statusCheckRollup.state`
+                ),
+        };
+      });
+      if (!(parsed.length > 0 && parsed.every((commit) => commit.state === null)))
+        return parsed;
     } catch (error) {
       if (!isGraphqlRejection(error, "rollup")) throw error;
     }

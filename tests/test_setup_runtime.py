@@ -1396,6 +1396,19 @@ class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
                 self.assertFalse(res_direct["shim_detected"])
                 self.assertEqual(Path(res_direct["resolved_python"]).resolve(), direct_exe.resolve())
 
+    def test_python_shim_precedence_prefers_later_python3_over_earlier_python(self):
+        with isolated_home() as tmp_home:
+            shim_dir = tmp_home / "opt" / "pyenv" / "shims"
+            direct_dir = tmp_home / "opt" / "pyenv" / "versions" / "3.12.16" / "bin"
+            self._make_exec_script(shim_dir, "python")
+            direct_py3 = self._make_exec_script(direct_dir, "python3")
+
+            res = setup_runtime.check_python_shim_precedence(
+                path_env=os.pathsep.join([str(shim_dir), str(direct_dir)])
+            )
+            self.assertFalse(res["shim_detected"])
+            self.assertEqual(Path(res["resolved_python"]).resolve(), direct_py3.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

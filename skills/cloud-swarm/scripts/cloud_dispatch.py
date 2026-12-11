@@ -885,19 +885,47 @@ def _is_vertex_only_model(model: Optional[str]) -> bool:
     return bool(cleaned and ((is_partner_model and is_partner_model(cleaned)) or "deepseek" in cleaned.lower()))
 
 
+def _all_tasks_specify_concrete_model(tasks: Sequence[Any]) -> bool:
+    if not tasks:
+        return False
+    for task in tasks:
+        if not isinstance(task, dict):
+            return False
+        raw_tm = task.get("model")
+        if not isinstance(raw_tm, str) or not raw_tm.strip():
+            return False
+        if raw_tm.strip().lower() in ("inherit", "auto", "inherit-parent"):
+            return False
+    return True
+
+
 def validate_no_vertex_models(
     model: Optional[str] = None,
     tasks: Sequence[Any] = (),
 ) -> None:
-    if _is_vertex_only_model(model):
+    if not _all_tasks_specify_concrete_model(tasks) and _is_vertex_only_model(model):
         raise ValueError(
             f"Model '{model}' requires Vertex AI and cannot be run with --no-vertex."
         )
     for idx, task in enumerate(tasks):
-        if isinstance(task, dict) and _is_vertex_only_model(task.get("model")):
-            raise ValueError(
-                f"Task {idx} model '{task['model'].strip()}' requires Vertex AI and cannot be run with --no-vertex."
+        if isinstance(task, dict):
+            raw_tm = task.get("model")
+            effective_tm = (
+                resolve_swarm_model(cli_model=raw_tm.strip(), parent_model=model)
+                if isinstance(raw_tm, str) and raw_tm.strip()
+                else raw_tm
             )
+            if _is_vertex_only_model(effective_tm):
+                display = (
+                    raw_tm.strip()
+                    if isinstance(raw_tm, str)
+                    and raw_tm.strip()
+                    and raw_tm.strip().lower() not in ("inherit", "auto", "inherit-parent")
+                    else effective_tm
+                )
+                raise ValueError(
+                    f"Task {idx} model '{display}' requires Vertex AI and cannot be run with --no-vertex."
+                )
 
 
 def _urlopen_with_backoff(
@@ -1123,6 +1151,7 @@ def run_preflight(
     no_vertex: bool = False,
     tasks: Sequence[Any] = (),
     explicit_vertex_location: Optional[bool] = None,
+    secret_backed_api_key: bool = False,
 ) -> None:
     print("[PRE-FLIGHT] Verifying cloud swarm credentials, quota tiers, repository access, and GCS bucket...", flush=True)
 
@@ -1133,7 +1162,7 @@ def run_preflight(
     )
     has_top_model = isinstance(model, str) and bool(model.strip())
     candidate_models: List[str] = []
-    if has_top_model:
+    if has_top_model and not (no_vertex and _all_tasks_specify_concrete_model(tasks)):
         candidate_models.append(model.strip())
     for task in tasks:
         if isinstance(task, dict):
@@ -1324,6 +1353,9 @@ def run_preflight(
                 raise RuntimeError(f"Vertex AI connection error{attempt_note}: {exc}") from exc
     else:
         if not gemini_api_key:
+            if secret_backed_api_key:
+                print("  GEMINI_API_KEY configured via Secret Manager; skipping local key ping.", flush=True)
+                return
             if dry_run:
                 print("  [DRY-RUN] GEMINI_API_KEY not set; skipping live quota ping during dry-run.")
                 return
@@ -1752,11 +1784,19 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         runtime_model=runtime_cfg.get("model"),
         parent_model=getattr(args, "parent_model", None),
     )
-    raw_explicit_loc = args.vertex_location or runtime_cfg.get("vertex_location")
-    explicit_vertex_loc = (
-        raw_explicit_loc.strip()
-        if isinstance(raw_explicit_loc, str) and raw_explicit_loc.strip()
+    cli_vertex_loc = (
+        args.vertex_location.strip()
+        if isinstance(args.vertex_location, str) and args.vertex_location.strip()
         else None
+    )
+    raw_cfg_loc = runtime_cfg.get("vertex_location")
+    cfg_vertex_loc = (
+        raw_cfg_loc.strip()
+        if isinstance(raw_cfg_loc, str) and raw_cfg_loc.strip()
+        else None
+    )
+    explicit_vertex_loc = cli_vertex_loc or (
+        cfg_vertex_loc if cfg_vertex_loc and cfg_vertex_loc.lower() != "global" else None
     )
     if explicit_vertex_loc:
         vertex_location = explicit_vertex_loc
@@ -1764,10 +1804,6 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         vertex_location = _default_location_for_model(model, region)
 
     if args.no_vertex:
-        try:
-            validate_no_vertex_models(model=model)
-        except ValueError as exc:
-            parser.error(str(exc))
         use_vertex = False
     else:
         use_vertex = args.vertex or runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
@@ -1934,33 +1970,6 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     gh_token = get_gh_token()
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
-    should_run_preflight = args.preflight or (not args.no_preflight and not args.dry_run)
-    if should_run_preflight:
-        try:
-            run_preflight(
-                repo_url=repo_url,
-                gh_token=gh_token,
-                use_vertex=use_vertex,
-                gemini_api_key=gemini_api_key,
-                project=project,
-                region=region,
-                model=model,
-                dry_run=args.dry_run,
-                vertex_location=vertex_location,
-                base_branch=args.base_branch,
-                gcs_bucket=gcs_bucket,
-                runtime=runtime_cfg.get("runtime", "cloud-run"),
-                no_vertex=args.no_vertex,
-                tasks=tasks_list,
-                explicit_vertex_location=bool(explicit_vertex_loc),
-            )
-        except RuntimeError as exc:
-            print(f"Error [Pre-Flight]: {exc}", file=sys.stderr)
-            sys.exit(1)
-        if args.preflight and not args.dry_run:
-            print("Pre-flight checks passed successfully.")
-            return
-
     secrets_mapping: Optional[Dict[str, str]] = None
     if getattr(args, "set_secrets", None):
         secrets_mapping = {}
@@ -1999,6 +2008,35 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             secrets_mapping = dict(cfg_sec)
 
     active_secret_keys = extract_secret_keys(secrets_mapping, getattr(args, "set_secrets", None))
+    secret_backed_api_key = any(str(k).strip().upper() == "GEMINI_API_KEY" for k in active_secret_keys)
+
+    should_run_preflight = args.preflight or (not args.no_preflight and not args.dry_run)
+    if should_run_preflight:
+        try:
+            run_preflight(
+                repo_url=repo_url,
+                gh_token=gh_token,
+                use_vertex=use_vertex,
+                gemini_api_key=gemini_api_key,
+                project=project,
+                region=region,
+                model=model,
+                dry_run=args.dry_run,
+                vertex_location=vertex_location,
+                base_branch=args.base_branch,
+                gcs_bucket=gcs_bucket,
+                runtime=runtime_cfg.get("runtime", "cloud-run"),
+                no_vertex=args.no_vertex,
+                tasks=tasks_list,
+                explicit_vertex_location=bool(explicit_vertex_loc),
+                secret_backed_api_key=secret_backed_api_key,
+            )
+        except RuntimeError as exc:
+            print(f"Error [Pre-Flight]: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.preflight and not args.dry_run:
+            print("Pre-flight checks passed successfully.")
+            return
 
     if not repo_url:
         print("Error: Git repo URL not provided and could not be inferred from remote.origin.url", file=sys.stderr)
@@ -2077,9 +2115,11 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
 
     if model:
         if model.lower().strip() in DEEPSEEK_CANONICAL_ALIASES:
-            env_vars["MODEL_OVERRIDE"] = "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas"
+            resolved_override = "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas"
         else:
-            env_vars["MODEL_OVERRIDE"] = model
+            resolved_override = model
+        env_vars["MODEL_OVERRIDE"] = resolved_override
+        env_vars["DEFAULT_SWARM_MODEL"] = resolved_override
 
     dispatch_cmd = build_gcloud_command(
         job_name=job_name,
