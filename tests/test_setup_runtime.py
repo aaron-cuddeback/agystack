@@ -1477,6 +1477,11 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
             "claude-sonnet-4-6",
             "claude-3-7-sonnet@20250219",
             "gpt-oss-120b",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-3.7-flash",
+            "glm-5-3-flash",
+            "deepseek-r1-maas",
         ):
             with self.subTest(valid=valid):
                 self.assertTrue(setup_runtime.is_valid_model_token(valid))

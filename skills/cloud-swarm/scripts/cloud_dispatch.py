@@ -1449,6 +1449,8 @@ def _resolve_configured_swarm_model(agystack_models_path: Optional[Path] = None)
         else None
     )
     parsed = setup_rt.parse_model_config(config_path=explicit_path)
+    if parsed.get("installed") and not parsed.get("ok") and parsed.get("invalid_entries"):
+        raise ValueError(parsed.get("error") or "Invalid model configuration in agystack-models.md")
     roles = parsed.get("roles") or {}
     for role_key, models in roles.items():
         if "swarm worker" in role_key.lower() and models:
@@ -1725,11 +1727,15 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     region = args.region or runtime_cfg.get("region") or "us-central1"
     project = args.project or runtime_cfg.get("project_id")
     parallelism = args.parallelism if args.parallelism is not None else runtime_cfg.get("parallelism", 16)
-    model = resolve_swarm_model(
-        cli_model=args.model,
-        runtime_model=runtime_cfg.get("model"),
-        parent_model=getattr(args, "parent_model", None),
-    )
+    try:
+        model = resolve_swarm_model(
+            cli_model=args.model,
+            runtime_model=runtime_cfg.get("model"),
+            parent_model=getattr(args, "parent_model", None),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     cli_vertex_loc = (
         args.vertex_location.strip()
         if isinstance(args.vertex_location, str) and args.vertex_location.strip()

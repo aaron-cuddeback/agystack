@@ -938,6 +938,65 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         finally:
             f_path.unlink(missing_ok=True)
 
+    def test_resolve_swarm_model_rejects_invalid_agystack_models_entries(self):
+        for content in (
+            "swarm workers: gemini-99-bogus\n",
+            "swarm workers:\n",
+        ):
+            with self.subTest(content=content.strip()):
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+                    f.write(content)
+                    bad_file = Path(f.name)
+                try:
+                    with self.assertRaises(ValueError) as ctx:
+                        resolve_swarm_model(runtime_model="inherit", agystack_models_path=bad_file)
+                    self.assertIn("Invalid model configuration", str(ctx.exception))
+                finally:
+                    bad_file.unlink(missing_ok=True)
+
+    def test_resolve_swarm_model_comment_only_agystack_models_falls_back(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+            f.write("# empty\n")
+            comment_file = Path(f.name)
+        try:
+            env_clean = {k: v for k, v in os.environ.items() if k not in ("ANTIGRAVITY_MODEL", "ACTIVE_PARENT_MODEL", "GEMINI_MODEL")}
+            with patch.dict(os.environ, env_clean, clear=True):
+                resolved = resolve_swarm_model(runtime_model="inherit", agystack_models_path=comment_file)
+                self.assertEqual(resolved, "gemini-3.8-flash")
+        finally:
+            comment_file.unlink(missing_ok=True)
+
+    def test_resolve_swarm_model_accepts_legacy_cloud_swarm_models_in_config(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+            f.write("swarm workers: gemini-2.5-flash\n")
+            cfg_file = Path(f.name)
+        try:
+            resolved = resolve_swarm_model(runtime_model="inherit", agystack_models_path=cfg_file)
+            self.assertEqual(resolved, "gemini-2.5-flash")
+        finally:
+            cfg_file.unlink(missing_ok=True)
+
+    def test_cloud_dispatch_main_exits_cleanly_on_invalid_agystack_models(self):
+        import cloud_dispatch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ws = Path(tmp_dir)
+            bad_cfg = ws / "agystack-models.md"
+            bad_cfg.write_text("swarm workers: gemini-99-bogus\n", encoding="utf-8")
+            stderr_buf = io.StringIO()
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(ws)
+                with patch.dict(os.environ, {"HOME": str(ws)}, clear=False), patch(
+                    "sys.argv", ["cloud_dispatch.py", "--dry-run"]
+                ), patch("sys.stderr", stderr_buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        cloud_dispatch.main()
+                    self.assertEqual(cm.exception.code, 1)
+            finally:
+                os.chdir(old_cwd)
+            self.assertIn("Error: Invalid model configuration", stderr_buf.getvalue())
+
     def test_worker_resolve_model_per_task_and_alias(self):
         # 1. Per-task override in task_item takes highest precedence
         task_with_model = {"type": "agent", "model": "gemini-3.1-pro"}

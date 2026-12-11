@@ -217,6 +217,26 @@ MODEL_PRESETS: dict[str, dict[str, list[str]]] = {
 }
 
 _PARTNER_MODEL_PREFIXES = ("claude-opus", "claude-sonnet", "claude-3")
+_CLOUD_SWARM_LEGACY_AND_TIER3_MODELS = frozenset({
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash-lite",
+    "gemini-3.7-flash",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+    "gemini-2.0-flash",
+    "glm-5-3-flash",
+    "glm-5.3-flash",
+    "glm-5.3",
+    "llama-3.3-70b",
+    "llama-3.3-70b-instruct",
+    "llama-3.3",
+    "deepseek-r1-maas",
+    "deepseek-v4.1-flash-maas@001",
+    "fable",
+    "fable-5-1",
+    "fable-5.1",
+})
 _EFFORT_CAPABLE_TOKENS = frozenset({
     "neon",
     "gemini-neon",
@@ -245,7 +265,11 @@ def is_valid_model_token(raw_model: str) -> bool:
     if thought_level is not None:
         return base_token in _EFFORT_CAPABLE_TOKENS
     is_partner = base_token.startswith(_PARTNER_MODEL_PREFIXES) or base_token == "gpt-oss-120b"
-    return (base_token in _CANONICAL_BASE_MODELS and base_token != "") or is_partner
+    return (
+        (base_token in _CANONICAL_BASE_MODELS and base_token != "")
+        or base_token in _CLOUD_SWARM_LEGACY_AND_TIER3_MODELS
+        or is_partner
+    )
 
 
 def normalize_model_for_surface(
