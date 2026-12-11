@@ -77,17 +77,10 @@ For 8 or fewer independent parallel workers, verification lanes, or candidate ra
 
 ### Recipe
 
-1. **Batch Spawn.** Dispatch all workers as concurrent `invoke_subagent` calls in one turn with flat parameters `TypeName: "poteto-agent"` (fall back to `TypeName: "self"` when `poteto-agent` is not registered on the host, or `TypeName: "research"` for read-only work), `Role: "Worker (<slice>)"`, `Workspace: "branch"`, and the model resolved from `swarm workers` in `~/.gemini/config/plugins/agystack/agystack-models.md` (default `flash`). When the host blocks `Workspace: "branch"` (such as cloud devboxes), create one explicit temporary `git worktree` checkout per concurrent writer and spawn each worker with `Workspace: "inherit"` pointed at its assigned worktree path.
+1. **Batch Spawn.** Dispatch all workers as concurrent `invoke_subagent` calls in one turn with flat parameters `TypeName: "poteto-agent"` (fall back to `TypeName: "self"` when `poteto-agent` is not registered on the host, or `TypeName: "research"` for read-only work), `Role: "Worker (<slice>)"`, `Workspace: "branch"`, and the model resolved from `swarm workers` in `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` (default `flash`). When the host blocks `Workspace: "branch"` (such as cloud devboxes), create one explicit temporary `git worktree` checkout per concurrent writer and spawn each worker with `Workspace: "inherit"` pointed at its assigned worktree path.
 2. **Standalone Brief, SHAs, and Measurement Method.** Give each writing worker its own writable workspace (`Workspace: "branch"`, or an explicit temporary `git worktree` checkout with `Workspace: "inherit"` when `Workspace: "branch"` is blocked). When concurrent local worktrees equal or exceed host CPU cores (`W >= nproc`), instruct workers to run targeted single-process test runs (`pytest -n 0`) per worktree instead of nested `-n auto` to prevent CPU oversubscription. Every brief stands alone with goal, scope, exact slice or race arm, verification command, and report format (`PASS`, `ISSUES`, or `BLOCKED` with evidence). A worker proving a defect lists every provable issue, not only the first. When workers verify or measure commits, name the exact SHAs in each brief, and for measurements also name the method, including sample count, what one sample is, and execution order. Require every worker to echo both in its `send_message` result.
 3. **Mandatory Reporting Contract.** In each worker's prompt, provide `{PARENT_CONVERSATION_ID}` and mandate that upon completing work and verification, the worker MUST invoke `send_message` with `Recipient: "{PARENT_CONVERSATION_ID}"` and its findings and status.
-4. **Reactive Watchdog Protocol.**
-   - Where offline OAuth is available, arm a one-off `create_trigger` watchdog deadline (`schedule_type: "one_off"`, `fire_time` 300 to 600 seconds ahead, `resume_current_conversation: true`) before yielding, and cancel it with `delete_trigger` once all workers report.
-   - In ephemeral cloud devboxes where offline OAuth is unavailable, use native reactive `invoke_subagent` wakeup without calling `create_trigger`. Check elapsed wall-clock time on each arriving worker wakeup in multi-worker fan-outs. When a lone worker or full-hang deadline must self-wake without calling `create_trigger`, launch one async background `run_command` OS sleep timer (`sleep 300`, `IsDaemon: false`) before yielding with `tool_calls: []`, and cancel that OS sleep process via `manage_task` (`Action: "kill"`) once all subagents report.
-   - When the 300-second deadline fires via background OS sleep completion or elapsed wall-clock check on wakeup, or when the `create_trigger` watchdog fires, inspect `manage_subagents` (`Action: "list"`). Do not kill a `running` worker whose `stateDetail` shows active tool execution or worktree progress; terminate workers with `manage_subagents` (`Action: "kill"`) only when they sit in `error` or `idle` without messaging, or when a `pro` worker creates zero output files or brain directory state after 300 seconds.
-   - Yield the coordinator turn immediately by outputting a brief non-empty status sentence with ZERO tool calls (`tool_calls: []`), because empty output text with zero tool calls fails model output validation.
-   - On each `send_message` arrival, process results and yield immediately with a brief non-empty status sentence and ZERO tool calls (`tool_calls: []`) while workers remain active.
-   - Keep `manage_task` strictly for background `run_command` OS processes (`list`, `status`, `send_input`, `kill`), never for triggers or subagents.
-   - See Rule 4 in `rules/AGENTS.md` for full reactive wakeup and watchdog rules.
+4. **Reactive Watchdog Protocol.** Arm any `create_trigger` watchdog (or a background `run_command` `sleep 300` timer where offline OAuth is unavailable), yield immediately with a brief non-empty status sentence and ZERO tool calls (`tool_calls: []`), and cancel active watchdogs once all workers report. Follow [Subagent Lifecycle & Cancellation Safeguards](#subagent-lifecycle--cancellation-safeguards) for the full wakeup, timeout diagnosis, and `manage_task` vs `manage_subagents` rules.
 5. **Aggregation, `N-1` Dropout Rule, and Echo Gate.**
    - If a worker drops out or fails to report before the watchdog deadline (`manage_subagents(Action: "list")`), proceed with `N-1` and record the dropout explicitly.
    - Drop any result that omits the exact SHAs or measurement method named in its brief, and respawn that worker once. After a second miss, record a gap. A gap never counts as a pass.
@@ -198,63 +191,32 @@ Inspect any non-zero skipped test count before claiming local checks match CI. R
 
 ## Models
 
-Antigravity subagents and Dynamic Workflows use native model tiers (`inherit`, `pro`, `flash`, `flash_lite`), while `/cloud-swarm` and native `/swarm` accept concrete model identifiers and effort suffixes.
+Antigravity subagents and Dynamic Workflows use model tiers (`inherit`, `pro`, `flash`, `flash_lite`), while `/cloud-swarm` and native `/swarm` accept concrete model identifiers and effort suffixes.
 
-### Universal `invoke_subagent` Tiers
-
-- `inherit` (Inherits the active parent model, such as `Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Hydrogen`, or `Orchestrator`)
-- `pro` (High-capability tier: deep reasoning, complex architecture, and hard tasks)
-- `flash` (Balanced fast tier: fast exploration, standard implementation, and high-volume checks)
-- `flash_lite` (Lightweight tier: fast mechanical scans and lookups)
-
-### Flagship Antigravity Models & Gemini 4 Effort Suffixes
-
-Per Google Antigravity's model catalog (`https://antigravity.google/docs/models.md`), `agystack-models.md` supports Gemini 4 family identifiers with optional `-low`, `-medium`, `-high`, or `-xhigh` effort suffixes:
-
-- **Gemini 4 Neon** (`gemini-4-neon-{low,medium,high,xhigh}`, up to 512K context): Flagship reasoning and coding model on paid Google AI Pro, Google AI Ultra, and Gemini Enterprise.
-- **Gemini 4 Carbon** (`gemini-4-carbon-{low,medium,high}`): Frontier reasoning and systems engineering model included on paid Google AI Pro, Google AI Ultra, and Gemini Enterprise.
-- **Gemini 4 Hydrogen** (`gemini-4-hydrogen-{low,medium,high,xhigh}`): Fast default model available on all plans (Free, Plus, Pro, Ultra, Enterprise).
-- **Orchestrator** (`gemini-pro-orchestrator`): Model selector mode (Pro, Ultra, Enterprise) pairing a frontier planner (`Gemini 4 Neon`, `Gemini 4 Carbon`, or `Claude Opus 5.5`; Enterprise pairs `Gemini 4 Carbon` High with `Gemini 4 Hydrogen` High) with a faster executor (`Gemini 4 Hydrogen` or `Claude Sonnet 5.5`) inside one conversation.
-- **Claude Opus 5.5 (thinking)** and **Claude Sonnet 5.5 (thinking)**: Partner reasoning models available on non-trial paid plans.
-- **Deprecated models (leaving November 30, 2026)**: `Gemini 3.8 Flash`, `Gemini 4 Argon`, `Claude 4.6`, and `GPT-OSS-120b`. `setup_runtime.py`, `cloud_dispatch.py`, and `cloud_worker.py` retain backward-compatible alias normalization for legacy strings (`gemini-4-argon-*`, `gemini-3.8-flash-*`) so existing configs keep working.
+- **Universal `invoke_subagent` tiers:** `inherit` (inherits parent model), `pro` (deep reasoning and architecture), `flash` (fast exploration and generation), and `flash_lite` (lightweight scans).
+- **Flagship Antigravity models & effort suffixes:** `agystack-models.md` supports **Gemini 4 Neon** (`gemini-4-neon-{low,medium,high,xhigh}`, 512K context), **Gemini 4 Carbon** (`gemini-4-carbon-{low,medium,high}`), **Gemini 4 Hydrogen** (`gemini-4-hydrogen-{low,medium,high,xhigh}`, default on all plans), **Orchestrator** (`gemini-pro-orchestrator`, pairing a frontier planner and fast executor), and paid partner models (`Claude Opus 5.5 (thinking)`, `Claude Sonnet 5.5 (thinking)`). Legacy `gemini-4-argon-*` and `gemini-3.8-flash-*` aliases remain normalized until November 30, 2026.
 
 ### Cross-Surface Boundary Translation
 
-Because each execution surface enforces its own schema, model identifiers configured in `agystack-models.md` translate deterministically at each tool boundary (`setup_runtime.normalize_model_for_surface`):
+Resolve configured `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` entries deterministically for any tool boundary via `setup_runtime.py --resolve-models` (`setup_runtime.normalize_model_for_surface`):
 
-| Configured `agystack-models.md` Entry | `invoke_subagent` (`Model` enum) | `/cloud-swarm` (Vertex AI / AI Studio) | Native `swarm` |
-| --- | --- | --- | --- |
-| `inherit` / `auto` | `inherit` | Active parent base model or default | `inherit` |
-| `pro` / `gemini-4-neon` / `gemini-4-neon-{low,medium,high,xhigh}` | `pro` | `gemini-3.1-pro` / `gemini-4-neon` (suffix stripped) | `gemini-4-neon-high` (or exact suffixed ID) |
-| `gemini-4-carbon` / `gemini-4-carbon-{low,medium,high}` | `pro` | `gemini-4-carbon` (suffix stripped) | `gemini-4-carbon-high` (or exact suffixed ID) |
-| `flash` / `gemini-4-hydrogen` / `gemini-4-hydrogen-{low,medium,high,xhigh}` | `flash` | `gemini-3.8-flash` / `gemini-4-hydrogen` (suffix stripped) | `gemini-4-hydrogen-medium` (or exact suffixed ID) |
-| `gemini-4-argon` / `gemini-4-argon-{low,medium,high}` (legacy; Nov 30, 2026) | `inherit` | `gemini-4-argon` (suffix stripped) | `gemini-4-argon-high` (or exact suffixed ID) |
-| `gemini-3.8-flash` / `gemini-3.8-flash-high` (legacy; Nov 30, 2026) | `flash` | `gemini-3.8-flash` (suffix stripped) | `gemini-3.8-flash-high` |
-| `flash_lite` / `gemini-3.1-flash-lite` | `flash_lite` | `gemini-3.1-flash-lite` | `gemini-3.1-flash-lite` |
-| `orchestrator` / `gemini-pro-orchestrator*` | `inherit` | Active parent base model or default | `gemini-pro-orchestrator-g1-pro` (or exact ID) |
+```bash
+python3 skills/setup-agystack/scripts/setup_runtime.py --resolve-models --surface invoke_subagent
+```
+
+`--surface` accepts `invoke_subagent`, `cloud_swarm` (strips effort suffixes), or `native_swarm` (keeps exact effort-suffixed IDs). Keep panels diverse across configured entries; one subagent runs per list item.
 
 ### Quota / Single-Tier Fallback
 
 If an account only has access to a single model tier (such as Gemini 4 Hydrogen) or encounters HTTP 429 `RESOURCE_EXHAUSTED` when spawning a `pro` or `flash` subagent via `invoke_subagent`, fall back immediately to `Model: "inherit"` so all subagents and multi-reviewer panel slots complete on the active session model without dropping coverage.
 
-| Role / Intent | Antigravity Model Tier |
-| --- | --- |
-| Primary reasoning / difficult tasks | `inherit` (runs on your active chat model, e.g. Gemini 4 Neon, Gemini 4 Carbon, or Orchestrator) |
-| Fast mechanical scanning / exploration | `flash` or `flash_lite` (or `gemini-4-hydrogen-medium`) |
-| Deep judgment, prose, architecture | `inherit` or `pro` (or `gemini-4-neon-xhigh`, `gemini-4-carbon-high`) |
-| Multi-model review panels | Diverse combination across `inherit`, `flash`, and `pro` (or Neon, Carbon, Hydrogen) |
-
-Read per-role overrides from `~/.gemini/config/plugins/agystack/agystack-models.md` (or `.agents/plugins/agystack/agystack-models.md`). If a line is missing, use the defaults above.
-
-Keep panels diverse across available tiers (`inherit`, `flash`, `pro`). One subagent runs per list entry.
-
 ## Antigravity Slash Commands & Multi-Agent Capabilities
 
 ### User-Facing Slash Commands vs Programmatic Tools
 
-There is a strict boundary between user-facing slash commands and programmatic agent tools.
-- **User-Facing Slash Commands (`/run-workflow`, `/swarm`, `/boost`, `/teamwork`, `/interrogate`, `/schedule`).** UI shortcuts entered directly by human users into the Antigravity chat prompt. Agents cannot execute slash commands as tool calls. Instead, agents recommend slash commands when appropriate or run the underlying programmatic tools.
-- **Programmatic Tools (`invoke_subagent`, `run_workflow`, `run_command`, `manage_task`, `create_trigger`, `delete_trigger`, `ask_question`).** Callable tools executed by agents within tool turns. Multi-agent workflows, code reviews, and background tasks run through these tools (`run_workflow` only where Dynamic Workflows are enabled, and `create_trigger` where offline OAuth is configured).
+Antigravity separates user-facing chat slash commands from programmatic agent tools:
+- **User-Facing Slash Commands (`/run-workflow`, `/swarm`, `/boost`, `/teamwork`, `/interrogate`, `/schedule`).** Shortcuts typed by human users in chat; agents recommend them or invoke the underlying programmatic tools.
+- **Programmatic Tools (`invoke_subagent`, `run_workflow`, `run_command`, `manage_task`, `create_trigger`, `delete_trigger`, `ask_question`).** Callable agent tools (`run_workflow` only where Dynamic Workflows are enabled, and `create_trigger` where offline OAuth is configured).
 
 | Capability | Plan | Best For | Mechanics |
 | --- | --- | --- | --- |
@@ -268,20 +230,18 @@ There is a strict boundary between user-facing slash commands and programmatic a
 
 ### Antigravity Python SDK (`google-antigravity`)
 
-For programmatic agent runners or eval runners built on the `google-antigravity` Python SDK, configure these fields.
-- Configure local sessions with `LocalAgentConfig`, `CapabilitiesConfig`, `SubagentConfig`, `skills_paths`, and `BuiltinTools`.
-- Point `skills_paths` at this plugin's `skills/` directory to load agystack skills deterministically inside SDK-driven agents.
+For programmatic agent or eval runners built on the `google-antigravity` Python SDK, configure `LocalAgentConfig`, `CapabilitiesConfig`, `SubagentConfig`, `skills_paths` (pointing to this plugin's `skills/` directory), and `BuiltinTools`.
 
 ### agystack Skills vs Native Platform Modes
 
-agystack skills (`/interrogate`, `/arena`, `/architect`, `/cloud-swarm`) build directly on Antigravity tools (`invoke_subagent`, `run_command`, `create_trigger`, `delete_trigger`, Brain Artifacts, and `run_workflow` where Dynamic Workflows are enabled). They orchestrate independent subagents across isolated context windows, diverse model tiers (`pro`, `flash`, `inherit`), and separate workspaces (`Workspace: "branch"`, explicit temporary `git worktree` checkouts with `Workspace: "inherit"`, or Cloud Run containers) with automated verification and synthesis.
+agystack skills (`/interrogate`, `/arena`, `/architect`, `/cloud-swarm`) compose native Antigravity tools (`invoke_subagent`, `run_command`, `create_trigger`, `delete_trigger`, Brain Artifacts, and `run_workflow` where Dynamic Workflows are enabled) across isolated context windows, diverse model tiers, and isolated workspaces (`Workspace: "branch"`, temporary `git worktree` checkouts with `Workspace: "inherit"`, or Cloud Run containers).
 
 ## Paths
 
 | Artifact / Config | Antigravity Path |
 | --- | --- |
-| Role models configuration | `~/.gemini/config/plugins/agystack/agystack-models.md` |
-| Runtime execution config | `~/.gemini/config/plugins/agystack/agystack-runtime.json` |
+| Role models configuration | `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` |
+| Runtime execution config | `.agents/plugins/agystack/agystack-runtime.json` or `~/.gemini/config/plugins/agystack/agystack-runtime.json` |
 | Agent conversation transcripts | `<appDataDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` (discovered across `~/.gemini/antigravity/brain/`, `~/.gemini/antigravity-ide/brain/`, and `~/.gemini/jetski/brain/`; fall back to `.system_generated/tasks/task-*.log`, `decisions.tsv`, and saved `scratch/` receipts or session digests when `transcript.jsonl` is absent on cloud devboxes) |
 | Session artifacts | `<appDataDir>/brain/<conversation-id>/` |
 | Cloud worker scripts | `skills/cloud-swarm/scripts/` |
@@ -295,24 +255,13 @@ agystack skills (`/interrogate`, `/arena`, `/architect`, `/cloud-swarm`) build d
 
 ## Subagent Execution Policy
 
-agystack enforces strict separation between coordinator planning and subagent code execution.
-
-1. **Mandatory Subagent Delegation for Code Writes.** Delegate all non-trivial code modifications, feature implementations, bug fixes, and refactoring to a subagent (`invoke_subagent` with `TypeName: "poteto-agent"`, falling back to `TypeName: "self"` when `poteto-agent` is not registered on the host, with configured role model) in an isolated context window. The parent agent acts as coordinator by planning, reviewing the subagent's diffs, running verification, and communicating with the user using unslopped prose. Pass purely technical specs, interfaces, and test criteria to the subagent so its context stays free of conversational prose guidelines. A subagent already running as a delegate, or executing in an environment where subagent spawning is disallowed (such as `allow_subagents=False` in cloud workers or subagents without nesting tools), satisfies this invariant by executing and owning the diff directly.
-2. **Iterative Worker Loops vs Fresh Spawns.** Use `send_message` for tight iterative worker loops on sequential adjustments to preserve active worker context and avoid re-reading repository state. Reserve fresh subagent spawns for distinct phase boundaries or clean units of work.
-3. **Mandatory Subagent Fan-Out.** Call `invoke_subagent` for these workflows.
-   - **Adversarial Code Review (`/interrogate`).** Dispatch concurrent reviewers across distinct model tiers (`pro`, `flash`, `inherit`). In-context persona emulation is strictly prohibited.
-   - **Design & Candidate Bakeoffs (`/arena`).** Dispatch parallel subagents in isolated workspaces or scratch paths.
-   - **Large Payload Sweeps (`/cloud-swarm`).** Offload wide search matrices or multi-slice tests to subagents to guard the main context window.
-   - **Blinded Behavioral Evals (`/eval`).** Run candidate tasks blindly through isolated subagents.
-   - **Cross-Model Trail Audits (`/show-me-your-work`).** Dispatch an independent subagent on a different model tier before closing.
+See `rules/AGENTS.md` for delegation thresholds and fan-out requirements. When iterating with an active worker, follow **Iterative Worker Loops vs Fresh Spawns**: use `send_message` for tight sequential adjustments when checkout state is costly to move, and spawn fresh subagents for retries, fix rounds, and phase shifts.
 
 ### Subagent Lifecycle & Cancellation Safeguards
 
-- **Reactive Wakeup.** Antigravity subagents run in isolated background sessions and do not stream chat text to the coordinator. Native reactive wakeup resumes the coordinator both when a subagent calls `send_message` and when an async background `run_command` OS process completes. Never run busy-wait polling loops (`manage_subagents(list)` every few seconds) or tail child transcripts while waiting.
-- **Mechanical Turn Yielding.** Immediately after dispatching local subagents and any watchdog timer, yield the turn by outputting a brief non-empty status sentence with ZERO tool calls (`tool_calls: []`). Yielding empty output text with zero tool calls fails model output validation, and emitting any tool call breaks reactive sleep.
-- **Global Watchdog Deadline.** Where offline OAuth is available, arm a one-off `create_trigger` watchdog deadline (`schedule_type: "one_off"`, `fire_time` 300 to 600 seconds ahead, `resume_current_conversation: true`) before yielding. Incremental completions wake the coordinator without canceling the trigger, and once all workers report, cancel the trigger with `delete_trigger`. In ephemeral cloud devboxes where offline OAuth is unavailable, use native reactive `invoke_subagent` wakeup without calling `create_trigger`. Check elapsed wall-clock time on each arriving worker wakeup in multi-worker fan-outs. When a lone worker or full-hang deadline must self-wake without calling `create_trigger`, launch one async background `run_command` OS sleep timer (`sleep 300`, `IsDaemon: false`) before yielding with `tool_calls: []`, and cancel that OS sleep process via `manage_task` (`Action: "kill"`) once all subagents report. Keep `manage_task` strictly for background `run_command` OS processes (`list`, `status`, `send_input`, `kill`), never for triggers or subagents.
-- **Timeout Diagnosis.** Call `manage_subagents` (`Action: "list"`) ONLY when the configured `create_trigger` watchdog fires, when the 300-second deadline fires via background OS sleep completion or elapsed wall-clock check on wakeup in an ephemeral session, or when an explicit error occurs. Terminate unresponsive workers with `manage_subagents` (`Action: "kill"`, `ConversationIds: [<id>]`) when they exceed the deadline in `error` or `idle` without messaging, or when a `pro` worker creates zero output files or brain directory state after 300 seconds. Read child transcripts only for post-mortem diagnostics, never while waiting.
-- **State-Aware Inspection.** Before calling `manage_subagents(kill)`, inspect `state` and `stateDetail`. If `state` is `running` and `stateDetail` shows an active tool execution (like test runs or compilation), do not kill.
-- **Local Verification Before Teardown.** In candidate races (`/arena`, `/cloud-swarm`, local fan-out), verify the winning candidate's patch locally before tearing down surviving runners.
-- **Phase-Boundary Teardown.** Restrict cancellations strictly to phase transitions (Synthesis or Abort).
-- **Subagent Context Guard Invariant.** Set `inheritCustomizations: false` on dedicated background worker agents (such as `comment-sicko` or task delegates) to prevent injecting 50+ unrelated global skills and coordinator rules (`rules/AGENTS.md`) into child context windows, while the primary chat coordinator keeps access to skills. Pass pure technical specs, signatures, and test commands directly in the dispatch prompt.
+- **Reactive Wakeup.** Subagents run in isolated background sessions and resume the coordinator on `send_message` or async background `run_command` completion. Never run busy-wait polling loops (`manage_subagents(list)` every few seconds) or tail child transcripts while waiting.
+- **Mechanical Turn Yielding.** Immediately after dispatching local subagents and any watchdog timer, yield the turn by outputting a brief non-empty status sentence with ZERO tool calls (`tool_calls: []`), because empty output text with zero tool calls fails model output validation and emitting any tool call breaks reactive sleep.
+- **Global Watchdog Deadline.** Where offline OAuth is available, arm a one-off `create_trigger` watchdog deadline (`schedule_type: "one_off"`, `fire_time` 300 to 600 seconds ahead, `resume_current_conversation: true`) before yielding, and cancel it with `delete_trigger` once all workers report. In ephemeral cloud devboxes lacking offline OAuth, use native reactive `invoke_subagent` wakeup without calling `create_trigger` (this restriction applies strictly to subagent watchdogs and never blocks user `/schedule` trigger requests). Check elapsed wall-clock time on each arriving wakeup, or launch one async background `run_command` OS sleep timer (`sleep 300`, `IsDaemon: false`) for lone workers and cancel it via `manage_task` (`Action: "kill"`) once all subagents report. Keep `manage_task` strictly for background `run_command` OS processes (`list`, `status`, `send_input`, `kill`), never for triggers or subagents.
+- **Timeout Diagnosis & State-Aware Inspection.** Call `manage_subagents` (`Action: "list"`) only when the deadline fires or an explicit error occurs. Inspect `state` and `stateDetail` before calling `manage_subagents(kill)`: do not kill a `running` worker whose `stateDetail` shows active tool execution, and leave idle `browser` subagents untouched per host browser rules (never kill `browser` subagents on idle checks). Terminate unresponsive non-browser workers (`error` or `idle` without messaging past the deadline) and proceed with `N-1` partial results. Read child transcripts only for post-mortem diagnostics.
+- **Local Verification Before Teardown.** In candidate races (`/arena`, `/cloud-swarm`, local fan-out), verify the winning candidate's patch locally before tearing down surviving runners, and restrict cancellations to phase boundaries.
+- **Subagent Context Guard Invariant.** Set `inheritCustomizations: false` on dedicated worker agents (`poteto-agent`, `comment-sicko`) so child contexts stay clear of unrelated global skills and `rules/AGENTS.md`; pass technical specs, signatures, and test commands in the dispatch prompt.

@@ -15,13 +15,41 @@ PSTACK_LIVE_DIR = Path("/tmp/rearch_cursor_plugins/pstack")
 PRE_REVERT_SHA = "329240ce301b217d7269ce3d65cc5e2bbab78a4c"
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+sys.path.insert(0, str(REPO_ROOT / "skills" / "setup-agystack" / "scripts"))
+import setup_runtime
 from check_upstream_purity import (
     ANTIGRAVITY_TOOL_ALLOWLIST,
     CheckStatus,
     check_antigravity_tool_allowlist,
     check_fork_pollution,
+    check_model_and_overlay_purity,
     main,
 )
+
+
+def _render_synthetic_setup_skill(
+    *,
+    preset1_body: str | None = None,
+    preset2_body: str | None = None,
+) -> str:
+    p1 = (
+        preset1_body
+        if preset1_body is not None
+        else setup_runtime.render_models_markdown("universal")
+    )
+    p2 = (
+        preset2_body
+        if preset2_body is not None
+        else setup_runtime.render_models_markdown("cascaded")
+    )
+    return (
+        "# Setup agystack\n\n"
+        "### 5. Write the model rule\n\n"
+        "**Preset 1: Universal Tiers (Default):**\n\n"
+        f"```\n{p1.rstrip()}\n```\n\n"
+        "**Preset 2: Gemini 4 Effort-Balanced (Neon / Carbon / Hydrogen):**\n\n"
+        f"```\n{p2.rstrip()}\n```\n"
+    )
 
 
 def _run_purity(
@@ -80,12 +108,14 @@ def _build_synthetic_repo(root: Path) -> tuple[Path, str, str]:
     ported_sha = "4d5593ed7f5d978ab643800443aad3d8c131d289"
 
     base_files: dict[str, str] = {
+        "agystack-models.md": setup_runtime.render_models_markdown("universal"),
         "skills/poteto-mode/SKILL.md": "# Poteto mode\nClean base.\n",
         "skills/poteto-mode/references/antigravity-tools.md": (
             "| `AskQuestion` | `ask_question` tool for interactive questions |\n"
         ),
         "skills/poteto-mode/scripts/watch-pr/cli.ts": "export const v = 1;\n",
         "skills/agystack/SKILL.md": "# agystack\nClean adapter.\n",
+        "skills/setup-agystack/SKILL.md": _render_synthetic_setup_skill(),
         "rules/AGENTS.md": "# Rules\nClean.\n",
         "agents/poteto-agent.md": "# Agent\nClean.\n",
     }
@@ -194,11 +224,13 @@ def test_clean_branch_head_passes_all_purity_checks():
     assert proc.returncode == 0, f"Purity check failed:\n{proc.stdout}\n{proc.stderr}"
     report = json.loads(proc.stdout)
     assert report["ok"] is True
+    assert len(report["checks"]) == 5
     by_name = {c["name"]: c for c in report["checks"]}
     assert by_name["pstack_base_parity"]["status"] == "pass"
     assert by_name["fork_pollution_guard"]["status"] == "pass"
     assert by_name["cursor_token_leakage"]["status"] == "pass"
     assert by_name["antigravity_tool_allowlist"]["status"] == "pass"
+    assert by_name["model_and_overlay_purity"]["status"] == "pass"
 
     if PSTACK_LIVE_DIR.is_dir():
         live_proc = _run_purity("--pstack-dir", str(PSTACK_LIVE_DIR), "--json")
@@ -318,6 +350,7 @@ def test_skips_history_check_when_base_sha_absent_and_catches_cursor_leakage():
         assert by_name["fork_pollution_guard"]["status"] == "skip"
         assert by_name["cursor_token_leakage"]["status"] == "pass"
         assert by_name["antigravity_tool_allowlist"]["status"] == "pass"
+        assert by_name["model_and_overlay_purity"]["status"] == "pass"
 
         # Inject Cursor token leakage in an adapter skill -> Check 3 fails.
         leaked = repo / "skills" / "agystack" / "SKILL.md"
@@ -678,3 +711,181 @@ def test_check_antigravity_tool_allowlist_rejects_single_out_of_scope_read_file_
     assert pass_res.status == CheckStatus.PASS, pass_res.violations
     repo_res = check_antigravity_tool_allowlist(repo_root=REPO_ROOT)
     assert repo_res.status == CheckStatus.PASS, repo_res.violations
+
+
+def test_check_model_and_overlay_purity_catches_drifted_and_missing_models_config(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.PASS
+
+    models_path = repo / "agystack-models.md"
+    original = models_path.read_text(encoding="utf-8")
+
+    models_path.write_text(
+        original.replace("swarm workers: flash", "swarm workers: pro"),
+        encoding="utf-8",
+    )
+    drift_res = check_model_and_overlay_purity(repo_root=repo)
+    assert drift_res.status == CheckStatus.FAIL
+    drift_joined = "\n".join(drift_res.violations)
+    assert "agystack-models.md" in drift_joined
+    assert "swarm workers" in drift_joined
+    assert "python3 skills/setup-agystack/scripts/setup_runtime.py --preset universal" in drift_joined
+
+    models_path.write_text(
+        original.replace("swarm workers: flash", "swarm workers: gemini-99-bogus"),
+        encoding="utf-8",
+    )
+    invalid_res = check_model_and_overlay_purity(repo_root=repo)
+    assert invalid_res.status == CheckStatus.FAIL
+    invalid_joined = "\n".join(invalid_res.violations)
+    assert "gemini-99-bogus" in invalid_joined
+    assert "python3 skills/setup-agystack/scripts/setup_runtime.py --preset universal" in invalid_joined
+
+    models_path.unlink()
+    missing_res = check_model_and_overlay_purity(repo_root=repo)
+    assert missing_res.status == CheckStatus.FAIL
+    missing_joined = "\n".join(missing_res.violations)
+    assert "agystack-models.md" in missing_joined
+    assert "python3 skills/setup-agystack/scripts/setup_runtime.py --preset universal" in missing_joined
+
+
+def test_check_model_and_overlay_purity_catches_drifted_setup_presets(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    setup_skill = repo / "skills" / "setup-agystack" / "SKILL.md"
+
+    drifted_p2 = setup_runtime.render_models_markdown("cascaded").replace(
+        "swarm workers: gemini-4-hydrogen-medium",
+        "swarm workers: gemini-4-neon-high",
+    )
+    setup_skill.write_text(
+        _render_synthetic_setup_skill(preset2_body=drifted_p2),
+        encoding="utf-8",
+    )
+    p2_res = check_model_and_overlay_purity(repo_root=repo)
+    assert p2_res.status == CheckStatus.FAIL
+    p2_joined = "\n".join(p2_res.violations)
+    assert "Preset 2" in p2_joined
+    assert "swarm workers" in p2_joined
+    assert "--preset cascaded" in p2_joined
+
+    drifted_p1 = setup_runtime.render_models_markdown("universal").replace(
+        "how explorer: flash",
+        "how explorer: pro",
+    )
+    setup_skill.write_text(
+        _render_synthetic_setup_skill(preset1_body=drifted_p1),
+        encoding="utf-8",
+    )
+    p1_res = check_model_and_overlay_purity(repo_root=repo)
+    assert p1_res.status == CheckStatus.FAIL
+    p1_joined = "\n".join(p1_res.violations)
+    assert "Preset 1" in p1_joined
+    assert "how explorer" in p1_joined
+    assert "--preset universal" in p1_joined
+
+    setup_skill.write_text("# Setup agystack\nNo presets.\n", encoding="utf-8")
+    missing_res = check_model_and_overlay_purity(repo_root=repo)
+    assert missing_res.status == CheckStatus.FAIL
+    assert "missing Preset 1" in "\n".join(missing_res.violations)
+    assert "missing Preset 2" in "\n".join(missing_res.violations)
+
+
+def test_check_model_and_overlay_purity_catches_overlay_leaks_and_stale_model_prose(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    (repo / "docs" / "guide").mkdir(parents=True, exist_ok=True)
+    (repo / "skills" / "interrogate").mkdir(parents=True, exist_ok=True)
+    (repo / "skills" / "interrogate" / "SKILL.md").write_text(
+        "Frozen Layer-1 skill translating Gemini 4 effort-suffixed entries to `pro`, `inherit`, `flash`.\n",
+        encoding="utf-8",
+    )
+
+    (repo / "rules" / "AGENTS.md").write_text(
+        "Keep GEMINI.md aligned with Rule 1 and Rule 3.\n"
+        'Write Preset 2 operator overlays and respawn a lone pro worker on Model: "inherit".\n',
+        encoding="utf-8",
+    )
+    (repo / "docs" / "guide" / "01-setup.md").write_text(
+        "Set a role to `auto` and agystack omits the subagent `model` field.\n"
+        "Also omits the subagent model field here.\n",
+        encoding="utf-8",
+    )
+    (repo / "skills" / "agystack" / "SKILL.md").write_text(
+        "Panel translating Gemini 4 effort-suffixed entries to `pro`, `inherit`, `flash`.\n",
+        encoding="utf-8",
+    )
+
+    res = check_model_and_overlay_purity(repo_root=repo)
+    assert res.status == CheckStatus.FAIL
+    joined = "\n".join(res.violations)
+    assert "rules/AGENTS.md:1" in joined
+    assert "rules/AGENTS.md:2" in joined
+    assert "~/.gemini/skills/<handle>-mode/SKILL.md" in joined
+    assert "N-1" in joined
+    assert "docs/guide/01-setup.md:1" in joined
+    assert "docs/guide/01-setup.md:2" in joined
+    assert 'Model: "inherit"' in joined
+    assert "setup_runtime.normalize_model_for_surface" in joined
+    assert "skills/agystack/SKILL.md:1" in joined
+    assert "setup_runtime.py --resolve-models" in joined
+    assert '["pro", "pro", "flash"]' in joined
+    assert "skills/interrogate/SKILL.md" not in joined
+
+
+def test_check_model_and_overlay_purity_target_ref_reads_committed_blobs_and_rejects_bad_ref(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    clean_sha = _git(repo, "rev-parse", "HEAD")
+
+    for bad_ref in (
+        "nonexistent-ref",
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        f"{clean_sha}^{{tree}}",
+    ):
+        bad_ref_res = check_model_and_overlay_purity(repo_root=repo, target_ref=bad_ref)
+        assert bad_ref_res.status == CheckStatus.FAIL
+        assert bad_ref_res.violations
+        assert bad_ref in bad_ref_res.violations[0]
+
+    (repo / "agystack-models.md").write_text("swarm workers: pro\n", encoding="utf-8")
+    (repo / "docs" / "guide").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "guide" / "01-setup.md").write_text(
+        "agystack omits the subagent `model` field.\n", encoding="utf-8"
+    )
+    assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.FAIL
+    assert (
+        check_model_and_overlay_purity(repo_root=repo, target_ref=clean_sha).status
+        == CheckStatus.PASS
+    )
+
+    bad_sha = _commit_files(
+        repo,
+        {
+            "agystack-models.md": "swarm workers: pro\n",
+            "docs/guide/01-setup.md": "agystack omits the subagent `model` field.\n",
+        },
+        "test: commit Check 5 violations",
+    )
+    _commit_files(
+        repo,
+        {
+            "agystack-models.md": setup_runtime.render_models_markdown("universal"),
+            "docs/guide/01-setup.md": "Normalized via setup_runtime.py.\n",
+        },
+        "test: restore clean Check 5 state",
+    )
+
+    assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.PASS
+    bad_ref_check = check_model_and_overlay_purity(repo_root=repo, target_ref=bad_sha)
+    assert bad_ref_check.status == CheckStatus.FAIL
+    bad_joined = "\n".join(bad_ref_check.violations)
+    assert "agystack-models.md" in bad_joined
+    assert "docs/guide/01-setup.md:1" in bad_joined
+    assert _run_purity("--repo", str(repo), "--target-ref", bad_sha, "--json").returncode != 0
+

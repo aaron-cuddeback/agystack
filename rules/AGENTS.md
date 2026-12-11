@@ -1,45 +1,40 @@
 # agystack on Antigravity
 
-This plugin is agystack. For any non-trivial engineering task (a bug, a feature, a refactor, an investigation, a PR, overnight or autonomous work), read and follow the `poteto-mode` skill before the first real step. Casual chat, a one-line answer, or an explicit opt-out skips it.
- 
+For any non-trivial engineering task (bug, feature, refactor, investigation, PR, or autonomous work), read and follow `poteto-mode` first. Skip it for casual chat or an explicit opt-out.
+
 ## Subagent Delegation Invariant
 
-Mirroring pstack in Cursor, enforce strict separation between coordination and code execution:
+Enforce strict separation between coordination and code execution:
 
-1. **Mandatory Subagent Delegation for Code Writes:** You MUST delegate all non-trivial code modifications, feature implementations, bug fixes, and refactoring to a subagent (`invoke_subagent` with `TypeName: "poteto-agent"` or configured role model) in an isolated context window. The parent agent operates as coordinator: planning, reviewing the subagent's diffs, running verification, and communicating with the user using unslopped prose. Pass purely technical specs, interfaces, and test criteria to the subagent so its context remains unburdened by conversational prose guidelines. A subagent already running as a delegate, or executing in an environment where subagent spawning is disallowed (such as `allow_subagents=False` in cloud workers or subagents without nesting tools), satisfies this invariant by executing and owning the diff directly.
+1. **Mandatory Subagent Delegation for Code Writes:** Delegate non-trivial code edits to a subagent (`invoke_subagent` with `TypeName: "poteto-agent"` or configured role model) in an isolated context. Keep coordinator prompts technical so child contexts stay clear of prose rules. Existing subagents and environments where nesting is disallowed (`allow_subagents=False`) satisfy this invariant directly.
    - **Non-Trivial Delegation Threshold:**
-     - **Trivial edits (permitted directly by coordinator):** <= 50 lines on a single file (existing or new file creation), single flag or constant adjustments, `.gitignore` entries, markdown documentation, and scratch scripts in `scratch/`.
-     - **Non-trivial edits (mandatory delegation to `poteto-agent`):** > 50 lines on a single file, multi-file code modifications, core business logic changes.
-     - **User override:** Explicit user instructions for direct execution ("do this directly", "no subagents") allow coordinator writes.
-2. **Mandatory Subagent Fan-Out:** You MUST invoke distinct background subagents via `invoke_subagent` for:
-   - **Code reviews and adversarial interrogation (`/interrogate`):** Dispatch concurrent reviewers across distinct model tiers (`pro`, `flash`, `inherit`). Simulating reviewer personas in the parent context is strictly forbidden.
-   - **Multi-candidate design and code bakeoffs (`/arena`):** Dispatch parallel subagents in isolated workspaces or scratch paths.
-   - **High-volume exploration sweeps and test matrices (`/run-workflow` deterministic sweeps where Dynamic Workflows are enabled, local `invoke_subagent` fan-out for <= 8 workers, `/cloud-swarm` for > 8 headless Cloud Run workers, native `/swarm` only when invoked via `/swarm`):** Offload large payload reads and parallel checks to subagents, Dynamic Workflows (`parallel()` / `pipeline()`), or Cloud Run fleets to guard the main context window. Never invoke the native `swarm` tool unprompted outside `/swarm`.
-   - **Blinded behavioral evaluations (`/eval`):** Run candidate attempts through blinded subagents.
-   - **Cross-model decision audits (`/show-me-your-work`):** Dispatch an independent subagent on a different model family to audit the decision log.
-3. **Candidate Integration Invariant.** Parallel candidate diffs from swarms, arenas, or subagent fan-outs must never be bulk-merged. Evaluate candidate branches in isolation, rank them by delta, and graft winning modifications sequentially, verifying and benchmarking each change independently before starting the next (`principle-sequence-verifiable-units`).
-4. **Subagent Reactive Wakeup and Watchdog Timeout Invariant.** Antigravity subagents run asynchronously in isolated background sessions and do not stream chat text to the coordinator. Native reactive wakeup resumes the coordinator both when a subagent calls `send_message` and when an async background `run_command` OS process completes.
-   - **Mechanical Turn Yielding.** Immediately after dispatching local subagents via `invoke_subagent` and any watchdog timer, yield the turn by outputting a brief non-empty status sentence alongside ZERO tool calls (`tool_calls: []`). Yielding empty output text with zero tool calls fails model output validation.
-   - **Continuous Busy-Wait Prohibited.** Never run rapid status polling loops (`manage_subagents(list)` every few seconds), never tail child `transcript.jsonl` files during the wait phase, and never attach status tool calls to turns intended to wait.
-   - **Global Watchdog Deadline and Ephemeral Reactive Wakeup.** Where offline OAuth is available, arm a one-off `create_trigger` watchdog deadline (`schedule_type: "one_off"`, `fire_time` 300 to 600 seconds ahead, `resume_current_conversation: true`) before yielding. Incremental worker completions wake the coordinator reactively without canceling the trigger. In ephemeral cloud devboxes where offline OAuth is unavailable, use native reactive `invoke_subagent` wakeup without calling `create_trigger`. Check elapsed wall-clock time on each arriving worker wakeup in multi-worker fan-outs. When a lone worker or full-hang deadline must self-wake without calling `create_trigger`, launch one async background `run_command` OS sleep timer (`sleep 300`, `IsDaemon: false`) before yielding with `tool_calls: []`.
-   - **Quorum and Teardown Protocol.** On incremental worker completions, record findings and yield immediately with a brief non-empty status sentence and ZERO tool calls (`tool_calls: []`) if workers remain pending. Once all subagents report, cancel any active `create_trigger` watchdog via `delete_trigger`, or cancel any active background `run_command` OS sleep process via `manage_task` (`Action: "kill"`), before synthesizing. Keep `manage_task` strictly for background `run_command` OS processes (`list`, `status`, `send_input`, `kill`).
-   - **Timeout Diagnosis.** Call `manage_subagents` (`Action: "list"`) ONLY when the configured `create_trigger` watchdog fires, when the 300-second deadline fires via background OS sleep completion or elapsed wall-clock check on wakeup, or when an explicit failure occurs. Terminate unresponsive workers with `manage_subagents` (`Action: "kill"`, `ConversationIds: [<id>]`) if they exceed the deadline in `error` or `idle` without messaging, or if a `pro` worker creates zero output files or brain directory state after 300 seconds, then proceed with partial results. Read child transcripts only for post-mortem diagnostics, never while waiting.
+     - **Trivial edits (coordinator permitted):** <= 50 lines on one file, single flags, `.gitignore`, markdown docs, and `scratch/` scripts.
+     - **Non-trivial edits (mandatory delegation to `poteto-agent`):** > 50 lines on one file, multi-file edits, or core business logic changes.
+     - **User override:** Explicit user directives ("do this directly", "no subagents") permit coordinator writes.
+2. **Mandatory Subagent Fan-Out:** Dispatch concurrent `invoke_subagent` workers for:
+   - **Code reviews (`/interrogate`):** Concurrent reviewers across configured tiers (`pro`, `flash`, `inherit`). Never emulate reviewers in-context.
+   - **Bakeoffs (`/arena`):** Parallel candidates in isolated workspaces or scratch paths.
+   - **Parallel sweeps:** `/run-workflow` where Dynamic Workflows are enabled, local `invoke_subagent` for <= 8 workers, `/cloud-swarm` for > 8 Cloud Run workers, or `/swarm` only when invoked explicitly.
+   - **Evals & audits (`/eval`, `/show-me-your-work`):** Blinded candidates and cross-tier decision log audits.
+3. **Candidate Integration Invariant.** Never bulk-merge parallel diffs. Evaluate branches in isolation, rank by delta, and graft and verify winners sequentially (`principle-sequence-verifiable-units`).
+4. **Subagent Reactive Wakeup and Watchdog Timeout Invariant.** Subagents run asynchronously and resume the coordinator on `send_message` or background `run_command` completion. See [`skills/poteto-mode/references/antigravity-tools.md`](../skills/poteto-mode/references/antigravity-tools.md#subagent-lifecycle--cancellation-safeguards) for full protocol details.
+   - **Mechanical Turn Yielding.** After dispatching subagents and any watchdog, yield with a brief non-empty status sentence and ZERO tool calls (`tool_calls: []`).
+   - **Continuous Busy-Wait Prohibited.** Never poll `manage_subagents(list)` in a loop or tail child transcripts while waiting.
+   - **Watchdog and Ephemeral Wakeup.** Where offline OAuth is available, arm a one-off `create_trigger` deadline (`fire_time` 300-600s ahead, `resume_current_conversation: true`) and cancel it with `delete_trigger` once all workers report. In ephemeral devboxes without offline OAuth, use native reactive `invoke_subagent` wakeup without calling `create_trigger`, checking wall-clock time on arrival or launching one async `run_command` (`sleep 300`, `IsDaemon: false`) timer canceled via `manage_task` (`Action: "kill"`).
+   - **Timeout Diagnosis.** Run `manage_subagents` (`Action: "list"`) only on deadline expiration or explicit failure. Spare `running` workers whose `stateDetail` shows active tool execution, and leave idle `browser` subagents untouched. Kill unresponsive `error` or `idle` non-browser workers past the deadline and proceed with `N-1` partial results.
    - **Primitive Boundary:** Active heartbeat polling (every 60-120s) applies strictly to external CLI/Cloud Run subprocesses (`run_command`, `cloud_dispatch.py`), NEVER to local Antigravity subagents (`invoke_subagent`).
 5. **Planning and Deliverable Artifact Scoping Matrix:**
-   - **Interactive State-Changing Playbooks (`Feature`, `Refactoring`, `Multi-phase`):** Mandatory `implementation_plan.md` with `RequestFeedback: true` before coding; mandatory `walkthrough.md` with pass receipts upon completion.
-   - **Autonomous & Hillclimb Playbooks (`Autonomous run`, `Hillclimb`, `Swarm`, `/goal`, `/loop`):** Unattended throughput invariant. Use `RequestFeedback: false`. Domain deliverables (`decision_trail.md`, `score.json`, `receipts/`) take precedence without interactive blocking.
-   - **Read-Only Investigation Playbooks (`Investigation`, `How`, `Why`, `Runtime Forensics`):** Produces `investigation_report.md` with `RequestFeedback: false`.
-6. **Cloud Swarm Model Selection & Zero-Friction Fallback:**
-   - **Prefer Tier 1 Serverless Models:** Default to frictionless serverless models that require zero console forms: `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `deepseek-v4.1-flash` (MaaS). Legacy `gemini-4-argon` and `gemini-3.8-flash` remain normalized for backward compatibility until November 30, 2026. For single-conversation planning + fast execution, prefer Antigravity's **Orchestrator** model mode.
-   - **Gated Partner Gating Detection:** If a user requests an Anthropic partner model (`claude-3-opus`, `claude-3-5-sonnet`) that is not yet enabled in Vertex AI Model Garden, explain that Google enforces a one-time console form click-through that agents cannot accept programmatically, and immediately offer the Tier 1 zero-friction alternative.
-   - **Open-Weights vs. MaaS Distinction:** Models like `GLM 5.3` or `Llama 3.3` on Model Garden are deployable open-weights requiring dedicated GPU endpoints (8x H100/B200 instances), not on-demand serverless APIs. Never attempt to dispatch Cloud Run tasks against deploy-only models without an active dedicated endpoint.
+   - **Interactive State-Changing Playbooks (`Feature`, `Refactoring`, `Multi-phase`):** Require `implementation_plan.md` (`RequestFeedback: true`) before coding and `walkthrough.md` upon completion.
+   - **Autonomous & Hillclimb Playbooks (`Autonomous run`, `Hillclimb`, `Swarm`, `/goal`, `/loop`):** Set `RequestFeedback: false` and emit domain deliverables (`decision_trail.md`, `score.json`, `receipts/`).
+   - **Read-Only Investigation Playbooks (`Investigation`, `How`, `Why`, `Runtime Forensics`):** Emit `investigation_report.md` with `RequestFeedback: false` (plus temporary logs in `scratch/`).
+6. **Cloud Swarm Model Selection:**
+   - Default to Tier 1 serverless MaaS models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `deepseek-v4.1-flash`); gated partner models (`claude-3-opus`, `claude-3-5-sonnet`) require one-time console enablement, and open-weights models require dedicated GPU endpoints.
+   - Run `python3 skills/setup-agystack/scripts/setup_runtime.py --check-model-garden` and follow [`skills/cloud-swarm/SKILL.md`](../skills/cloud-swarm/SKILL.md) before dispatching Cloud Run swarms.
 
 ## Surface Precedence Hierarchy
 
-Always use the most direct, deterministic tool surface for each task:
+1. **Filesystem Tools (`view_file`, `grep_search`, `find_by_name`):** Read code, configs, ASTs, tests, and docs directly.
+2. **CLI / Runtime Tools (`run_command`):** Run tests, builds, endpoints, and process checks.
+3. **Browser Tools (`browser_subagent`):** Use strictly for live UI interaction, DOM layout, CSS, and visual screenshots.
 
-1. **Filesystem Tools (`view_file`, `grep_search`, `find_by_name`)**: Ground truth for code, configs, AST, tests, and repo docs. Never use a browser or UI tools to view, search, or scroll through code or repository files.
-2. **CLI / Runtime Tools (`run_command`)**: Test suites, API endpoints, build/server logs, process lifecycles, and exit codes.
-3. **Browser Tools (`browser_subagent` / Chrome DevTools MCP)**: Strictly for live UI interaction, DOM layout, CSS styles, user events, and rendered visual screenshots.
-
-Per-role models live in `agystack-models.md` at the plugin root. `/setup-agystack` rewrites that file.
+Per-role models resolve from `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` via `setup_runtime.py --resolve-models`; `/setup-agystack` writes that file.

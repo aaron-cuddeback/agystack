@@ -491,10 +491,9 @@ class TestAntigravityInvariants(unittest.TestCase):
         self.assertIn("decisions.tsv", tools_ref)
         self.assertIn("scratch/", tools_ref)
 
-    def test_setup_agystack_a8_and_rule1_rule3_alignment(self):
+    def test_setup_agystack_a8_and_preset_cli(self):
         setup_skill = _read_repo_file("skills/setup-agystack/SKILL.md")
 
-        # A8: Project and ADC quota-project setup after headless login
         req_match = re.search(
             r"2\. \*\*Check Requirements\*\*:(.*?)3\. \*\*Select Project\*\*:",
             setup_skill,
@@ -507,20 +506,40 @@ class TestAntigravityInvariants(unittest.TestCase):
         self.assertIn("gcloud config set project <PROJECT_ID>", req_block)
         self.assertIn("gcloud auth application-default set-quota-project <PROJECT_ID>", req_block)
 
-        # Rule 1 & Rule 3 alignment after Preset 2 code block in Step 5
-        step5_tail = re.search(
-            r"\*\*Preset 2:.*?```[^\n]*\n.*?```(.*?)### 6\. Confirm",
+        step5_match = re.search(
+            r"### 5\. Write the model rule(.*?)### 6\. Confirm",
             setup_skill,
             re.DOTALL,
         )
-        self.assertIsNotNone(step5_tail, "setup-agystack/SKILL.md missing Preset 2 tail before Step 6")
-        tail_text = step5_tail.group(1)
-        self.assertIn("create_trigger", tail_text)
-        self.assertIn("delete_trigger", tail_text)
-        self.assertIn("without `create_trigger`", tail_text)
-        self.assertIn('Action: "kill"', tail_text)
-        self.assertIn('Model: "inherit"', tail_text)
-        self.assertIn("300", tail_text)
+        self.assertIsNotNone(step5_match, "setup-agystack/SKILL.md missing Step 5 section")
+        step5_text = step5_match.group(1)
+        self.assertIn("--preset universal", step5_text)
+        self.assertIn("--preset cascaded", step5_text)
+        self.assertIn("--models-output .agents/plugins/agystack/agystack-models.md", step5_text)
+        self.assertIn("--resolve-models --surface invoke_subagent", step5_text)
+        self.assertNotIn("GEMINI.md", setup_skill)
+        self.assertNotIn("Rule 1 and Rule 3", setup_skill)
+
+        preset1_match = re.search(
+            r"\*\*Preset 1:[^\n]*\*\*\s*\n\s*```[^\n]*\n(.*?)```",
+            step5_text,
+            re.DOTALL,
+        )
+        preset2_match = re.search(
+            r"\*\*Preset 2:[^\n]*\*\*\s*\n\s*```[^\n]*\n(.*?)```",
+            step5_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(preset1_match, "Step 5 missing Preset 1 code block")
+        self.assertIsNotNone(preset2_match, "Step 5 missing Preset 2 code block")
+        self.assertEqual(
+            _parse_model_lines(preset1_match.group(1)),
+            setup_runtime.MODEL_PRESETS["universal"],
+        )
+        self.assertEqual(
+            _parse_model_lines(preset2_match.group(1)),
+            setup_runtime.MODEL_PRESETS["cascaded"],
+        )
 
 
 if __name__ == "__main__":

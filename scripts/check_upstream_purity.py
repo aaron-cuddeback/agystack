@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -933,6 +935,256 @@ def check_antigravity_tool_allowlist(
     )
 
 
+_LAYER3_OVERLAY_LEAK_RE = re.compile(
+    r"GEMINI\.md"
+    r"|Rule 1 and Rule 3"
+    r"|Preset 2 operator overlays"
+    r'|respawn\b[^\n]*\bModel:\s*"inherit"'
+)
+_STALE_MODEL_FIELD_OMIT_RE = re.compile(
+    r"omits the subagent\s+`?model`?\s+field"
+)
+_STALE_GEMINI4_PANEL_TRANS_RE = re.compile(
+    r"translating Gemini 4 effort-suffixed entries to[^\n]*\binherit\b"
+)
+_PRESET_HEADER_RE = re.compile(r"^\*\*Preset (\d+)\b[^\n]*\*\*")
+_NEXT_SECTION_OR_PRESET_RE = re.compile(r"^(?:\*\*Preset \d+\b|#{1,6}\s)")
+
+
+def _extract_preset_block(skill_text: str, preset_num: int) -> str | None:
+    target_num = str(preset_num)
+    lines = skill_text.splitlines()
+    for idx, line in enumerate(lines):
+        match = _PRESET_HEADER_RE.match(line.strip())
+        if not match or match.group(1) != target_num:
+            continue
+        in_fence = False
+        collected: list[str] = []
+        for inner in lines[idx + 1 :]:
+            stripped = inner.strip()
+            if not in_fence:
+                if _NEXT_SECTION_OR_PRESET_RE.match(stripped):
+                    return None
+                if stripped.startswith("```"):
+                    in_fence = True
+                    continue
+            else:
+                if stripped.startswith("```"):
+                    return "\n".join(collected) + ("\n" if collected else "")
+                collected.append(inner)
+        return None
+    return None
+
+
+def _load_setup_runtime(repo_root: Path) -> Any:
+    candidate = repo_root / "skills" / "setup-agystack" / "scripts" / "setup_runtime.py"
+    if not candidate.is_file():
+        candidate = (
+            Path(__file__).resolve().parent.parent
+            / "skills"
+            / "setup-agystack"
+            / "scripts"
+            / "setup_runtime.py"
+        )
+    if not candidate.is_file():
+        raise RuntimeError(f"Unable to locate setup_runtime.py at {candidate}")
+    resolved = candidate.resolve()
+    existing = sys.modules.get("setup_runtime")
+    if existing is not None and getattr(existing, "__file__", None):
+        if Path(existing.__file__).resolve() == resolved:
+            return existing
+    spec = importlib.util.spec_from_file_location("_purity_setup_runtime", resolved)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load setup_runtime from {resolved}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _validate_models_block(
+    setup_runtime_mod: Any,
+    raw_bytes: bytes,
+    *,
+    label: str,
+    preset_name: str,
+    remediation: str,
+) -> list[str]:
+    violations: list[str] = []
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [f"{label}: invalid UTF-8 ({exc}); regenerate with: {remediation}"]
+
+    seen_keys: set[str] = set()
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            continue
+        role_key = stripped.split(":", 1)[0].strip()
+        if role_key in seen_keys:
+            violations.append(
+                f"{label}:{lineno}: duplicate role {role_key!r}; regenerate with: {remediation}"
+            )
+        seen_keys.add(role_key)
+
+    with tempfile.TemporaryDirectory(prefix="purity-models-") as tmp_dir:
+        cfg_path = Path(tmp_dir) / "agystack-models.md"
+        cfg_path.write_bytes(raw_bytes)
+        parsed = setup_runtime_mod.parse_model_config(config_path=str(cfg_path))
+    if not parsed.get("ok") or parsed.get("invalid_entries"):
+        detail = (
+            parsed.get("error")
+            or "; ".join(parsed.get("invalid_entries") or [])
+            or "invalid config"
+        )
+        violations.append(f"{label}: {detail} (regenerate with: {remediation})")
+        return violations
+
+    expected_preset = setup_runtime_mod.MODEL_PRESETS[preset_name]
+    roles = parsed.get("roles", {})
+    for role in setup_runtime_mod.KNOWN_MODEL_ROLES:
+        expected = expected_preset[role]
+        actual = roles.get(role)
+        if actual != expected:
+            violations.append(
+                f"{label}: role {role!r} is {actual!r}, expected {expected!r} "
+                f"(regenerate with: {remediation})"
+            )
+
+    unexpected = sorted(seen_keys - set(setup_runtime_mod.KNOWN_MODEL_ROLES))
+    if unexpected:
+        violations.append(
+            f"{label}: unexpected non-canonical role key(s) {unexpected!r} "
+            f"(regenerate with: {remediation})"
+        )
+    return violations
+
+
+def check_model_and_overlay_purity(
+    *, repo_root: Path, target_ref: str | None = None
+) -> CheckResult:
+    if target_ref is not None:
+        probe = _run_git(
+            repo_root,
+            ["rev-parse", "--verify", f"{target_ref}^{{commit}}"],
+            check=False,
+        )
+        if probe.returncode != 0:
+            detail = (
+                probe.stderr.strip() or probe.stdout.strip() or f"exit {probe.returncode}"
+            )
+            msg = f"Invalid --target-ref {target_ref!r}: {detail}"
+            return CheckResult(
+                name="model_and_overlay_purity",
+                status=CheckStatus.FAIL,
+                summary=msg,
+                violations=[msg],
+            )
+
+    try:
+        setup_runtime_mod = _load_setup_runtime(repo_root)
+        docs = _iter_layer2_markdown_docs(repo_root, target_ref)
+    except RuntimeError as exc:
+        return CheckResult(
+            name="model_and_overlay_purity",
+            status=CheckStatus.FAIL,
+            summary=str(exc),
+            violations=[str(exc)],
+        )
+
+    violations: list[str] = []
+
+    universal_cmd = "python3 skills/setup-agystack/scripts/setup_runtime.py --preset universal"
+    cascaded_cmd = "python3 skills/setup-agystack/scripts/setup_runtime.py --preset cascaded"
+
+    models_bytes = _read_target_bytes(repo_root, "agystack-models.md", target_ref)
+    if models_bytes is None:
+        violations.append(
+            f"Missing agystack-models.md; regenerate with: {universal_cmd}"
+        )
+    else:
+        violations.extend(
+            _validate_models_block(
+                setup_runtime_mod,
+                models_bytes,
+                label="agystack-models.md",
+                preset_name="universal",
+                remediation=universal_cmd,
+            )
+        )
+
+    setup_skill_bytes = _read_target_bytes(
+        repo_root, "skills/setup-agystack/SKILL.md", target_ref
+    )
+    if setup_skill_bytes is None:
+        violations.append("Missing skills/setup-agystack/SKILL.md")
+    else:
+        try:
+            setup_skill_text = setup_skill_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            violations.append(f"skills/setup-agystack/SKILL.md: invalid UTF-8 ({exc})")
+        else:
+            for preset_num, preset_name, cmd in (
+                (1, "universal", universal_cmd),
+                (2, "cascaded", cascaded_cmd),
+            ):
+                block = _extract_preset_block(setup_skill_text, preset_num)
+                if block is None:
+                    violations.append(
+                        f"skills/setup-agystack/SKILL.md: missing Preset {preset_num} "
+                        f"fenced code block (sync with: {cmd})"
+                    )
+                else:
+                    violations.extend(
+                        _validate_models_block(
+                            setup_runtime_mod,
+                            block.encode("utf-8"),
+                            label=f"skills/setup-agystack/SKILL.md (Preset {preset_num})",
+                            preset_name=preset_name,
+                            remediation=cmd,
+                        )
+                    )
+
+    for rel_posix, content in docs:
+        for lineno, line in enumerate(content.splitlines(), 1):
+            leak_match = _LAYER3_OVERLAY_LEAK_RE.search(line)
+            if leak_match:
+                violations.append(
+                    f"{rel_posix}:{lineno}: personal Layer-3 overlay leakage ({leak_match.group(0)!r}); "
+                    "keep personal operator overlays in Layer-3 ~/.gemini/skills/<handle>-mode/SKILL.md "
+                    "or agystack-models.md and use N-1 / partial-result dropout rules in Layer 2"
+                )
+            omit_match = _STALE_MODEL_FIELD_OMIT_RE.search(line)
+            if omit_match:
+                violations.append(
+                    f"{rel_posix}:{lineno}: stale model-field omission claim ({omit_match.group(0)!r}); "
+                    'document Model: "inherit" via setup_runtime.normalize_model_for_surface'
+                )
+            panel_match = _STALE_GEMINI4_PANEL_TRANS_RE.search(line)
+            if panel_match:
+                violations.append(
+                    f"{rel_posix}:{lineno}: stale Gemini-4 panel translation claim ({panel_match.group(0)!r}); "
+                    'delegate to setup_runtime.py --resolve-models (["pro", "pro", "flash"])'
+                )
+
+    if violations:
+        return CheckResult(
+            name="model_and_overlay_purity",
+            status=CheckStatus.FAIL,
+            summary=f"{len(violations)} model and overlay purity violation(s)",
+            violations=violations,
+        )
+
+    return CheckResult(
+        name="model_and_overlay_purity",
+        status=CheckStatus.PASS,
+        summary=(
+            f"Verified agystack-models.md, setup-agystack presets, and {len(docs)} "
+            "Layer-2 markdown files for overlay leaks and stale model claims"
+        ),
+    )
+
+
 def run_purity_checks(
     *,
     repo_root: Path,
@@ -976,6 +1228,7 @@ def run_purity_checks(
         ),
         check_cursor_leakage(repo_root=repo_root, target_ref=target_ref),
         check_antigravity_tool_allowlist(repo_root=repo_root, target_ref=target_ref),
+        check_model_and_overlay_purity(repo_root=repo_root, target_ref=target_ref),
     ]
     return PurityReport(checks=checks)
 
