@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
@@ -47,6 +48,12 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Set up Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
       - name: Install Python dependencies
         run: |
           uv sync --python "${{ matrix.python-version }}" --frozen --extra test
@@ -57,12 +64,17 @@ jobs:
 
       - name: Check upstream pstack and agystack purity
         run: |
-          uv run python scripts/check_upstream_purity.py
+          uv run python scripts/check_upstream_purity.py --fail-on-skip
+
+      - name: Check behavioral and formal verification manifests
+        run: |
+          uv run python scripts/verification_manifest.py --check
 
       - name: Run shell script checks
         run: |
           bash -n scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh
-          shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh
+          sh -n formal/lib/tlc.sh formal/mailbox/check.sh
+          shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh formal/mailbox/check.sh
 
       - name: Run setup runtime doctor
         run: |
@@ -71,6 +83,108 @@ jobs:
       - name: Run pytest test suite
         run: |
           uv run pytest -v --timeout=60 tests/
+
+      - name: Run formal TLA+ and trace conformance checks
+        env:
+          FORMAL_PROOF_DIR: ${{ runner.temp }}/formal-proofs-py${{ matrix.python-version }}
+        run: |
+          sh formal/lib/tlc.sh --ensure-jar
+          sh formal/mailbox/check.sh --allow-open-bugs
+          HEAD_SHA=$(git rev-parse HEAD)
+          python3 - "${FORMAL_PROOF_DIR}/mailbox.proof.json" "${HEAD_SHA}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          proof_path = Path(sys.argv[1])
+          head_sha = sys.argv[2]
+          if proof_path.is_symlink() or not proof_path.is_file():
+              raise SystemExit(f"Missing or symlinked formal proof: {proof_path}")
+          proof = json.loads(proof_path.read_text(encoding="utf-8"))
+          if proof.get("kind") != "formal-check" or proof.get("model") != "mailbox":
+              raise SystemExit(f"Invalid formal proof metadata: {proof!r}")
+          if proof.get("status") != "PASS" or proof.get("head_sha") != head_sha:
+              raise SystemExit(f"Formal proof status/head_sha mismatch: {proof!r} vs {head_sha}")
+          for key in ("tlc_holds_passed", "mutation_checks_passed", "trace_checks_passed"):
+              val = proof.get(key)
+              if type(val) is not int or val <= 0:
+                  raise SystemExit(f"Invalid counter {key}={val!r}")
+          PY
+
+      - name: Run offline verify-agystack harness
+        run: |
+          RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-py${{ matrix.python-version }}"
+          EVIDENCE_DIR="${RUNNER_TEMP}/verify-agystack-evidence-py${{ matrix.python-version }}"
+          uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py launch --run-id "${RUN_ID}" --evidence-dir "${EVIDENCE_DIR}"
+          uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py doctor --run-id "${RUN_ID}"
+          uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py drive --run-id "${RUN_ID}" all
+
+      - name: Validate verify-agystack proof artifacts against HEAD
+        run: |
+          HEAD_SHA=$(git rev-parse HEAD)
+          EVIDENCE_DIR="${RUNNER_TEMP}/verify-agystack-evidence-py${{ matrix.python-version }}"
+          EXPECTED_RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-py${{ matrix.python-version }}"
+          python3 - "${HEAD_SHA}" "${EVIDENCE_DIR}" "${EXPECTED_RUN_ID}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          head_sha = sys.argv[1]
+          evidence_dir = Path(sys.argv[2])
+          expected_run_id = sys.argv[3]
+          manifest_doc = json.loads(
+              Path(".agents/skills/verify-agystack/coverage-manifest.json").read_text(encoding="utf-8")
+          )
+          features = manifest_doc.get("features")
+          if not isinstance(features, dict) or not features:
+              raise SystemExit("coverage-manifest.json missing non-empty features")
+          for feature in sorted(features):
+              proof_path = evidence_dir / feature / "proof.json"
+              if proof_path.is_symlink() or not proof_path.is_file():
+                  raise SystemExit(f"Missing or symlinked proof.json for {feature}: {proof_path}")
+              proof = json.loads(proof_path.read_text(encoding="utf-8"))
+              if not isinstance(proof, dict):
+                  raise SystemExit(f"Invalid proof root for {feature}")
+              if proof.get("feature") != feature or proof.get("run_id") != expected_run_id:
+                  raise SystemExit(f"{feature}: feature/run_id mismatch in {proof!r}")
+              if proof.get("status") != "PASS" or proof.get("head_sha") != head_sha:
+                  raise SystemExit(f"{feature}: status/head_sha mismatch in {proof!r}")
+              net = proof.get("network_attempts")
+              if type(net) is not int or net != 0:
+                  raise SystemExit(f"{feature}: network_attempts {net!r} != 0")
+              mb = proof.get("manifest_bootstrap")
+              if type(mb) is not bool or mb is not False:
+                  raise SystemExit(f"{feature}: manifest_bootstrap must be explicit False, got {mb!r}")
+              verdict = proof.get("verdict")
+              if not isinstance(verdict, dict):
+                  raise SystemExit(f"{feature}: missing verdict")
+              for key in ("passed", "failed", "skipped", "xfail", "xpass"):
+                  if type(verdict.get(key)) is not int:
+                      raise SystemExit(f"{feature}: verdict.{key} must be strict int")
+              if (
+                  verdict["passed"] <= 0
+                  or verdict["failed"] != 0
+                  or verdict["skipped"] != 0
+                  or verdict["xpass"] != 0
+                  or verdict["xfail"] < 0
+              ):
+                  raise SystemExit(f"{feature}: invalid verdict {verdict!r}")
+          PY
+
+      - name: Cleanup verify-agystack scratch
+        if: always()
+        run: |
+          RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-py${{ matrix.python-version }}"
+          EVIDENCE_DIR="${RUNNER_TEMP}/verify-agystack-evidence-py${{ matrix.python-version }}"
+          uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py cleanup --run-id "${RUN_ID}" --evidence-dir "${EVIDENCE_DIR}" || true
+
+      - name: Upload verify-agystack evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verify-agystack-evidence-py${{ matrix.python-version }}
+          path: ${{ runner.temp }}/verify-agystack-evidence-py${{ matrix.python-version }}
+          retention-days: 14
 
       - name: Install script dependencies
         working-directory: skills/poteto-mode/scripts
@@ -124,7 +238,11 @@ jobs:
 
           forbidden = [
               name for name in sorted(names)
-              if name.endswith(".test.ts")
+              if name.startswith(".agents/")
+              or name == ".agents"
+              or name.startswith("formal/")
+              or name == "formal"
+              or name.endswith(".test.ts")
               or name.endswith(".test-helper.ts")
               or "__pycache__" in Path(name).parts
               or "node_modules" in Path(name).parts

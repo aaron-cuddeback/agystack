@@ -8,7 +8,7 @@ on:
       dry_run:
         description: "Run drift detection and reconcile dry-run without pushing or opening PRs/issues"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -29,7 +29,7 @@ jobs:
       # SYNC_PAT (with repo + workflow scopes) is needed when reconcile replays commits touching .github/workflows/
       GH_TOKEN: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
       FORK_REPO: ${{ github.repository }}
-      DRY_RUN: ${{ inputs.dry_run == true }}
+      DRY_RUN: ${{ github.event_name == 'schedule' || inputs.dry_run != false }}
 
     steps:
       - name: Check out fork main

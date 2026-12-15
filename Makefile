@@ -1,4 +1,4 @@
-.PHONY: test test-statechart lint typecheck doctor package-check ci clean
+.PHONY: test test-statechart test-formal lint typecheck doctor package-check check-manifests verify ci clean
 
 test:
 	uv run pytest -v --timeout=60 tests/
@@ -20,11 +20,15 @@ test-statechart:
 		skills/statechart/scripts/test/lean-cli.test.ts \
 		skills/statechart/scripts/test/lean-live.test.ts
 
+test-formal:
+	sh formal/mailbox/check.sh --allow-open-bugs
+
 lint:
 	uv run ruff check .
 	bash -n scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh
+	sh -n formal/lib/tlc.sh formal/mailbox/check.sh
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh; \
+		shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh formal/mailbox/check.sh; \
 	else \
 		echo "WARNING: shellcheck not found on PATH; skipping shellcheck."; \
 	fi
@@ -38,7 +42,21 @@ doctor:
 package-check:
 	bash scripts/package-plugin.sh --test
 
-ci: lint typecheck doctor test package-check
+check-manifests:
+	uv run python scripts/check_upstream_purity.py --fail-on-skip
+	uv run python scripts/verification_manifest.py --check
+
+verify:
+	@run_id="local-$$(date -u +%Y%m%d%H%M%S)-$$$$"; \
+	ev_dir="/tmp/verify-agystack-evidence-$${run_id}"; \
+	uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py launch --run-id "$${run_id}" --evidence-dir "$${ev_dir}"; \
+	status=0; \
+	uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py doctor --run-id "$${run_id}" && \
+	uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py drive --run-id "$${run_id}" all || status=$$?; \
+	uv run python .agents/skills/verify-agystack/scripts/verify_agystack.py cleanup --run-id "$${run_id}" --evidence-dir "$${ev_dir}"; \
+	exit $$status
+
+ci: lint typecheck doctor test test-formal package-check check-manifests
 
 clean:
 	rm -rf .pytest_cache .ruff_cache __pycache__ *.egg-info dist build

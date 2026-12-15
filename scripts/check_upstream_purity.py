@@ -153,10 +153,16 @@ class CheckResult:
 @dataclass(frozen=True)
 class PurityReport:
     checks: list[CheckResult]
+    fail_on_skip: bool = False
 
     @property
     def ok(self) -> bool:
-        return all(c.status != CheckStatus.FAIL for c in self.checks)
+        disallowed = (
+            {CheckStatus.FAIL, CheckStatus.SKIP}
+            if self.fail_on_skip
+            else {CheckStatus.FAIL}
+        )
+        return all(c.status not in disallowed for c in self.checks)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1247,6 +1253,7 @@ def run_purity_checks(
     pstack_dir: Path | None = None,
     base_ref: str | None = None,
     target_ref: str | None = None,
+    fail_on_skip: bool = False,
 ) -> PurityReport:
     resolved_manifest = manifest_path or (repo_root / ".agystack-sync" / "manifest.json")
     resolved_hashes = hashes_path or (
@@ -1263,7 +1270,8 @@ def run_purity_checks(
                     summary=str(exc),
                     violations=[str(exc)],
                 )
-            ]
+            ],
+            fail_on_skip=fail_on_skip,
         )
 
     checks = [
@@ -1284,7 +1292,7 @@ def run_purity_checks(
         check_antigravity_tool_allowlist(repo_root=repo_root, target_ref=target_ref),
         check_model_and_overlay_purity(repo_root=repo_root, target_ref=target_ref),
     ]
-    return PurityReport(checks=checks)
+    return PurityReport(checks=checks, fail_on_skip=fail_on_skip)
 
 
 def _resolve_repo_root(repo_arg: str | None) -> Path:
@@ -1322,6 +1330,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional git ref/SHA to audit instead of the working tree.",
     )
+    parser.add_argument(
+        "--fail-on-skip",
+        action="store_true",
+        help="Exit non-zero if any purity check is skipped (e.g., unavailable git history).",
+    )
     parser.add_argument("--json", action="store_true", dest="json_output")
     return parser
 
@@ -1338,6 +1351,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pstack_dir=Path(args.pstack_dir).resolve() if args.pstack_dir else None,
         base_ref=args.base_ref,
         target_ref=args.target_ref,
+        fail_on_skip=args.fail_on_skip,
     )
 
     if args.json_output:

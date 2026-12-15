@@ -1,0 +1,8 @@
+/.github/ @aaron-cuddeback
+/scripts/check_upstream_purity.py @aaron-cuddeback
+/scripts/upstream_sync.py @aaron-cuddeback
+/scripts/verification_manifest.py @aaron-cuddeback
+/.agystack-sync/ @aaron-cuddeback
+/.agents/ @aaron-cuddeback
+/formal/ @aaron-cuddeback
+/skills/poteto-mode/scripts/hooks/ @aaron-cuddeback

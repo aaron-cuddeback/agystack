@@ -1139,3 +1139,45 @@ def test_target_ref_check_5_loads_partner_engine_from_target_ref(
     assert ref_with_pe.status == CheckStatus.PASS, ref_with_pe.violations
     cli_ok = _run_purity("--repo", str(repo), "--target-ref", "HEAD", "--json", cwd=repo)
     assert cli_ok.returncode == 0, f"{cli_ok.stdout}\n{cli_ok.stderr}"
+
+
+def test_fail_on_skip_rejects_unresolvable_base_ref_and_shallow_while_head_passes(
+    tmp_path: Path,
+) -> None:
+    bad_base = "0000000000000000000000000000000000000000"
+
+    skip_ok = _run_purity("--base-ref", bad_base, "--json")
+    assert skip_ok.returncode == 0, skip_ok.stdout + skip_ok.stderr
+    skip_ok_report = json.loads(skip_ok.stdout)
+    assert skip_ok_report["ok"] is True
+    assert {c["name"]: c["status"] for c in skip_ok_report["checks"]}[
+        "fork_pollution_guard"
+    ] == "skip"
+
+    skip_fail = _run_purity("--base-ref", bad_base, "--fail-on-skip", "--json")
+    assert skip_fail.returncode == 1
+    skip_fail_report = json.loads(skip_fail.stdout)
+    assert skip_fail_report["ok"] is False
+    assert {c["name"]: c["status"] for c in skip_fail_report["checks"]}[
+        "fork_pollution_guard"
+    ] == "skip"
+
+    head_ok = _run_purity("--target-ref", "HEAD", "--fail-on-skip", "--json")
+    assert head_ok.returncode == 0, head_ok.stdout + head_ok.stderr
+    head_report = json.loads(head_ok.stdout)
+    assert head_report["ok"] is True
+    assert all(c["status"] == "pass" for c in head_report["checks"])
+
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    shallow = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth", "1", f"file://{repo}", str(shallow)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert _run_purity("--repo", str(shallow), "--json").returncode == 0
+    shallow_fail = _run_purity("--repo", str(shallow), "--fail-on-skip", "--json")
+    assert shallow_fail.returncode == 1
+    assert json.loads(shallow_fail.stdout)["ok"] is False
+

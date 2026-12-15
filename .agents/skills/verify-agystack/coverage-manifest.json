@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "skill_path": ".agents/skills/verify-agystack",
+  "features": {
+    "purity-gate": {
+      "description": "Upstream pstack base parity, fork-pollution guard, strict --fail-on-skip enforcement, markdown boundary checks, and verification_manifest red-team tests"
+    },
+    "upstream-sync-dryrun": {
+      "description": "Cron dry-run enforcement in upstream-sync.yml and offline drift detection, dry-run reconcile, local branch replay, and branch hygiene"
+    },
+    "runtime-and-model-policy": {
+      "description": "setup_runtime.py --doctor, model presets, cross-surface model resolution, pre_tool_model_policy.py hook enforcement, and overlay eval runner"
+    },
+    "cloud-swarm-simulation": {
+      "description": "Offline simulate_cloud_swarm.py 3-task run, StorageMessenger mailbox CAS retries, manifest generation, dry-run dispatch, and result harvesting"
+    },
+    "plugin-packaging": {
+      "description": "package-plugin.sh zip archive build, required asset presence, and exclusion of .agents/, formal/, tests, and caches"
+    }
+  },
+  "modules": {
+    "scripts/check_upstream_purity.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "purity-gate"
+      ],
+      "formal_models": []
+    },
+    "scripts/overlay_eval_runner.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "scripts/package-plugin.sh": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "plugin-packaging"
+      ],
+      "formal_models": []
+    },
+    "scripts/upstream_sync.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "upstream-sync-dryrun"
+      ],
+      "formal_models": []
+    },
+    "scripts/verification_manifest.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "purity-gate"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/cloud_dispatch.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/cloud_worker.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/dispatch/__init__.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/dispatch/mailbox_controller.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/manifest_generator.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/result_harvester.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/simulate_cloud_swarm.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/steer_cloud_task.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/storage_messenger.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": [
+        "mailbox"
+      ]
+    },
+    "skills/cloud-swarm/scripts/storage_uploader.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/swarm_dashboard.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/transcript_projector.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/worker/__init__.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/worker/agent_hooks.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/worker/execution.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/worker/partner_engine.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/setup-agystack/scripts/pre_tool_model_policy.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "skills/setup-agystack/scripts/setup_runtime.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    }
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "skill_path": ".agents/skills/verify-agystack-formal",
+  "models": {
+    "mailbox": {
+      "spec": "formal/mailbox/MailboxProtocol.tla",
+      "base_cfgs": [
+        "formal/mailbox/MailboxProtocol.cfg"
+      ],
+      "check_script": "formal/mailbox/check.sh",
+      "trace_validator": "formal/mailbox/trace_conformance_test.py",
+      "source_modules": [
+        "skills/cloud-swarm/scripts/storage_messenger.py"
+      ],
+      "modeled_symbols": [
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.send_steer",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.check_steer_instructions",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.send_question",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.send_reply",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.wait_for_reply",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger._sync_existing_question_seq",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "safety_invariants": [
+        "SteerSeqUnique",
+        "ReplyTargetsQuestion"
+      ],
+      "liveness_properties": [
+        "ReplyEventuallyAcked"
+      ],
+      "mutation_cfgs": {
+        "SteerSeqUnique": "formal/mailbox/MailboxProtocol-mut-no-cas.cfg"
+      },
+      "behavioral_features": [
+        "cloud-swarm-simulation"
+      ]
+    }
+  }
+}
