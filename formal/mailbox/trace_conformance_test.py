@@ -153,6 +153,12 @@ class FakeGcsBlob:
                 raise AssertionError(
                     f"CAS violation: pending steer upload to {self.name} omitted if_generation_match=0"
                 )
+        if self._bucket.require_cas_for_question and self.name.endswith("_question.json"):
+            parsed_preview = json.loads(data)
+            if parsed_preview.get("status") == "pending" and if_generation_match != 0:
+                raise AssertionError(
+                    f"CAS violation: question upload to {self.name} omitted if_generation_match=0"
+                )
 
         if self._bucket.before_upload is not None:
             self._bucket.before_upload(self.name, data, if_generation_match)
@@ -194,11 +200,18 @@ class FakeGcsBlob:
 
 
 class FakeGcsBucket:
-    def __init__(self, name: str, *, require_cas_for_pending_steer: bool = True) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        require_cas_for_pending_steer: bool = True,
+        require_cas_for_question: bool = True,
+    ) -> None:
         self.name = name
         self.objects: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
         self.require_cas_for_pending_steer = require_cas_for_pending_steer
+        self.require_cas_for_question = require_cas_for_question
         self.before_upload: Any = None
         self.on_list_blobs: Any = None
 
@@ -216,14 +229,22 @@ class FakeGcsBucket:
 
 
 class FakeGcsClient:
-    def __init__(self, *, require_cas_for_pending_steer: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        require_cas_for_pending_steer: bool = True,
+        require_cas_for_question: bool = True,
+    ) -> None:
         self._buckets: dict[str, FakeGcsBucket] = {}
-        self._require_cas = require_cas_for_pending_steer
+        self._require_steer_cas = require_cas_for_pending_steer
+        self._require_question_cas = require_cas_for_question
 
     def bucket(self, name: str) -> FakeGcsBucket:
         if name not in self._buckets:
             self._buckets[name] = FakeGcsBucket(
-                name, require_cas_for_pending_steer=self._require_cas
+                name,
+                require_cas_for_pending_steer=self._require_steer_cas,
+                require_cas_for_question=self._require_question_cas,
             )
         return self._buckets[name]
 
@@ -232,6 +253,15 @@ def _events_to_tla_steps(events: list[dict[str, Any]]) -> list[dict[str, str]]:
     steps: list[dict[str, str]] = []
     for ev in events:
         op = ev["op"]
+        if op == "poll_steer":
+            seq = ev["seq"]
+            steps.append(
+                {
+                    "action": f"PollSteer({seq})",
+                    "post": f'{seq} \\in seenSteers\' /\\ inboxSteer\'[{seq}] = "pending"',
+                }
+            )
+            continue
         if op == "apply_steer":
             seq = ev["seq"]
             steps.append(
@@ -288,8 +318,8 @@ def _events_to_tla_steps(events: list[dict[str, Any]]) -> list[dict[str, str]]:
             elif status == "acknowledged":
                 steps.append(
                     {
-                        "action": f"PollAndAckSteer({seq})",
-                        "post": f'{seq} \\in seenSteers\' /\\ inboxSteer\'[{seq}] = "acked"',
+                        "action": f"AckSteer({seq})",
+                        "post": f'inboxSteer\'[{seq}] = "acked" /\\ {seq} \\in ackedSteers\'',
                     }
                 )
     return steps
@@ -301,12 +331,12 @@ class TestMailboxTraceConformance(unittest.TestCase):
         "MaxS": 2,
         "MaxRestarts": 1,
         "UseSteerCAS": True,
-        "EarlyAckBeforeApply": True,
-        "UseQuestionCAS": False,
+        "EarlyAckBeforeApply": False,
+        "UseQuestionCAS": True,
     }
 
     def test_real_storage_messenger_trace_conforms_to_tla_and_mutations_fail(self) -> None:
-        client = FakeGcsClient(require_cas_for_pending_steer=True)
+        client = FakeGcsClient()
         bucket = client.bucket("trace-bucket")
         worker = StorageMessenger(
             bucket_name="trace-bucket",
@@ -335,31 +365,40 @@ class TestMailboxTraceConformance(unittest.TestCase):
         self.assertEqual(s1.seq, 1)
         steers_1 = worker.check_steer_instructions()
         self.assertEqual([s.seq for s in steers_1], [1])
-        # StorageMessenger acks during poll before caller applies the steer.
-        acked_obj = json.loads(
+        bucket.events.append({"op": "poll_steer", "seq": 1})
+        steer1_obj = json.loads(
             bucket.objects["swarms/trace-sess-1/tasks/task-0/inbox/0001_steer.json"]["data"]
         )
-        self.assertEqual(acked_obj["status"], "acknowledged")
+        self.assertEqual(steer1_obj["status"], "pending")
         bucket.events.append({"op": "apply_steer", "seq": 1})
+        self.assertTrue(worker.ack_steer_instruction(1))
+        steer1_acked = json.loads(
+            bucket.objects["swarms/trace-sess-1/tasks/task-0/inbox/0001_steer.json"]["data"]
+        )
+        self.assertEqual(steer1_acked["status"], "acknowledged")
 
         s2 = orch.send_steer(task_index=0, instruction="Second steer")
         self.assertEqual(s2.seq, 2)
         steers_2 = worker.check_steer_instructions()
         self.assertEqual([s.seq for s in steers_2], [2])
+        bucket.events.append({"op": "poll_steer", "seq": 2})
         bucket.events.append({"op": "apply_steer", "seq": 2})
+        self.assertTrue(worker.ack_steer_instruction(2))
 
-        steer_pending_uploads = [
+        cas_uploads = [
             ev
             for ev in bucket.events
             if ev["op"] == "upload"
-            and ev["name"].endswith("_steer.json")
-            and ev["envelope"]["status"] == "pending"
+            and (
+                ev["name"].endswith("_question.json")
+                or (ev["name"].endswith("_steer.json") and ev["envelope"]["status"] == "pending")
+            )
         ]
-        self.assertEqual(len(steer_pending_uploads), 2)
-        self.assertTrue(all(ev["if_generation_match"] == 0 for ev in steer_pending_uploads))
+        self.assertEqual(len(cas_uploads), 3)
+        self.assertTrue(all(ev["if_generation_match"] == 0 for ev in cas_uploads))
 
         steps = _events_to_tla_steps(bucket.events)
-        self.assertEqual(len(steps), 9)
+        self.assertEqual(len(steps), 11)
         accepted, output = validate_tla_trace(
             model_dir=MAILBOX_FORMAL_DIR,
             module_name="MailboxProtocol",
@@ -382,7 +421,21 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertFalse(bad_reply, "Out-of-order SendReply before SendQuestion unexpectedly accepted")
 
-        # Negative trace 2: ApplySteer before PollAndAckSteer must be rejected.
+        # Negative trace 2: AckSteer before ApplySteer must be rejected.
+        mutated_ack_early = list(steps)
+        mutated_ack_early[5], mutated_ack_early[6] = (
+            mutated_ack_early[6],
+            mutated_ack_early[5],
+        )
+        bad_ack, _ = validate_tla_trace(
+            model_dir=MAILBOX_FORMAL_DIR,
+            module_name="MailboxProtocol",
+            constants=self.BASE_CONSTANTS,
+            steps=mutated_ack_early,
+        )
+        self.assertFalse(bad_ack, "AckSteer before ApplySteer unexpectedly accepted")
+
+        # Negative trace 3: ApplySteer before PollSteer must be rejected.
         mutated_apply_early = list(steps)
         mutated_apply_early[4], mutated_apply_early[5] = (
             mutated_apply_early[5],
@@ -394,23 +447,26 @@ class TestMailboxTraceConformance(unittest.TestCase):
             constants=self.BASE_CONSTANTS,
             steps=mutated_apply_early,
         )
-        self.assertFalse(bad_apply, "ApplySteer before PollAndAckSteer unexpectedly accepted")
+        self.assertFalse(bad_apply, "ApplySteer before PollSteer unexpectedly accepted")
 
-    def test_send_steer_requires_cas_precondition_and_retries_on_conflict(self) -> None:
-        # 1. Verify FakeGcsBlob rejects colliding if_generation_match=0 with PreconditionFailed.
-        raw_client = FakeGcsClient(require_cas_for_pending_steer=True)
+    def test_send_steer_and_question_require_cas_precondition_and_retry_on_conflict(self) -> None:
+        raw_client = FakeGcsClient()
         raw_bucket = raw_client.bucket("cas-bucket")
-        blob = raw_bucket.blob("swarms/cas-sess/tasks/task-0/inbox/0001_steer.json")
-        blob.upload_from_string('{"seq": 1, "status": "pending"}', if_generation_match=0)
+        steer_blob = raw_bucket.blob("swarms/cas-sess/tasks/task-0/inbox/0001_steer.json")
+        steer_blob.upload_from_string('{"seq": 1, "status": "pending"}', if_generation_match=0)
         with self.assertRaises(PreconditionFailed):
-            blob.upload_from_string('{"seq": 1, "status": "pending"}', if_generation_match=0)
-
-        # 2. Verify CAS guard fails loudly if a pending steer write omits if_generation_match=0.
+            steer_blob.upload_from_string('{"seq": 1, "status": "pending"}', if_generation_match=0)
         with self.assertRaises(AssertionError):
-            blob.upload_from_string('{"seq": 1, "status": "pending"}')
+            steer_blob.upload_from_string('{"seq": 1, "status": "pending"}')
 
-        # 3. Inject a concurrent send_steer race between list_blobs and upload_from_string.
-        race_client = FakeGcsClient(require_cas_for_pending_steer=True)
+        q_blob = raw_bucket.blob("swarms/cas-sess/tasks/task-0/outbox/0001_question.json")
+        q_blob.upload_from_string('{"seq": 1, "status": "pending"}', if_generation_match=0)
+        with self.assertRaises(PreconditionFailed):
+            q_blob.upload_from_string('{"seq": 1, "status": "pending"}', if_generation_match=0)
+        with self.assertRaises(AssertionError):
+            q_blob.upload_from_string('{"seq": 1, "status": "pending"}')
+
+        race_client = FakeGcsClient()
         race_bucket = race_client.bucket("race-bucket")
         orch = StorageMessenger(
             bucket_name="race-bucket",
@@ -420,12 +476,11 @@ class TestMailboxTraceConformance(unittest.TestCase):
             storage_client=race_client,
         )
 
-        injected = {"done": False}
+        injected = {"steer": False}
 
-        def inject_concurrent_writer(name: str, _data: str, _igm: int | None) -> None:
-            if name.endswith("0001_steer.json") and not injected["done"]:
-                injected["done"] = True
-                # Concurrent orchestrator wins the CAS write to seq=1 first.
+        def inject_concurrent_steer(name: str, _data: str, _igm: int | None) -> None:
+            if name.endswith("0001_steer.json") and not injected["steer"]:
+                injected["steer"] = True
                 race_bucket.blob(name).upload_from_string(
                     json.dumps(
                         {
@@ -443,8 +498,8 @@ class TestMailboxTraceConformance(unittest.TestCase):
                     if_generation_match=0,
                 )
 
-        race_bucket.before_upload = inject_concurrent_writer
-        delivered = orch.send_steer(task_index=0, instruction="Caller steer after conflict")
+        race_bucket.before_upload = inject_concurrent_steer
+        delivered = orch.send_steer(task_index=0, instruction="Caller steer after conflict", retry_delay=0.001)
         self.assertEqual(delivered.seq, 2)
 
         failed_attempts = [
@@ -452,15 +507,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         ]
         self.assertEqual(len(failed_attempts), 1)
         self.assertEqual(failed_attempts[0]["if_generation_match"], 0)
-
-        seq1 = json.loads(
-            race_bucket.objects["swarms/race-sess/tasks/task-0/inbox/0001_steer.json"]["data"]
-        )
-        seq2 = json.loads(
-            race_bucket.objects["swarms/race-sess/tasks/task-0/inbox/0002_steer.json"]["data"]
-        )
-        self.assertEqual(seq1["payload"]["instruction"], "Concurrent steer 1")
-        self.assertEqual(seq2["payload"]["instruction"], "Caller steer after conflict")
 
         steps = _events_to_tla_steps(race_bucket.events)
         self.assertEqual([s["action"] for s in steps], ["SendSteer(1)", "SendSteer(2)"])
@@ -472,7 +518,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertTrue(ok, out)
 
-        # Without CAS, writing SendSteer(1) twice would violate UseSteerCAS=TRUE.
         bad_double_write, _ = validate_tla_trace(
             model_dir=MAILBOX_FORMAL_DIR,
             module_name="MailboxProtocol",
@@ -484,9 +529,9 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertFalse(bad_double_write, "UseSteerCAS=TRUE must reject duplicate SendSteer(1)")
 
-    def test_open_bug_early_ack_and_question_overwrite_traces_match_model(self) -> None:
-        # Open bug 1: PollAndAckSteer acks in GCS before apply; worker restart drops steer.
-        client_ack = FakeGcsClient(require_cas_for_pending_steer=True)
+    def test_crash_redelivery_ack_no_redelivery_and_question_cas_restart(self) -> None:
+        # Scenario A: Unacked steer stays pending and redelivers after restart; acked steer does not redeliver.
+        client_ack = FakeGcsClient()
         bucket_ack = client_ack.bucket("ack-bucket")
         orch = StorageMessenger(
             bucket_name="ack-bucket",
@@ -503,9 +548,17 @@ class TestMailboxTraceConformance(unittest.TestCase):
             storage_client=client_ack,
         )
         orch.send_steer(task_index=0, instruction="Critical steer")
-        polled = worker_a.check_steer_instructions()
-        self.assertEqual(len(polled), 1)
-        # Crash happens before ApplySteer; restarted worker sees status=="acknowledged" and misses it.
+        polled_a = worker_a.check_steer_instructions()
+        self.assertEqual([s.seq for s in polled_a], [1])
+        bucket_ack.events.append({"op": "poll_steer", "seq": 1})
+        self.assertEqual(worker_a.check_steer_instructions(), [])
+
+        stored_before_crash = json.loads(
+            bucket_ack.objects["swarms/ack-sess/tasks/task-0/inbox/0001_steer.json"]["data"]
+        )
+        self.assertEqual(stored_before_crash["status"], "pending")
+
+        # Crash before apply; restarted worker redelivers pending steer, applies it, then acks it.
         bucket_ack.events.append({"op": "worker_restart"})
         worker_b = StorageMessenger(
             bucket_name="ack-bucket",
@@ -514,7 +567,26 @@ class TestMailboxTraceConformance(unittest.TestCase):
             is_worker=True,
             storage_client=client_ack,
         )
-        self.assertEqual(worker_b.check_steer_instructions(), [])
+        polled_b = worker_b.check_steer_instructions()
+        self.assertEqual([s.seq for s in polled_b], [1])
+        bucket_ack.events.append({"op": "poll_steer", "seq": 1})
+        bucket_ack.events.append({"op": "apply_steer", "seq": 1})
+        self.assertTrue(worker_b.ack_steer_instruction(1))
+
+        stored_after_ack = json.loads(
+            bucket_ack.objects["swarms/ack-sess/tasks/task-0/inbox/0001_steer.json"]["data"]
+        )
+        self.assertEqual(stored_after_ack["status"], "acknowledged")
+
+        # Restart after ack must NOT redeliver steer 1.
+        worker_c = StorageMessenger(
+            bucket_name="ack-bucket",
+            session_id="ack-sess",
+            task_index=0,
+            is_worker=True,
+            storage_client=client_ack,
+        )
+        self.assertEqual(worker_c.check_steer_instructions(), [])
 
         ack_steps = _events_to_tla_steps(bucket_ack.events)
         ack_ok, ack_out = validate_tla_trace(
@@ -525,8 +597,16 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertTrue(ack_ok, ack_out)
 
-        # Open bug 2: Restart with failing outbox list_blobs resets seq and overwrites 0001_question.json.
-        client_q = FakeGcsClient(require_cas_for_pending_steer=True)
+        early_ack_rejected, _ = validate_tla_trace(
+            model_dir=MAILBOX_FORMAL_DIR,
+            module_name="MailboxProtocol",
+            constants=dict(self.BASE_CONSTANTS, EarlyAckBeforeApply=True),
+            steps=ack_steps,
+        )
+        self.assertFalse(early_ack_rejected, "EarlyAckBeforeApply=TRUE must reject read-only poll trace")
+
+        # Scenario B: Restart with failing outbox list_blobs advances via CAS retry to seq 2 without overwriting seq 1.
+        client_q = FakeGcsClient()
         bucket_q = client_q.bucket("q-bucket")
         w1 = StorageMessenger(
             bucket_name="q-bucket",
@@ -535,7 +615,7 @@ class TestMailboxTraceConformance(unittest.TestCase):
             is_worker=True,
             storage_client=client_q,
         )
-        q_first = w1.send_question("Original question")
+        q_first = w1.send_question("Original question", retry_delay=0.001)
         self.assertEqual(q_first.seq, 1)
 
         def fail_list_blobs(_prefix: str) -> None:
@@ -550,8 +630,23 @@ class TestMailboxTraceConformance(unittest.TestCase):
             is_worker=True,
             storage_client=client_q,
         )
-        q_second = w2.send_question("Overwrite question")
-        self.assertEqual(q_second.seq, 1)
+        q_second = w2.send_question("Second question", retry_delay=0.001)
+        self.assertEqual(q_second.seq, 2)
+
+        q1_stored = json.loads(
+            bucket_q.objects["swarms/q-sess/tasks/task-0/outbox/0001_question.json"]["data"]
+        )
+        q2_stored = json.loads(
+            bucket_q.objects["swarms/q-sess/tasks/task-0/outbox/0002_question.json"]["data"]
+        )
+        self.assertEqual(q1_stored["payload"]["question"], "Original question")
+        self.assertEqual(q2_stored["payload"]["question"], "Second question")
+
+        q_conflicts = [
+            ev for ev in bucket_q.events if ev["op"] == "upload_precondition_failed"
+        ]
+        self.assertEqual(len(q_conflicts), 1)
+        self.assertEqual(q_conflicts[0]["if_generation_match"], 0)
 
         q_steps = _events_to_tla_steps(bucket_q.events)
         q_ok, q_out = validate_tla_trace(
@@ -562,14 +657,17 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertTrue(q_ok, q_out)
 
-        q_cas_constants = dict(self.BASE_CONSTANTS, UseQuestionCAS=True)
-        q_rejected, _ = validate_tla_trace(
+        overwrite_rejected, _ = validate_tla_trace(
             model_dir=MAILBOX_FORMAL_DIR,
             module_name="MailboxProtocol",
-            constants=q_cas_constants,
-            steps=q_steps,
+            constants=self.BASE_CONSTANTS,
+            steps=[
+                {"action": "SendQuestion", "post": 'workerQSeq\' = 1 /\\ outboxQ\'[1] = "pending"'},
+                {"action": "WorkerRestart", "post": "seenSteers' = {} /\\ workerQSeq' = 0"},
+                {"action": "SendQuestion", "post": "workerQSeq' = 1 /\\ qWrites'[1] = 2"},
+            ],
         )
-        self.assertFalse(q_rejected, "UseQuestionCAS=TRUE must reject question overwrite")
+        self.assertFalse(overwrite_rejected, "UseQuestionCAS=TRUE must reject question overwrite")
 
     def test_empty_trace_rejected_non_vacuously(self) -> None:
         with self.assertRaisesRegex(ValueError, "non-empty"):

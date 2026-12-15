@@ -45,13 +45,21 @@ Init ==
   /\ workerRestarts = 0
 
 SendQuestion ==
-  /\ workerQSeq < MaxQ
-  /\ LET q == workerQSeq + 1
-     IN /\ (UseQuestionCAS => outboxQ[q] = "none")
-        /\ outboxQ' = [outboxQ EXCEPT ![q] = "pending"]
-        /\ qWrites' = [qWrites EXCEPT ![q] = IF @ < 2 THEN @ + 1 ELSE 2]
-        /\ workerQSeq' = q
-  /\ UNCHANGED <<inboxReply, inboxSteer, steerWrites, seenSteers, ackedSteers, appliedSteers, workerRestarts>>
+  IF UseQuestionCAS THEN
+    \E q \in 1..MaxQ :
+      /\ outboxQ[q] = "none"
+      /\ \A k \in 1..MaxQ : k < q => outboxQ[k] # "none"
+      /\ outboxQ' = [outboxQ EXCEPT ![q] = "pending"]
+      /\ qWrites' = [qWrites EXCEPT ![q] = IF @ < 2 THEN @ + 1 ELSE 2]
+      /\ workerQSeq' = q
+      /\ UNCHANGED <<inboxReply, inboxSteer, steerWrites, seenSteers, ackedSteers, appliedSteers, workerRestarts>>
+  ELSE
+    /\ workerQSeq < MaxQ
+    /\ LET q == workerQSeq + 1
+       IN /\ outboxQ' = [outboxQ EXCEPT ![q] = "pending"]
+          /\ qWrites' = [qWrites EXCEPT ![q] = IF @ < 2 THEN @ + 1 ELSE 2]
+          /\ workerQSeq' = q
+    /\ UNCHANGED <<inboxReply, inboxSteer, steerWrites, seenSteers, ackedSteers, appliedSteers, workerRestarts>>
 
 SendReply(q) ==
   /\ outboxQ[q] = "pending"
@@ -72,7 +80,7 @@ SendSteer(s) ==
   /\ steerWrites' = [steerWrites EXCEPT ![s] = IF @ < 2 THEN @ + 1 ELSE 2]
   /\ UNCHANGED <<outboxQ, qWrites, inboxReply, workerQSeq, seenSteers, ackedSteers, appliedSteers, workerRestarts>>
 
-PollAndAckSteer(s) ==
+PollSteer(s) ==
   /\ inboxSteer[s] = "pending"
   /\ s \notin seenSteers
   /\ seenSteers' = seenSteers \cup {s}
@@ -87,12 +95,16 @@ ApplySteer(s) ==
   /\ s \in seenSteers
   /\ s \notin appliedSteers
   /\ appliedSteers' = appliedSteers \cup {s}
-  /\ IF ~EarlyAckBeforeApply
-     THEN /\ inboxSteer' = [inboxSteer EXCEPT ![s] = "acked"]
-          /\ ackedSteers' = ackedSteers \cup {s}
-     ELSE /\ inboxSteer' = inboxSteer
-          /\ ackedSteers' = ackedSteers
-  /\ UNCHANGED <<outboxQ, qWrites, inboxReply, steerWrites, workerQSeq, seenSteers, workerRestarts>>
+  /\ UNCHANGED <<outboxQ, qWrites, inboxReply, inboxSteer, steerWrites, workerQSeq, seenSteers, ackedSteers, workerRestarts>>
+
+AckSteer(s) ==
+  /\ ~EarlyAckBeforeApply
+  /\ inboxSteer[s] = "pending"
+  /\ s \in seenSteers
+  /\ s \in appliedSteers
+  /\ inboxSteer' = [inboxSteer EXCEPT ![s] = "acked"]
+  /\ ackedSteers' = ackedSteers \cup {s}
+  /\ UNCHANGED <<outboxQ, qWrites, inboxReply, steerWrites, workerQSeq, seenSteers, appliedSteers, workerRestarts>>
 
 \* Worker crash/restart clears in-memory seenSteers and resets question seq on stale list/restart
 WorkerRestart ==
@@ -103,15 +115,14 @@ WorkerRestart ==
   /\ UNCHANGED <<outboxQ, qWrites, inboxReply, inboxSteer, steerWrites, ackedSteers, appliedSteers>>
 
 Done ==
-  /\ workerQSeq = MaxQ
-  /\ \A q \in 1..MaxQ : inboxReply[q] = "acked"
+  /\ \A q \in 1..MaxQ : outboxQ[q] = "pending" /\ inboxReply[q] = "acked"
   /\ \A s \in 1..MaxS : inboxSteer[s] = "acked"
   /\ UNCHANGED vars
 
 Next ==
   \/ SendQuestion
   \/ \E q \in 1..MaxQ : SendReply(q) \/ AckReply(q)
-  \/ \E s \in 1..MaxS : SendSteer(s) \/ PollAndAckSteer(s) \/ ApplySteer(s)
+  \/ \E s \in 1..MaxS : SendSteer(s) \/ PollSteer(s) \/ ApplySteer(s) \/ AckSteer(s)
   \/ WorkerRestart
   \/ Done
 
@@ -121,13 +132,10 @@ FairSpec ==
   Spec
   /\ \A q \in 1..MaxQ : WF_vars(AckReply(q))
 
-\* Verified invariants on current code
 SteerSeqUnique == \A s \in 1..MaxS : steerWrites[s] <= 1
 ReplyTargetsQuestion == \A q \in 1..MaxQ : inboxReply[q] # "none" => outboxQ[q] = "pending"
 ReplyEventuallyAcked == \A q \in 1..MaxQ : [](inboxReply[q] = "pending" => <>(inboxReply[q] = "acked"))
-
-\* Open-bug invariants violated by current code
-NoLostAckedSteer == \A s \in 1..MaxS : inboxSteer[s] = "acked" => (s \in appliedSteers) \/ (s \in seenSteers)
+NoLostAckedSteer == \A s \in 1..MaxS : inboxSteer[s] = "acked" => s \in appliedSteers
 NoQuestionOverwrite == \A q \in 1..MaxQ : qWrites[q] <= 1
 
 ====
