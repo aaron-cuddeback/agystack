@@ -34,7 +34,7 @@
       "formal_models": []
     },
     "scripts/package-plugin.sh": {
-      "sha256": "809b9e9db867416d3a5911f09ab2286dcecc5f8aaa7db36c2ea6350eebc6c76f",
+      "sha256": "fe0addb46ee963d2053a73adeb15ddfc44d2797972eeb80a76a4ea7845f6634e",
       "features": [
         "plugin-packaging"
       ],
@@ -48,7 +48,7 @@
       "formal_models": []
     },
     "scripts/verification_manifest.py": {
-      "sha256": "e74f777aaf16bb0625d2b039e9ac58d0f58f5d22267405756ca90c33283c466a",
+      "sha256": "585f48eb2e72531c4cbe9ea0850b3fd47cccd73225befee4d69275ae442c4423",
       "features": [
         "purity-gate"
       ],
@@ -97,7 +97,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/simulate_cloud_swarm.py": {
-      "sha256": "f9f3cef19d417a845fb8836c4fab26b34908eb699d36c69a4fe18937d22ffe3a",
+      "sha256": "a4f6a9cfb44f42e71d3537e865583b9b0aa68dc9dca414665943e02d1937f225",
       "features": [
         "cloud-swarm-simulation"
       ],
