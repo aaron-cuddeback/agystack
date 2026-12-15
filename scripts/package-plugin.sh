@@ -136,10 +136,15 @@ if missing:
 def is_forbidden(name: str) -> bool:
     parts = name.split("/")
     return (
-        name.endswith(".test.ts")
+        name.startswith(".agents/")
+        or name == ".agents"
+        or name.startswith("formal/")
+        or name == "formal"
+        or name.endswith(".test.ts")
         or name.endswith(".test-helper.ts")
         or "__pycache__" in parts
         or "node_modules" in parts
+        or "/scripts/test/" in f"/{name}"
         or any(parts[i : i + 2] == ["scripts", "test"] for i in range(len(parts) - 1))
     )
 

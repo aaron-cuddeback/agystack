@@ -361,7 +361,13 @@ def execute_simulated_task(
     assert not is_candidate_file(".git/config", explicit_candidates=task_item["candidate_files"], explicit_excludes=task_item["exclude_files"])
 
     log_and_emit("VALIDATING_CANDIDATE")
-    run_env = dict(os.environ, PYTHONPATH=str(worker_repo_dir))
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    child_pythonpath = (
+        f"{worker_repo_dir}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(worker_repo_dir)
+    )
+    run_env = dict(os.environ, PYTHONPATH=child_pythonpath)
     verify_proc = subprocess.run(
         task_item["verify_command"],
         shell=True,

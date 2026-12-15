@@ -1,0 +1,12 @@
+/.github/ @aaron-cuddeback
+/scripts/check_upstream_purity.py @aaron-cuddeback
+/scripts/upstream_sync.py @aaron-cuddeback
+/scripts/verification_manifest.py @aaron-cuddeback
+/scripts/package-plugin.sh @aaron-cuddeback
+/Makefile @aaron-cuddeback
+/.agystack-sync/ @aaron-cuddeback
+/.agents/ @aaron-cuddeback
+/formal/ @aaron-cuddeback
+/skills/poteto-mode/scripts/hooks/ @aaron-cuddeback
+/skills/cloud-swarm/scripts/storage_messenger.py @aaron-cuddeback
+/skills/setup-agystack/scripts/pre_tool_model_policy.py @aaron-cuddeback
