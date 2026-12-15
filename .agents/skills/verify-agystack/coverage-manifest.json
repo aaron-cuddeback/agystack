@@ -41,7 +41,7 @@
       "formal_models": []
     },
     "scripts/upstream_sync.py": {
-      "sha256": "aed5223c4d0b3eb9998be4f63caac1f8c8c6adafbda92e00e7afc5acdf43ae36",
+      "sha256": "5db9c9c9fb068b8ae6367f43a33ee064069911a39cb8093a0fed9854f4bb348d",
       "features": [
         "upstream-sync-dryrun"
       ],
@@ -64,7 +64,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_worker.py": {
-      "sha256": "aa0af6291fb642032e9ea97bed2ff6cd87738147167d46da3575eb63354a10ba",
+      "sha256": "e8047e40eb3c706483083e08afda5fde495400b6e1dc9a286e1ca52a488a937e",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -99,7 +99,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/simulate_cloud_swarm.py": {
-      "sha256": "a4f6a9cfb44f42e71d3537e865583b9b0aa68dc9dca414665943e02d1937f225",
+      "sha256": "72f51554a7b9b8c897684a6a99199c2e3997f31ab1b6f702c9e77ae9164c2939",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -113,7 +113,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/storage_messenger.py": {
-      "sha256": "c1c3abb5e216962a8680e831efa5c0773535f794a2b3d93007bcdaec33ce4c56",
+      "sha256": "5f29fa4a04ce19684fff5d96c87d11fde9715e36f82b19aeab098a274e5afcff",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -150,7 +150,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/agent_hooks.py": {
-      "sha256": "fdf77744511f2c5f498a0e7fcda5c8ed379e70084f5d1a51ca098fd04f86800c",
+      "sha256": "4ac4bdf4773a79232b32e8cd0be179048c7e522a568b0c6ccf5f84b01ea7e6ba",
       "features": [
         "cloud-swarm-simulation"
       ],
