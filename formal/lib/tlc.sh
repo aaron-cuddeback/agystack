@@ -71,14 +71,18 @@ else
     jar=${agy_jar}
     if [ ! -f "${jar}" ]; then
       mkdir -p "${agy_cache}"
-      curl -fsSL -o "${jar}.part" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-      sum=$(sha256_file "${jar}.part")
-      if [ "${sum}" != "${EXPECTED_SHA256}" ]; then
-        echo "FAIL  tla2tools.jar checksum mismatch" >&2
-        rm -f "${jar}.part"
+      tmp_part=$(mktemp "${jar}.part.XXXXXX")
+      if ! curl -fsSL -o "${tmp_part}" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar; then
+        rm -f "${tmp_part}"
         exit 2
       fi
-      mv "${jar}.part" "${jar}"
+      sum=$(sha256_file "${tmp_part}")
+      if [ "${sum}" != "${EXPECTED_SHA256}" ]; then
+        echo "FAIL  tla2tools.jar checksum mismatch" >&2
+        rm -f "${tmp_part}"
+        exit 2
+      fi
+      mv "${tmp_part}" "${jar}"
     else
       sum=$(sha256_file "${jar}")
       if [ "${sum}" != "${EXPECTED_SHA256}" ]; then
@@ -100,7 +104,30 @@ states=$(printf '%s\n' "${out}" | sed -n 's/.* \([0-9,]*\) distinct states found
 if printf '%s\n' "${out}" | grep -q 'No error has been found'; then
   got=holds
 elif printf '%s\n' "${out}" | grep -q 'Temporal properties were violated'; then
-  got=breaks:$(sed -n '/^PROPERTIES/,$p' "${dir}/${cfg}" | sed -n '2p' | tr -d ' ')
+  prop_name=$(awk '
+    {
+      sub(/\\\*.*/, "")
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      if ($0 == "") next
+    }
+    /^PROPERT(Y|IES)[[:space:]]*$/ { in_prop=1; next }
+    /^PROPERT(Y|IES)[[:space:]]+/ {
+      sub(/^PROPERT(Y|IES)[[:space:]]+/, "")
+      split($0, a, /[[:space:]]+/)
+      print a[1]
+      exit
+    }
+    in_prop {
+      if ($0 ~ /^(SPECIFICATION|INIT|NEXT|CONSTANTS?|INVARIANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|ALIAS|POSTCONDITION|CHECK_DEADLOCK)\b/) {
+        in_prop=0
+        next
+      }
+      split($0, a, /[[:space:]]+/)
+      print a[1]
+      exit
+    }
+  ' "${dir}/${cfg}")
+  got="breaks:${prop_name}"
 else
   got=breaks:$(printf '%s\n' "${out}" | sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated.*/\1/p' | head -1)
 fi

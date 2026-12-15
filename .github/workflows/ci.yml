@@ -88,6 +88,7 @@ jobs:
         env:
           FORMAL_PROOF_DIR: ${{ runner.temp }}/formal-proofs-py${{ matrix.python-version }}
         run: |
+          export PATH="${PWD}/.venv/bin:${PATH}"
           sh formal/lib/tlc.sh --ensure-jar
           sh formal/mailbox/check.sh --allow-open-bugs
           HEAD_SHA=$(git rev-parse HEAD)
@@ -105,10 +106,23 @@ jobs:
               raise SystemExit(f"Invalid formal proof metadata: {proof!r}")
           if proof.get("status") != "PASS" or proof.get("head_sha") != head_sha:
               raise SystemExit(f"Formal proof status/head_sha mismatch: {proof!r} vs {head_sha}")
+          if "clean_worktree" not in proof or proof.get("clean_worktree") is not True:
+              raise SystemExit(f"Formal proof clean_worktree must be explicit True, got {proof.get('clean_worktree')!r}")
+
+          trace_doc = json.loads(Path("formal/traceability.json").read_text(encoding="utf-8"))
+          mailbox_cfg = trace_doc["models"]["mailbox"]
+          min_holds = len(mailbox_cfg["base_cfgs"])
+          min_muts = len(mailbox_cfg["mutation_cfgs"])
           for key in ("tlc_holds_passed", "mutation_checks_passed", "trace_checks_passed"):
               val = proof.get(key)
               if type(val) is not int or val <= 0:
                   raise SystemExit(f"Invalid counter {key}={val!r}")
+          if proof["tlc_holds_passed"] < min_holds:
+              raise SystemExit(f"tlc_holds_passed {proof['tlc_holds_passed']} < {min_holds}")
+          if proof["mutation_checks_passed"] < min_muts:
+              raise SystemExit(f"mutation_checks_passed {proof['mutation_checks_passed']} < {min_muts}")
+          if proof["trace_checks_passed"] < 1:
+              raise SystemExit(f"trace_checks_passed {proof['trace_checks_passed']} < 1")
           PY
 
       - name: Run offline verify-agystack harness
@@ -155,6 +169,9 @@ jobs:
               mb = proof.get("manifest_bootstrap")
               if type(mb) is not bool or mb is not False:
                   raise SystemExit(f"{feature}: manifest_bootstrap must be explicit False, got {mb!r}")
+              cw = proof.get("clean_worktree")
+              if "clean_worktree" not in proof or type(cw) is not bool or cw is not True:
+                  raise SystemExit(f"{feature}: clean_worktree must be explicit True, got {cw!r}")
               verdict = proof.get("verdict")
               if not isinstance(verdict, dict):
                   raise SystemExit(f"{feature}: missing verdict")
@@ -246,6 +263,7 @@ jobs:
               or name.endswith(".test-helper.ts")
               or "__pycache__" in Path(name).parts
               or "node_modules" in Path(name).parts
+              or "/scripts/test/" in f"/{name}"
           ]
           if forbidden:
               raise SystemExit(f"Forbidden entries in archive: {forbidden[:10]}")

@@ -299,9 +299,23 @@ def _resolve_pytest_cmd() -> list[str]:
     raise RuntimeError("pytest is not installed in active Python environment or on PATH")
 
 
+_PYTEST_SUMMARY_LINE_RE = re.compile(
+    r"^=+\s+(.+?)\s+in\s+[0-9]+(?:\.[0-9]+)?s(?:\s+\([^)]*\))?\s*=+$"
+)
+
+
 def _parse_pytest_counts(stdout_text: str) -> tuple[int, int, int, int, int]:
+    summary_body: str | None = None
+    for raw_line in reversed(stdout_text.splitlines()):
+        match = _PYTEST_SUMMARY_LINE_RE.match(raw_line.strip())
+        if match is not None:
+            summary_body = match.group(1)
+            break
+    if summary_body is None:
+        return 0, 0, 0, 0, 0
+
     def _extract(label: str) -> int:
-        matches = re.findall(rf"\b(\d+)\s+{label}\b", stdout_text)
+        matches = re.findall(rf"\b(\d+)\s+{label}\b", summary_body)
         return sum(int(m) for m in matches)
 
     passed = _extract("passed")
@@ -343,6 +357,11 @@ def _validate_proof_dict(
     if type(mb) is not bool or mb is not False:
         raise RuntimeError(
             f"proof schema error: manifest_bootstrap must be strict False, got {mb!r}"
+        )
+    cw = proof.get("clean_worktree")
+    if type(cw) is not bool:
+        raise RuntimeError(
+            f"proof schema error: clean_worktree must be strict bool, got {cw!r}"
         )
     verdict = proof.get("verdict")
     if not isinstance(verdict, dict):
@@ -487,6 +506,60 @@ def _commit_local(repo: Path, files: dict[str, str], msg: str, *, date: str | No
     return _git_local(repo, "rev-parse", "HEAD")
 
 
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx]
+    return line
+
+
+def _validate_upstream_sync_workflow(wf_text: str) -> None:
+    stack: list[tuple[int, str]] = []
+    dry_run_default: str | None = None
+    dry_run_env: str | None = None
+
+    for raw_line in wf_text.splitlines():
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        if not cleaned.strip():
+            continue
+        indent = len(cleaned) - len(cleaned.lstrip(" "))
+        stripped = cleaned.lstrip(" ")
+        if stripped.startswith("- "):
+            continue
+        if ":" not in stripped:
+            continue
+        key, raw_val = stripped.split(":", 1)
+        key = key.strip()
+        val = raw_val.strip()
+
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        path = tuple(item[1] for item in stack) + (key,)
+
+        if path == ("on", "workflow_dispatch", "inputs", "dry_run", "default"):
+            dry_run_default = val.strip("'\"")
+        elif len(path) == 4 and path[0] == "jobs" and path[2:] == ("env", "DRY_RUN"):
+            dry_run_env = val.strip('"')
+
+        if val == "":
+            stack.append((indent, key))
+
+    assert dry_run_default == "true", (
+        f"upstream-sync.yml workflow_dispatch.inputs.dry_run.default must be 'true', got {dry_run_default!r}"
+    )
+    expected_expr = "${{ github.event_name == 'schedule' || inputs.dry_run != false }}"
+    assert dry_run_env == expected_expr, (
+        f"upstream-sync.yml jobs.*.env.DRY_RUN must be {expected_expr!r}, got {dry_run_env!r}"
+    )
+
+
 def _drive_upstream_sync_dryrun(
     scratch_sub: Path,
     guard_dir: Path,
@@ -498,10 +571,7 @@ def _drive_upstream_sync_dryrun(
 
     wf_path = REPO_ROOT / ".github" / "workflows" / "upstream-sync.yml"
     wf_text = wf_path.read_text(encoding="utf-8")
-    assert re.search(r"default:\s*true\b", wf_text), "upstream-sync.yml dry_run default must be true"
-    assert "github.event_name == 'schedule' || inputs.dry_run != false" in wf_text, (
-        "upstream-sync.yml DRY_RUN must enforce dry-run on schedule"
-    )
+    _validate_upstream_sync_workflow(wf_text)
     lines.append("[workflow] upstream-sync.yml cron DRY_RUN verified")
     passed += 1
 
@@ -1246,19 +1316,45 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_worktree_clean(repo_root: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"unable to inspect git worktree cleanliness in {repo_root}: {proc.stderr.strip()}"
+        )
+    return not bool(proc.stdout.strip())
+
+
 def _write_summary(evidence_dir: Path, run_id: str, head_sha: str) -> None:
     feature_entries: dict[str, Any] = {}
     for slug in FEATURES:
         proof_path = evidence_dir / slug / "proof.json"
-        if proof_path.is_file() and not proof_path.is_symlink():
-            proof_data = json.loads(proof_path.read_text(encoding="utf-8"))
-            feature_entries[slug] = {
-                "status": proof_data.get("status"),
-                "head_sha": proof_data.get("head_sha"),
-                "network_attempts": proof_data.get("network_attempts"),
-                "verdict": proof_data.get("verdict"),
-                "proof_path": str(proof_path),
-            }
+        if proof_path.is_symlink():
+            raise RuntimeError(f"summary error: refusing symlinked proof at {proof_path}")
+        if not proof_path.is_file():
+            continue
+        proof_data = json.loads(proof_path.read_text(encoding="utf-8"))
+        if not isinstance(proof_data, dict):
+            continue
+        if (
+            proof_data.get("run_id") != run_id
+            or proof_data.get("head_sha") != head_sha
+            or proof_data.get("status") != "PASS"
+        ):
+            continue
+        feature_entries[slug] = {
+            "status": proof_data.get("status"),
+            "head_sha": proof_data.get("head_sha"),
+            "clean_worktree": proof_data.get("clean_worktree"),
+            "network_attempts": proof_data.get("network_attempts"),
+            "verdict": proof_data.get("verdict"),
+            "proof_path": str(proof_path),
+        }
     summary = {
         "run_id": run_id,
         "head_sha": head_sha,
@@ -1266,6 +1362,19 @@ def _write_summary(evidence_dir: Path, run_id: str, head_sha: str) -> None:
         "features": feature_entries,
     }
     _atomic_write_json(evidence_dir / "summary.json", summary)
+
+
+def _clear_feature_artifacts(evidence_dir: Path, slug: str) -> tuple[Path, Path, Path]:
+    feature_ev = evidence_dir / slug
+    _reject_symlink(feature_ev, f"evidence dir for {slug}")
+    proof_file = feature_ev / "proof.json"
+    transcript_file = feature_ev / "transcript.txt"
+    for fpath in (proof_file, transcript_file):
+        if fpath.is_symlink():
+            raise RuntimeError(f"drive error: refusing symlink at {fpath}")
+        if fpath.exists():
+            fpath.unlink()
+    return feature_ev, proof_file, transcript_file
 
 
 def cmd_drive(args: argparse.Namespace) -> int:
@@ -1290,6 +1399,15 @@ def cmd_drive(args: argparse.Namespace) -> int:
         if feat not in FEATURE_DRIVERS:
             raise ValueError(f"unknown feature {feat!r}; expected one of {', '.join(FEATURES)}, all")
 
+    summary_file = evidence_dir / "summary.json"
+    if summary_file.is_symlink():
+        raise RuntimeError(f"drive error: refusing symlink at {summary_file}")
+    if summary_file.exists():
+        summary_file.unlink()
+
+    for feat in targets:
+        _clear_feature_artifacts(evidence_dir, feat)
+
     guard_dir = _ensure_net_guard(scratch_dir)
     for feat in targets:
         scratch_sub = scratch_dir / f"drive-{feat}"
@@ -1297,55 +1415,54 @@ def cmd_drive(args: argparse.Namespace) -> int:
             shutil.rmtree(scratch_sub)
         scratch_sub.mkdir(parents=True, exist_ok=True)
 
-        feature_ev = evidence_dir / feat
-        _reject_symlink(feature_ev, f"evidence dir for {feat}")
+        feature_ev, proof_file, transcript_file = _clear_feature_artifacts(evidence_dir, feat)
         feature_ev.mkdir(parents=True, exist_ok=True)
-        proof_file = feature_ev / "proof.json"
-        transcript_file = feature_ev / "transcript.txt"
-        for fpath in (proof_file, transcript_file):
-            if fpath.is_symlink():
-                raise RuntimeError(f"drive error: refusing symlink at {fpath}")
-            if fpath.exists():
-                fpath.unlink()
 
         net_log = scratch_sub / "net-attempts.log"
         net_log.write_text("", encoding="utf-8")
 
-        driver_fn = FEATURE_DRIVERS[feat]
-        passed_count, user_visible, side_effects, transcript = driver_fn(
-            scratch_sub, guard_dir, net_log
-        )
-        net_attempts = _count_net_attempts(net_log)
-        if net_attempts != 0:
-            raise RuntimeError(
-                f"drive error: {feat} recorded {net_attempts} offline network attempt(s)"
+        try:
+            driver_fn = FEATURE_DRIVERS[feat]
+            passed_count, user_visible, side_effects, transcript = driver_fn(
+                scratch_sub, guard_dir, net_log
             )
+            net_attempts = _count_net_attempts(net_log)
+            if net_attempts != 0:
+                raise RuntimeError(
+                    f"drive error: {feat} recorded {net_attempts} offline network attempt(s)"
+                )
 
-        proof_payload: dict[str, Any] = {
-            "feature": feat,
-            "run_id": run_id,
-            "head_sha": live_head,
-            "status": "PASS",
-            "network_attempts": net_attempts,
-            "manifest_bootstrap": False,
-            "verdict": {
-                "passed": int(passed_count),
-                "failed": 0,
-                "skipped": 0,
-                "xfail": 0,
-                "xpass": 0,
-            },
-            "user_visible": user_visible,
-            "second_view_side_effects": side_effects,
-        }
-        _validate_proof_dict(
-            proof_payload,
-            expected_run_id=run_id,
-            expected_feature=feat,
-            expected_head_sha=live_head,
-        )
-        _atomic_write_json(proof_file, proof_payload)
-        _atomic_write_text(transcript_file, transcript)
+            clean_wt = _is_worktree_clean(REPO_ROOT)
+            proof_payload: dict[str, Any] = {
+                "feature": feat,
+                "run_id": run_id,
+                "head_sha": live_head,
+                "status": "PASS",
+                "clean_worktree": clean_wt,
+                "network_attempts": net_attempts,
+                "manifest_bootstrap": False,
+                "verdict": {
+                    "passed": int(passed_count),
+                    "failed": 0,
+                    "skipped": 0,
+                    "xfail": 0,
+                    "xpass": 0,
+                },
+                "user_visible": user_visible,
+                "second_view_side_effects": side_effects,
+            }
+            _validate_proof_dict(
+                proof_payload,
+                expected_run_id=run_id,
+                expected_feature=feat,
+                expected_head_sha=live_head,
+            )
+            _atomic_write_json(proof_file, proof_payload)
+            _atomic_write_text(transcript_file, transcript)
+        except Exception:
+            if proof_file.exists() and not proof_file.is_symlink():
+                proof_file.unlink()
+            raise
         sys.stdout.write(
             f"DRIVEN run_id={run_id} feature={feat} proof={proof_file} transcript={transcript_file}\n"
         )

@@ -77,7 +77,8 @@ def _make_full_fixture(base: Path) -> Path:
         encoding="utf-8",
     )
     (base / ".agents/skills/verify-agystack/scripts/verify_agystack.py").write_text(
-        'FEATURES = ("demo-feature",)\n',
+        'FEATURES = ("demo-feature",)\n'
+        'FEATURE_DRIVERS = {"demo-feature": lambda *a: None}\n',
         encoding="utf-8",
     )
     (base / ".agents/skills/verify-agystack-formal/SKILL.md").write_text(
@@ -148,7 +149,9 @@ def _make_two_feature_fixture(base: Path) -> Path:
     tree = _make_full_fixture(base)
     verify_py = tree / ".agents/skills/verify-agystack/scripts/verify_agystack.py"
     verify_py.write_text(
-        'FEATURES = ("demo-feature", "other-feature")\n', encoding="utf-8"
+        'FEATURES = ("demo-feature", "other-feature")\n'
+        'FEATURE_DRIVERS = {"demo-feature": None, "other-feature": None}\n',
+        encoding="utf-8",
     )
     b_path = tree / ".agents/skills/verify-agystack/coverage-manifest.json"
     b_doc = json.loads(b_path.read_text(encoding="utf-8"))
@@ -206,6 +209,7 @@ def _write_proof(
     network_attempts: JsonValue = 0,
     verdict: dict[str, JsonValue] | None = None,
     manifest_bootstrap: JsonValue | None = False,
+    clean_worktree: JsonValue | None = True,
     name: str | None = None,
 ) -> Path:
     path = root.parent / (name or f"{root.name}-proof.json")
@@ -224,6 +228,8 @@ def _write_proof(
     }
     if manifest_bootstrap is not None:
         payload["manifest_bootstrap"] = manifest_bootstrap
+    if clean_worktree is not None:
+        payload["clean_worktree"] = clean_worktree
     path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     return path
 
@@ -238,6 +244,7 @@ def _write_formal_proof(
     tlc_holds_passed: JsonValue = 1,
     mutation_checks_passed: JsonValue = 1,
     trace_checks_passed: JsonValue = 1,
+    clean_worktree: JsonValue | None = True,
     name: str | None = None,
 ) -> Path:
     path = root.parent / (name or f"{root.name}-{model}-formal-proof.json")
@@ -250,6 +257,8 @@ def _write_formal_proof(
         "mutation_checks_passed": mutation_checks_passed,
         "trace_checks_passed": trace_checks_passed,
     }
+    if clean_worktree is not None:
+        payload["clean_worktree"] = clean_worktree
     path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
     return path
 
@@ -304,7 +313,11 @@ def test_behavioral_staleness_uncovered_test_exclusion_and_feature_parity(
 
     verify_py = tree / ".agents/skills/verify-agystack/scripts/verify_agystack.py"
     saved_v = verify_py.read_text(encoding="utf-8")
-    verify_py.write_text('FEATURES = ("demo-feature", "extra-feature")\n', encoding="utf-8")
+    verify_py.write_text(
+        'FEATURES = ("demo-feature", "extra-feature")\n'
+        'FEATURE_DRIVERS = {"demo-feature": None, "extra-feature": None}\n',
+        encoding="utf-8",
+    )
     res_parity = _run_manifest(tree, "--check")
     assert res_parity.returncode == 1
     assert "verify-manifest-feature-parity:" in res_parity.stderr
@@ -670,3 +683,111 @@ def test_path_aliasing_bool_schema_symlink_refusal_and_atomic_rollback(
     )
     assert res_final.returncode == 0, res_final.stdout + res_final.stderr
     assert _run_manifest(tree, "--check").returncode == 0
+
+
+def test_interrogate_fail_closed_parity_dangling_backlinks_clean_worktree_parent_symlinks_and_rebinding(
+    tmp_path: Path,
+) -> None:
+    tree = _make_full_fixture(tmp_path / "interrogate_hardening")
+    verify_py = tree / ".agents/skills/verify-agystack/scripts/verify_agystack.py"
+    saved_v = verify_py.read_text(encoding="utf-8")
+
+    # 1. Missing, syntax-broken, empty, and mismatched verify_agystack.py fail closed
+    verify_py.unlink()
+    res_v_missing = _run_manifest(tree, "--check")
+    assert res_v_missing.returncode == 1
+    assert "verify-manifest-feature-parity:" in res_v_missing.stderr
+
+    verify_py.write_text("FEATURES = (\n", encoding="utf-8")
+    res_v_syntax = _run_manifest(tree, "--check")
+    assert res_v_syntax.returncode == 1
+    assert "syntax error" in res_v_syntax.stderr
+
+    verify_py.write_text('FEATURES = ("demo-feature",)\n', encoding="utf-8")
+    res_v_no_drivers = _run_manifest(tree, "--check")
+    assert res_v_no_drivers.returncode == 1
+    assert "FEATURE_DRIVERS" in res_v_no_drivers.stderr
+
+    verify_py.write_text(
+        'FEATURES = ("demo-feature",)\nFEATURE_DRIVERS = {"other": None}\n',
+        encoding="utf-8",
+    )
+    res_v_mismatch = _run_manifest(tree, "--check")
+    assert res_v_mismatch.returncode == 1
+    assert "verify-manifest-feature-parity:" in res_v_mismatch.stderr
+    verify_py.write_text(saved_v, encoding="utf-8")
+    assert _run_manifest(tree, "--check").returncode == 0
+
+    # 2. Dangling formal_models backlink detected even when formal/ and traceability.json are absent
+    dangling_tree = _make_full_fixture(tmp_path / "dangling_formal")
+    shutil.rmtree(dangling_tree / "formal")
+    res_dangling = _run_manifest(dangling_tree, "--check")
+    assert res_dangling.returncode == 1
+    assert "traceability-bidirectional:" in res_dangling.stderr
+    assert "unknown formal model 'demo'" in res_dangling.stderr
+
+    # 3. clean_worktree missing / False rejected on both --proof and --formal-proof, and parent dir symlink rejected
+    sm = tree / "skills/cloud-swarm/scripts/storage_messenger.py"
+    orig_sm = sm.read_text(encoding="utf-8")
+    sm.write_text(orig_sm.replace("val = seq + 1", "val = seq + 7"), encoding="utf-8")
+    head = _ensure_git_head(tree)
+    ok_b = _write_proof(tree, head, name="ok-b.json")
+    ok_f = _write_formal_proof(tree, head, name="ok-f.json")
+
+    for label, p_path, err_tok in (
+        ("b_missing_cw", _write_proof(tree, head, clean_worktree=None, name="b-no-cw.json"), "clean_worktree"),
+        ("b_false_cw", _write_proof(tree, head, clean_worktree=False, name="b-false-cw.json"), "clean_worktree"),
+        ("b_int_cw", _write_proof(tree, head, clean_worktree=1, name="b-int-cw.json"), "clean_worktree"),
+    ):
+        res_cw = _run_manifest(tree, "--update", "--proof", str(p_path), "--formal-proof", str(ok_f))
+        assert res_cw.returncode == 1, f"{label} unexpectedly passed"
+        assert err_tok in res_cw.stderr
+
+    for label, fp_path, err_tok in (
+        ("f_missing_cw", _write_formal_proof(tree, head, clean_worktree=None, name="f-no-cw.json"), "clean_worktree"),
+        ("f_false_cw", _write_formal_proof(tree, head, clean_worktree=False, name="f-false-cw.json"), "clean_worktree"),
+    ):
+        res_fcw = _run_manifest(tree, "--update", "--proof", str(ok_b), "--formal-proof", str(fp_path))
+        assert res_fcw.returncode == 1, f"{label} unexpectedly passed"
+        assert err_tok in res_fcw.stderr
+
+    real_dir = tmp_path / "real_proof_dir"
+    real_dir.mkdir()
+    real_b_inside = real_dir / "proof.json"
+    real_f_inside = real_dir / "formal.json"
+    shutil.copy2(ok_b, real_b_inside)
+    shutil.copy2(ok_f, real_f_inside)
+    sym_dir = tmp_path / "sym_proof_dir"
+    os.symlink(real_dir, sym_dir)
+
+    res_parent_sym_b = _run_manifest(
+        tree, "--update", "--proof", str(sym_dir / "proof.json"), "--formal-proof", str(ok_f)
+    )
+    assert res_parent_sym_b.returncode == 1
+    assert "not a regular file" in res_parent_sym_b.stderr
+
+    res_parent_sym_f = _run_manifest(
+        tree, "--update", "--proof", str(ok_b), "--formal-proof", str(sym_dir / "formal.json")
+    )
+    assert res_parent_sym_f.returncode == 1
+    assert "not a regular file" in res_parent_sym_f.stderr
+
+    # 4. Post-class and post-def symbol rebindings detected
+    sm_monkey = orig_sm.replace("val = seq + 1", "val = seq + 7") + "\nStorageMessenger.send_steer = lambda self, s: 99\n"
+    sm.write_text(sm_monkey, encoding="utf-8")
+    res_rebind = _run_manifest(tree, "--check")
+    assert res_rebind.returncode == 1
+    assert "rebound or deleted" in res_rebind.stderr
+
+    src_fn, err_fn = verification_manifest.extract_python_symbol_source(
+        "def fn():\n    return 1\n\nfn = lambda: 2\n",
+        "fn",
+    )
+    assert src_fn is None and err_fn is not None and "rebound" in err_fn
+
+    src_setattr, err_setattr = verification_manifest.extract_python_symbol_source(
+        "class C:\n    def m(self):\n        return 1\n\nsetattr(C, 'm', lambda self: 2)\n",
+        "C.m",
+    )
+    assert src_setattr is None and err_setattr is not None and "setattr" in err_setattr
+

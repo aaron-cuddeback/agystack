@@ -144,6 +144,7 @@ def is_forbidden(name: str) -> bool:
         or name.endswith(".test-helper.ts")
         or "__pycache__" in parts
         or "node_modules" in parts
+        or "/scripts/test/" in f"/{name}"
         or any(parts[i : i + 2] == ["scripts", "test"] for i in range(len(parts) - 1))
     )
 

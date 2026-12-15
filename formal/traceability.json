@@ -15,33 +15,53 @@
       "modeled_symbols": [
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "_is_precondition_or_collision_error",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "retry_gcs_operation",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "MailboxEnvelope",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.__init__",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_steer",
-          "sha256": "1013b28f2f0922d8ab2c0413d38218e8382fd2c4411be01e8d454328da69c3c0"
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.check_steer_instructions",
-          "sha256": "ba0a44e9e8e7ec63803a53d8600059cacbfc62619e6892906075c05fb46ac2de"
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_question",
-          "sha256": "1543f5cb63d2c3773583abcc9fd650ebf09c6ad92932fa6468bb0ec6f53957a1"
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_reply",
-          "sha256": "68ec5591db279f7e8442335cf78983cc57d2750db4358ba89d499ef32cd542c0"
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.wait_for_reply",
-          "sha256": "bcb41efdbf0a0c4d2b4861d8405d69eed49a1cceaa12a0b8bcf8ae7128f89ab1"
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger._sync_existing_question_seq",
-          "sha256": "cc5df71cfc1e09fc71a3c0fdcabb64de8f153c7528290a6ab7224f1eb28e9263"
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         }
       ],
       "safety_invariants": [

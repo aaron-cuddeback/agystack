@@ -159,6 +159,155 @@ def parse_tla_cfg_properties(cfg_text: str) -> tuple[list[str], list[str]]:
     return invariants, properties
 
 
+def _extract_attr_chain(node: ast.AST) -> list[str] | None:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        prefix = _extract_attr_chain(node.value)
+        if prefix is not None:
+            return [*prefix, node.attr]
+    return None
+
+
+def _unpack_assign_targets(target: ast.AST) -> list[ast.AST]:
+    if isinstance(target, (ast.Tuple, ast.List)):
+        items: list[ast.AST] = []
+        for elt in target.elts:
+            items.extend(_unpack_assign_targets(elt))
+        return items
+    return [target]
+
+
+def _iter_scope_exprs(node: ast.AST) -> list[ast.AST]:
+    exprs: list[ast.AST] = []
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        exprs.append(cur)
+        stack.extend(ast.iter_child_nodes(cur))
+    return exprs
+
+
+def _iter_scope_stmts(stmts: Sequence[ast.stmt]) -> list[ast.stmt]:
+    out: list[ast.stmt] = []
+    for stmt in stmts:
+        out.append(stmt)
+        if isinstance(stmt, ast.If):
+            out.extend(_iter_scope_stmts(stmt.body))
+            out.extend(_iter_scope_stmts(stmt.orelse))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            out.extend(_iter_scope_stmts(stmt.body))
+            out.extend(_iter_scope_stmts(stmt.orelse))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            out.extend(_iter_scope_stmts(stmt.body))
+        elif isinstance(stmt, ast.Try):
+            out.extend(_iter_scope_stmts(stmt.body))
+            for handler in stmt.handlers:
+                out.extend(_iter_scope_stmts(handler.body))
+            out.extend(_iter_scope_stmts(stmt.orelse))
+            out.extend(_iter_scope_stmts(stmt.finalbody))
+        elif hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
+            out.extend(_iter_scope_stmts(stmt.body))
+            for handler in stmt.handlers:
+                out.extend(_iter_scope_stmts(handler.body))
+            out.extend(_iter_scope_stmts(stmt.orelse))
+            out.extend(_iter_scope_stmts(stmt.finalbody))
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                out.extend(_iter_scope_stmts(case.body))
+    return out
+
+
+def _detect_symbol_rebinding(
+    tree: ast.Module,
+    parts: list[str],
+    resolved_nodes: list[ast.stmt],
+) -> str | None:
+    symbol = ".".join(parts)
+    resolved_ids = {id(n) for n in resolved_nodes}
+
+    for stmt in _iter_scope_stmts(tree.body):
+        if id(stmt) in resolved_ids:
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name == parts[0]:
+                return f"symbol {symbol!r} has duplicate or conditional definition at line {stmt.lineno}"
+            continue
+        if isinstance(stmt, ast.Assign):
+            targets: list[ast.AST] = []
+            for raw_t in stmt.targets:
+                targets.extend(_unpack_assign_targets(raw_t))
+        elif isinstance(stmt, ast.AnnAssign):
+            targets = _unpack_assign_targets(stmt.target) if stmt.value is not None else []
+        elif isinstance(stmt, ast.AugAssign):
+            targets = _unpack_assign_targets(stmt.target)
+        elif isinstance(stmt, ast.Delete):
+            targets = []
+            for raw_t in stmt.targets:
+                targets.extend(_unpack_assign_targets(raw_t))
+        else:
+            targets = []
+
+        for t in targets:
+            chain = _extract_attr_chain(t)
+            if chain is not None and 1 <= len(chain) <= len(parts) and chain == parts[: len(chain)]:
+                return f"symbol {symbol!r} is rebound or deleted at line {stmt.lineno}"
+
+        for expr in _iter_scope_exprs(stmt):
+            if (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id in ("setattr", "delattr")
+                and len(expr.args) >= 2
+            ):
+                obj_chain = _extract_attr_chain(expr.args[0])
+                attr_arg = expr.args[1]
+                if (
+                    obj_chain is not None
+                    and isinstance(attr_arg, ast.Constant)
+                    and isinstance(attr_arg.value, str)
+                ):
+                    full_chain = [*obj_chain, attr_arg.value]
+                    if len(full_chain) <= len(parts) and full_chain == parts[: len(full_chain)]:
+                        return f"symbol {symbol!r} mutated via {expr.func.id} at line {expr.lineno}"
+
+    for depth, parent_node in enumerate(resolved_nodes[:-1]):
+        if not isinstance(parent_node, ast.ClassDef):
+            continue
+        child_name = parts[depth + 1]
+        for stmt in _iter_scope_stmts(parent_node.body):
+            if id(stmt) in resolved_ids:
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if stmt.name == child_name:
+                    return (
+                        f"symbol {symbol!r} has duplicate or conditional definition "
+                        f"in class at line {stmt.lineno}"
+                    )
+                continue
+            if isinstance(stmt, ast.Assign):
+                c_targets: list[ast.AST] = []
+                for raw_t in stmt.targets:
+                    c_targets.extend(_unpack_assign_targets(raw_t))
+            elif isinstance(stmt, ast.AnnAssign):
+                c_targets = _unpack_assign_targets(stmt.target) if stmt.value is not None else []
+            elif isinstance(stmt, ast.AugAssign):
+                c_targets = _unpack_assign_targets(stmt.target)
+            elif isinstance(stmt, ast.Delete):
+                c_targets = []
+                for raw_t in stmt.targets:
+                    c_targets.extend(_unpack_assign_targets(raw_t))
+            else:
+                c_targets = []
+            for t in c_targets:
+                if isinstance(t, ast.Name) and t.id == child_name:
+                    return f"symbol {symbol!r} is rebound inside class at line {stmt.lineno}"
+
+    return None
+
+
 def extract_python_symbol_source(text: str, symbol: str) -> tuple[str | None, str | None]:
     normalized = _normalize_lf(text)
     if not symbol or any(not part for part in symbol.split(".")):
@@ -170,6 +319,7 @@ def extract_python_symbol_source(text: str, symbol: str) -> tuple[str | None, st
 
     parts = symbol.split(".")
     container_body: list[ast.stmt] = tree.body
+    resolved_nodes: list[ast.stmt] = []
     for idx, part in enumerate(parts):
         is_last = idx == len(parts) - 1
         allowed_types = (
@@ -187,7 +337,11 @@ def extract_python_symbol_source(text: str, symbol: str) -> tuple[str | None, st
         if len(matches) != 1:
             return None, f"symbol {symbol!r} matched {len(matches)} definitions"
         target = matches[0]
+        resolved_nodes.append(target)
         if is_last:
+            rebind_err = _detect_symbol_rebinding(tree, parts, resolved_nodes)
+            if rebind_err is not None:
+                return None, rebind_err
             end_line = target.end_lineno
             if end_line is None:
                 return None, f"symbol {symbol!r} missing end_lineno"
@@ -257,41 +411,75 @@ def discover_formal_model_dirs(root: Path) -> list[str]:
     return slugs
 
 
-def _extract_verify_features(verify_py_text: str) -> list[str]:
+def _extract_verify_features_and_drivers(
+    verify_py_text: str,
+) -> tuple[list[str], list[str], str | None]:
     try:
         tree = ast.parse(_normalize_lf(verify_py_text))
-    except SyntaxError:
-        return []
+    except SyntaxError as exc:
+        return [], [], f"syntax error in {CONTROL_VERIFY_REL}: {exc}"
 
-    def _extract_str_seq(node: ast.AST) -> list[str]:
-        if isinstance(node, (ast.Tuple, ast.List)):
-            out: list[str] = []
-            for elt in node.elts:
-                if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value:
-                    out.append(elt.value)
-            return out
-        if isinstance(node, ast.Dict):
-            out = []
-            for key in node.keys:
-                if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value:
-                    out.append(key.value)
-            return out
-        return []
+    def _extract_seq_strs(node: ast.AST) -> list[str] | None:
+        if not isinstance(node, (ast.Tuple, ast.List)):
+            return None
+        out: list[str] = []
+        for elt in node.elts:
+            if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str) or not elt.value:
+                return None
+            out.append(elt.value)
+        return out
+
+    def _extract_dict_keys(node: ast.AST) -> list[str] | None:
+        if not isinstance(node, ast.Dict):
+            return None
+        out: list[str] = []
+        for key in node.keys:
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or not key.value:
+                return None
+            out.append(key.value)
+        return out
+
+    found_features: list[str] | None = None
+    found_drivers: list[str] | None = None
 
     for stmt in tree.body:
+        targets: list[ast.AST] = []
+        value_node: ast.AST | None = None
         if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name) and target.id in ("FEATURES", "FEATURE_DRIVERS"):
-                    extracted = _extract_str_seq(stmt.value)
-                    if extracted:
-                        return extracted
-        elif isinstance(stmt, ast.AnnAssign):
-            if isinstance(stmt.target, ast.Name) and stmt.target.id in ("FEATURES", "FEATURE_DRIVERS"):
-                if stmt.value is not None:
-                    extracted = _extract_str_seq(stmt.value)
-                    if extracted:
-                        return extracted
-    return []
+            targets = list(stmt.targets)
+            value_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            targets = [stmt.target]
+            value_node = stmt.value
+        if value_node is None:
+            continue
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if target.id == "FEATURES":
+                seq = _extract_seq_strs(value_node)
+                if seq is None or not seq or len(seq) != len(set(seq)):
+                    return [], [], f"{CONTROL_VERIFY_REL} FEATURES must be a non-empty unique string tuple/list"
+                found_features = seq
+            elif target.id == "FEATURE_DRIVERS":
+                keys = _extract_dict_keys(value_node)
+                if keys is None or not keys or len(keys) != len(set(keys)):
+                    return [], [], f"{CONTROL_VERIFY_REL} FEATURE_DRIVERS must be a non-empty string-keyed dict"
+                found_drivers = keys
+
+    if found_features is None or found_drivers is None:
+        return (
+            [],
+            [],
+            f"{CONTROL_VERIFY_REL} must declare non-empty FEATURES and FEATURE_DRIVERS",
+        )
+    if set(found_features) != set(found_drivers):
+        return (
+            [],
+            [],
+            f"{CONTROL_VERIFY_REL} FEATURES {sorted(found_features)!r} != FEATURE_DRIVERS {sorted(found_drivers)!r}",
+        )
+    return found_features, found_drivers, None
 
 
 def _extract_makefile_target_recipe(makefile_text: str, target_name: str) -> list[str]:
@@ -365,16 +553,19 @@ def check_behavioral_manifest(
     *,
     expected_feature_slugs: Sequence[str] | None = None,
 ) -> dict[str, JsonValue] | None:
-    has_runtime_tree = (root / "scripts").is_dir() and (
-        (root / CONTROL_VERIFY_REL).is_file() or (root / CONTROL_VERIFY_REL).is_symlink()
-    )
-    has_verify_skill = (root / ".agents/skills/verify-agystack").is_dir()
     manifest_exists = (root / BEHAVIORAL_MANIFEST_REL).exists() or (
         root / BEHAVIORAL_MANIFEST_REL
     ).is_symlink()
+    has_verify_skill = (root / ".agents/skills/verify-agystack").is_dir()
+    has_runtime_tree = (
+        (root / "scripts").is_dir()
+        or (root / "skills").is_dir()
+        or has_verify_skill
+        or manifest_exists
+    )
 
     if not manifest_exists:
-        if has_runtime_tree or has_verify_skill:
+        if has_runtime_tree:
             violations.append(
                 f"verify-manifest-missing: missing {BEHAVIORAL_MANIFEST_REL}; run {UPDATE_CMD}"
             )
@@ -410,24 +601,35 @@ def check_behavioral_manifest(
                 f"verify-manifest-schema: invalid feature slug {slug!r} in {BEHAVIORAL_MANIFEST_REL}"
             )
 
-    if has_runtime_tree or expected_feature_slugs is not None:
-        if expected_feature_slugs is not None:
-            drive_slugs = list(expected_feature_slugs)
-        else:
-            ctrl_text, ctrl_err = _read_regular_text(root, CONTROL_VERIFY_REL)
-            drive_slugs = (
-                _extract_verify_features(ctrl_text) if ctrl_err is None and ctrl_text else []
+    if expected_feature_slugs is not None:
+        drive_slugs = list(expected_feature_slugs)
+        for slug in sorted(set(drive_slugs) - feature_slugs):
+            violations.append(
+                f"verify-manifest-feature-parity: {BEHAVIORAL_MANIFEST_REL} missing feature {slug!r} from verify_agystack.py"
             )
-
-        if drive_slugs:
-            for slug in sorted(set(drive_slugs) - feature_slugs):
-                violations.append(
-                    f"verify-manifest-feature-parity: {BEHAVIORAL_MANIFEST_REL} missing feature {slug!r} from verify_agystack.py"
-                )
-            for slug in sorted(feature_slugs - set(drive_slugs)):
-                violations.append(
-                    f"verify-manifest-feature-parity: {BEHAVIORAL_MANIFEST_REL} lists unknown feature {slug!r} not in verify_agystack.py"
-                )
+        for slug in sorted(feature_slugs - set(drive_slugs)):
+            violations.append(
+                f"verify-manifest-feature-parity: {BEHAVIORAL_MANIFEST_REL} lists unknown feature {slug!r} not in verify_agystack.py"
+            )
+    elif has_runtime_tree:
+        ctrl_text, ctrl_err = _read_regular_text(root, CONTROL_VERIFY_REL)
+        if ctrl_err is not None or ctrl_text is None:
+            violations.append(
+                f"verify-manifest-feature-parity: {ctrl_err}"
+            )
+        else:
+            drive_slugs, _driver_keys, parity_err = _extract_verify_features_and_drivers(ctrl_text)
+            if parity_err is not None:
+                violations.append(f"verify-manifest-feature-parity: {parity_err}")
+            else:
+                for slug in sorted(set(drive_slugs) - feature_slugs):
+                    violations.append(
+                        f"verify-manifest-feature-parity: {BEHAVIORAL_MANIFEST_REL} missing feature {slug!r} from verify_agystack.py"
+                    )
+                for slug in sorted(feature_slugs - set(drive_slugs)):
+                    violations.append(
+                        f"verify-manifest-feature-parity: {BEHAVIORAL_MANIFEST_REL} lists unknown feature {slug!r} not in verify_agystack.py"
+                    )
 
     for rel_path, entry in sorted(modules_raw.items()):
         if not _is_safe_rel_path(rel_path):
@@ -491,6 +693,35 @@ def check_behavioral_manifest(
     return doc
 
 
+def _check_dangling_behavioral_formal_backlinks(
+    behavioral_doc: dict[str, JsonValue] | None,
+    model_to_sources: Mapping[str, AbstractSet[str]],
+    violations: list[str],
+) -> None:
+    if behavioral_doc is None:
+        return
+    b_modules_raw = behavioral_doc.get("modules")
+    if not isinstance(b_modules_raw, dict):
+        return
+    for src, mod_entry in sorted(b_modules_raw.items()):
+        if not isinstance(mod_entry, dict):
+            continue
+        mod_formals = mod_entry.get("formal_models")
+        if not isinstance(mod_formals, list):
+            continue
+        for model_ref in mod_formals:
+            if not isinstance(model_ref, str):
+                continue
+            if model_ref not in model_to_sources:
+                violations.append(
+                    f"traceability-bidirectional: {BEHAVIORAL_MANIFEST_REL} module {src} references unknown formal model {model_ref!r}"
+                )
+            elif src not in model_to_sources[model_ref]:
+                violations.append(
+                    f"traceability-bidirectional: {BEHAVIORAL_MANIFEST_REL} module {src} claims formal model {model_ref!r} which does not list {src}"
+                )
+
+
 def check_formal_traceability(
     root: Path,
     violations: list[str],
@@ -508,16 +739,19 @@ def check_formal_traceability(
                 f"formal-traceability-missing: missing {FORMAL_TRACEABILITY_REL} for formal models "
                 f"{discovered_models}; run {UPDATE_CMD}"
             )
+        _check_dangling_behavioral_formal_backlinks(behavioral_doc, {}, violations)
         return None
 
     doc = _load_json_object(root, FORMAL_TRACEABILITY_REL, "formal-traceability-schema", violations)
     if doc is None:
+        _check_dangling_behavioral_formal_backlinks(behavioral_doc, {}, violations)
         return None
 
     if _as_strict_int(doc.get("schema_version")) != 1:
         violations.append(
             f"formal-traceability-schema: {FORMAL_TRACEABILITY_REL} schema_version must be 1"
         )
+        _check_dangling_behavioral_formal_backlinks(behavioral_doc, {}, violations)
         return None
 
     models_raw = doc.get("models")
@@ -525,6 +759,7 @@ def check_formal_traceability(
         violations.append(
             f"formal-traceability-schema: {FORMAL_TRACEABILITY_REL} models must be a non-empty object"
         )
+        _check_dangling_behavioral_formal_backlinks(behavioral_doc, {}, violations)
         return None
 
     registered_slugs = set(models_raw.keys())
@@ -843,23 +1078,9 @@ def check_formal_traceability(
                             f"traceability-bidirectional: formal model {slug!r} feature {feat!r} does not cover any of its source_modules"
                         )
 
-            for src, mod_entry in sorted(b_modules_raw.items()):
-                if not isinstance(mod_entry, dict):
-                    continue
-                mod_formals = mod_entry.get("formal_models")
-                if not isinstance(mod_formals, list):
-                    continue
-                for model_ref in mod_formals:
-                    if not isinstance(model_ref, str):
-                        continue
-                    if model_ref not in model_to_sources:
-                        violations.append(
-                            f"traceability-bidirectional: {BEHAVIORAL_MANIFEST_REL} module {src} references unknown formal model {model_ref!r}"
-                        )
-                    elif src not in model_to_sources[model_ref]:
-                        violations.append(
-                            f"traceability-bidirectional: {BEHAVIORAL_MANIFEST_REL} module {src} claims formal model {model_ref!r} which does not list {src}"
-                        )
+            _check_dangling_behavioral_formal_backlinks(
+                behavioral_doc, model_to_sources, violations
+            )
 
     return doc
 
@@ -929,6 +1150,32 @@ def worktree_status_error(root: Path) -> str | None:
     return None
 
 
+def _has_symlink_in_path(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    system_prefixes = {
+        Path("/"),
+        Path("/tmp"),
+        Path("/var"),
+        Path("/private"),
+        Path("/private/tmp"),
+        Path("/private/var"),
+    }
+    for parent in path.parents:
+        if parent in system_prefixes:
+            break
+        if parent.is_symlink():
+            return True
+    if not path.is_absolute():
+        cur_cwd = Path.cwd()
+        for parent in (cur_cwd, *cur_cwd.parents):
+            if parent in system_prefixes:
+                break
+            if parent.is_symlink():
+                return True
+    return False
+
+
 def _inspect_control_verify_proof(
     root: Path,
     proof_path: Path | None,
@@ -941,7 +1188,7 @@ def _inspect_control_verify_proof(
         return None, ["--update requires a git HEAD to match a verification proof"]
     if proof_path is None:
         return None, [f"--update requires --proof from a passing run at HEAD {head}"]
-    if proof_path.is_symlink() or not proof_path.is_file():
+    if _has_symlink_in_path(proof_path) or not proof_path.is_file():
         return None, [f"verification proof is not a regular file: {proof_path}"]
     try:
         raw = proof_path.read_text(encoding="utf-8")
@@ -966,6 +1213,15 @@ def _inspect_control_verify_proof(
         if type(raw_mb) is not bool or raw_mb is not False:
             errors.append(
                 f"verification proof manifest_bootstrap must be explicit false, got {raw_mb!r}"
+            )
+
+    if "clean_worktree" not in parsed:
+        errors.append("verification proof missing required boolean clean_worktree")
+    else:
+        raw_cw = parsed.get("clean_worktree")
+        if type(raw_cw) is not bool or raw_cw is not True:
+            errors.append(
+                f"verification proof clean_worktree must be explicit true, got {raw_cw!r}"
             )
 
     if status != "PASS":
@@ -1050,7 +1306,7 @@ def _inspect_formal_proof(
         return None, [
             f"--update requires --formal-proof from a passing formal check at HEAD {head}"
         ]
-    if proof_path.is_symlink() or not proof_path.is_file():
+    if _has_symlink_in_path(proof_path) or not proof_path.is_file():
         return None, [f"formal-check proof is not a regular file: {proof_path}"]
     try:
         raw = proof_path.read_text(encoding="utf-8")
@@ -1082,6 +1338,14 @@ def _inspect_formal_proof(
         errors.append(
             f"formal-check proof head_sha {proof_sha} does not match HEAD {head}"
         )
+    if "clean_worktree" not in parsed:
+        errors.append("formal-check proof missing required boolean clean_worktree")
+    else:
+        raw_cw = parsed.get("clean_worktree")
+        if type(raw_cw) is not bool or raw_cw is not True:
+            errors.append(
+                f"formal-check proof clean_worktree must be explicit true, got {raw_cw!r}"
+            )
 
     parsed_counters: dict[str, int] = {}
     for counter_key in (
@@ -1140,8 +1404,10 @@ def refresh_manifest_hashes(
     if dirty is not None:
         errors.append(dirty)
 
-    has_runtime_tree = (root / "scripts").is_dir() and (
-        (root / CONTROL_VERIFY_REL).is_file() or (root / CONTROL_VERIFY_REL).is_symlink()
+    has_runtime_tree = (
+        (root / "scripts").is_dir()
+        or (root / "skills").is_dir()
+        or (root / ".agents/skills/verify-agystack").is_dir()
     )
     b_path = root / BEHAVIORAL_MANIFEST_REL
     b_doc: dict[str, JsonValue] | None = None
@@ -1149,7 +1415,9 @@ def refresh_manifest_hashes(
     drifted_modules: dict[str, str] = {}
     required_features: set[str] = set()
 
-    if b_path.is_symlink() or (not b_path.exists() and (has_runtime_tree or bool(proof_paths))):
+    if _has_symlink_component(root, BEHAVIORAL_MANIFEST_REL) or (
+        not b_path.exists() and (has_runtime_tree or bool(proof_paths))
+    ):
         errors.append(f"behavioral update: missing or symlinked {BEHAVIORAL_MANIFEST_REL}")
     elif b_path.is_file():
         b_doc = _load_json_object(root, BEHAVIORAL_MANIFEST_REL, "behavioral update", errors)

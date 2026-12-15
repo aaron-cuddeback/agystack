@@ -125,9 +125,19 @@ if [ "${open_bug}" -ne 0 ]; then
 fi
 
 if [ -n "${FORMAL_PROOF_DIR:-}" ]; then
-  if ! head_sha=$(git -C "${here}" rev-parse HEAD) || [ -z "${head_sha}" ]; then
+  repo_root=$(cd "${here}/../.." && pwd)
+  if ! head_sha=$(git -C "${repo_root}" rev-parse HEAD) || [ -z "${head_sha}" ]; then
     echo "RESULT: FAIL"
     exit 1
+  fi
+  if ! wt_status=$(git -C "${repo_root}" status --porcelain --untracked-files=all); then
+    echo "RESULT: FAIL"
+    exit 1
+  fi
+  if [ -z "${wt_status}" ]; then
+    clean_worktree="true"
+  else
+    clean_worktree="false"
   fi
   proof_file="${FORMAL_PROOF_DIR}/mailbox.proof.json"
   if [ -L "${proof_file}" ]; then
@@ -135,7 +145,7 @@ if [ -n "${FORMAL_PROOF_DIR:-}" ]; then
     echo "RESULT: FAIL"
     exit 1
   fi
-  if ! python3 - "${proof_file}" "mailbox" "${head_sha}" "${tlc_holds_passed}" "${mutation_checks_passed}" "${trace_checks_passed}" <<'PY'
+  if ! python3 - "${proof_file}" "mailbox" "${head_sha}" "${tlc_holds_passed}" "${mutation_checks_passed}" "${trace_checks_passed}" "${clean_worktree}" <<'PY'
 import json
 import os
 import sys
@@ -156,6 +166,7 @@ payload = (
             "model": sys.argv[2],
             "status": "PASS",
             "head_sha": sys.argv[3],
+            "clean_worktree": sys.argv[7] == "true",
             "tlc_holds_passed": int(sys.argv[4]),
             "mutation_checks_passed": int(sys.argv[5]),
             "trace_checks_passed": int(sys.argv[6]),

@@ -50,6 +50,8 @@ def validate_tla_trace(
     constants: dict[str, str | int | bool],
     steps: list[dict[str, str]],
 ) -> tuple[bool, str]:
+    if not steps:
+        raise ValueError("trace steps must be non-empty")
     jar = resolve_tla_jar()
     java_bin = os.environ.get("JAVA", "java")
     with tempfile.TemporaryDirectory(prefix="agystack-tla-trace-") as tmp_dir:
@@ -568,6 +570,15 @@ class TestMailboxTraceConformance(unittest.TestCase):
             steps=q_steps,
         )
         self.assertFalse(q_rejected, "UseQuestionCAS=TRUE must reject question overwrite")
+
+    def test_empty_trace_rejected_non_vacuously(self) -> None:
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            validate_tla_trace(
+                model_dir=MAILBOX_FORMAL_DIR,
+                module_name="MailboxProtocol",
+                constants=self.BASE_CONSTANTS,
+                steps=[],
+            )
 
 
 if __name__ == "__main__":
