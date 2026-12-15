@@ -31,12 +31,12 @@
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.__init__",
-          "sha256": "4fcc5a53860ccfe892754094e75890508b082b3926a8e057aef8cc0c0e7a1901"
+          "sha256": "b6528c8470ceb04efe41d0fc55d639338f4f3871d1e61c7e0b66c2d4eb68863b"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger._max_seq_in_dir",
-          "sha256": "32e9429333c4fe06799ff16c5d0dd224cec10d7bf5607fabd7b20f64e77c400d"
+          "sha256": "a0abdc7718693265756a96af4111ef554e98c9e6805e07b83fab74cf2c4ecc04"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
@@ -46,27 +46,27 @@
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_steer",
-          "sha256": "89996938429cbca253b361fda7d16e728881e8b05c4d0a2e2400c5440fb0325b"
+          "sha256": "400cbf759fd788c15c76b927b3fb15aef54d2f4d3c8281d57a7bda1783aa7d94"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.check_steer_instructions",
-          "sha256": "11fc36dc74cc2b9f47941969e99852ce084f71edee5b8691a1203de66122ddce"
+          "sha256": "7f5148889166fda1cdebdad3b22067f9bb10e7395f82259c0561c534cc8922a7"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.release_unapplied_steers",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          "sha256": "eb3e5c4c6481ce68adb70cd14ac0c125f98336dd9e7a8f6e93959b8de30621ab"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.ack_steer_instruction",
-          "sha256": "26d9ec4af5e442669a488920ca48508041699492f2c20b0a6df6ed2d8db2b1d3"
+          "sha256": "112a64c2c7ad372de08a636cb31d4cb7dcc77f7ccf3e2d62af00c8f52759ed3f"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_question",
-          "sha256": "52b7609aa246edcea2277320078a109693b3c8617255300a2625451c587cfe63"
+          "sha256": "36d9a66b82b63ec281fdf10b0ca15eeea0a2d637a6a8aa0162cfac5eae59151e"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
@@ -76,7 +76,7 @@
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.wait_for_reply",
-          "sha256": "bcb41efdbf0a0c4d2b4861d8405d69eed49a1cceaa12a0b8bcf8ae7128f89ab1"
+          "sha256": "3e9b90bd2ce3f674cc6a21c49c52cf8cfe764658c017eef51284f89e2ff436fe"
         }
       ],
       "safety_invariants": [
@@ -151,7 +151,7 @@
         {
           "file": "scripts/upstream_sync.py",
           "symbol": "reconcile",
-          "sha256": "b3b00bf51ce1fc2d3db7bfb1b8576b51debe24930d8e0db536e75c390032da1c"
+          "sha256": "d329d48769f109741638946ed2f35ef7f8923cef2274d6f30c1e5b0cb14316d0"
         }
       ],
       "safety_invariants": [
