@@ -20,98 +20,98 @@
   },
   "modules": {
     "scripts/check_upstream_purity.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "a38665b18f9873074d9fe00f0e8d1a649a808cf006964ea5224f865154d33c6b",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "scripts/overlay_eval_runner.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "f110be714588e0beb6c79b7c42843983a4f73d2e490e78e66476614ae5c23908",
       "features": [
         "runtime-and-model-policy"
       ],
       "formal_models": []
     },
     "scripts/package-plugin.sh": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "809b9e9db867416d3a5911f09ab2286dcecc5f8aaa7db36c2ea6350eebc6c76f",
       "features": [
         "plugin-packaging"
       ],
       "formal_models": []
     },
     "scripts/upstream_sync.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "aed5223c4d0b3eb9998be4f63caac1f8c8c6adafbda92e00e7afc5acdf43ae36",
       "features": [
         "upstream-sync-dryrun"
       ],
       "formal_models": []
     },
     "scripts/verification_manifest.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "e74f777aaf16bb0625d2b039e9ac58d0f58f5d22267405756ca90c33283c466a",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_dispatch.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "55e26973c95146397b68a5eac8aac50e400fa3ba4a2a610c1c872ab68e2654d4",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_worker.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "aa0af6291fb642032e9ea97bed2ff6cd87738147167d46da3575eb63354a10ba",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/dispatch/__init__.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "d114e5548858ce75cd6082db8f800cd83970d9d2316e74a6b24782bed8c0c18f",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/dispatch/mailbox_controller.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "92b409e381974641707960782532fe4c6727e0e4eb58f6989aa2d6378a111bc3",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/manifest_generator.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "45036056a8f98211f629faf92d31cdde37ea3ec61233cfd9c6b9a4649e715f60",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/result_harvester.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "c515044273ec7e58e87a2d3ae1305c331b0214c32be0ba75027f0875f80be31f",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/simulate_cloud_swarm.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "f9f3cef19d417a845fb8836c4fab26b34908eb699d36c69a4fe18937d22ffe3a",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/steer_cloud_task.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "44a0d2dc49481939ea7435ea2b1dd132c15087fe1125424f76dc138df3220ff8",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/storage_messenger.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "c1c3abb5e216962a8680e831efa5c0773535f794a2b3d93007bcdaec33ce4c56",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -120,63 +120,63 @@
       ]
     },
     "skills/cloud-swarm/scripts/storage_uploader.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "2dd8170582b728d1d620e93f212147b55a1add4d58e538511394ee458d21e5d9",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/swarm_dashboard.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "866434a1afc37ee4f714a2f026c2c739813a3316a74cefa4bdb1f299d1a8a710",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/transcript_projector.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "a90c772cef271f8801188c9a18ea6bd7513ddb76c8bec5ef927e5a1dc85dded1",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/__init__.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "549585a936bbd9655e96d846f894a068a2a642eb8c3fb0b2bfcedfcd22d08dde",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/agent_hooks.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "fdf77744511f2c5f498a0e7fcda5c8ed379e70084f5d1a51ca098fd04f86800c",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/execution.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "08437f8148ef47f80e8a20eac4fd4079270256b8fda57d3e863b466df5b89349",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/partner_engine.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "84dde0299d29b9677ebf2bfa302fa589b2d5278cf5fd500138a42b3badb5529b",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/setup-agystack/scripts/pre_tool_model_policy.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "59a8ec636d6ef5845aa8d4b7880bf27fb9b0b46c6fa5b35fdecb6df566a178cf",
       "features": [
         "runtime-and-model-policy"
       ],
       "formal_models": []
     },
     "skills/setup-agystack/scripts/setup_runtime.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "000ea38bab3cf1535c54b0393d7fd73c37ae00822036348f508d6f887f135227",
       "features": [
         "runtime-and-model-policy"
       ],
