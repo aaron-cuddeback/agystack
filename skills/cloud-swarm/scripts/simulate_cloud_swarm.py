@@ -323,6 +323,8 @@ def execute_simulated_task(
             "        return result\n",
             encoding="utf-8",
         )
+        for s_env in steer_envelopes:
+            assert worker_messenger.ack_steer_instruction(s_env.seq), f"Failed to ack steer {s_env.seq}"
     elif opt_type == "branch_pruning":
         q_text = "Should unroutable packets drop immediately or fallback?"
         log_and_emit("WAITING_FOR_ORCHESTRATOR", q_text[:80])

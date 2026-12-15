@@ -391,45 +391,101 @@ class StorageMessenger:
     def _inbox_steer_path(self, task_index: int, seq: int) -> str:
         return f"{self._session_prefix()}/tasks/task-{task_index}/inbox/{seq:04d}_steer.json"
 
+    def _max_seq_in_dir(self, task_index: int, subdir: str, suffix: str) -> int:
+        prefix = f"{self._session_prefix()}/tasks/task-{task_index}/{subdir}/"
+        blobs = self.bucket.list_blobs(prefix=prefix)
+        max_seq = 0
+        for b in blobs:
+            name = getattr(b, "name", "")
+            if suffix in name:
+                base = name.split("/")[-1]
+                try:
+                    seq_val = int(base.split("_")[0])
+                    if seq_val > max_seq:
+                        max_seq = seq_val
+                except ValueError:
+                    pass
+        return max_seq
+
     def _sync_existing_question_seq(self) -> None:
-        prefix = f"{self._session_prefix()}/tasks/task-{self.task_index}/outbox/"
         try:
-            blobs = self.bucket.list_blobs(prefix=prefix)
-            max_seq = 0
-            for b in blobs:
-                name = getattr(b, "name", "")
-                if "_question.json" in name:
-                    base = name.split("/")[-1]
-                    try:
-                        seq_val = int(base.split("_")[0])
-                        if seq_val > max_seq:
-                            max_seq = seq_val
-                    except ValueError:
-                        pass
-            self._current_question_seq = max_seq
+            self._current_question_seq = max(
+                self._current_question_seq,
+                self._max_seq_in_dir(self.task_index, "outbox", "_question.json"),
+            )
         except Exception:
             pass
 
-    def send_question(self, question: str, context: str = "") -> MailboxEnvelope:
-        self._current_question_seq += 1
-        seq = self._current_question_seq
+    def send_question(
+        self,
+        question: str,
+        context: str = "",
+        max_retries: int = 3,
+        retry_delay: float = 0.05,
+    ) -> MailboxEnvelope:
+        delay = retry_delay
 
-        envelope = MailboxEnvelope(
-            session_id=self.session_id,
-            task_index=self.task_index,
-            seq=seq,
-            msg_type=MessageType.QUESTION,
-            sender=f"worker-{self.task_index}",
-            recipient="orchestrator",
-            timestamp=time.time(),
-            payload={"question": question, "context": context},
-            status=MessageStatus.PENDING,
-        )
+        for attempt in range(max_retries + 1):
+            max_seq = 0
 
-        obj_path = self._outbox_question_path(self.task_index, seq)
-        blob = self.bucket.blob(obj_path)
-        blob.upload_from_string(envelope.to_json(), content_type="application/json")
-        return envelope
+            def _resolve_max_seq() -> int:
+                return self._max_seq_in_dir(self.task_index, "outbox", "_question.json")
+
+            try:
+                max_seq = retry_gcs_operation(
+                    _resolve_max_seq,
+                    max_retries=max_retries,
+                    initial_delay=retry_delay,
+                )
+            except Exception:
+                max_seq = 0
+
+            seq = max(max_seq, self._current_question_seq) + 1
+            envelope = MailboxEnvelope(
+                session_id=self.session_id,
+                task_index=self.task_index,
+                seq=seq,
+                msg_type=MessageType.QUESTION,
+                sender=f"worker-{self.task_index}",
+                recipient="orchestrator",
+                timestamp=time.time(),
+                payload={"question": question, "context": context},
+                status=MessageStatus.PENDING,
+            )
+
+            obj_path = self._outbox_question_path(self.task_index, seq)
+            blob = self.bucket.blob(obj_path)
+
+            def _upload_blob(target_blob=blob, target_envelope=envelope):
+                try:
+                    target_blob.upload_from_string(
+                        target_envelope.to_json(),
+                        content_type="application/json",
+                        if_generation_match=0,
+                    )
+                except TypeError:
+                    target_blob.upload_from_string(
+                        target_envelope.to_json(),
+                        content_type="application/json",
+                    )
+
+            try:
+                retry_gcs_operation(
+                    _upload_blob,
+                    max_retries=max_retries,
+                    initial_delay=retry_delay,
+                )
+                self._current_question_seq = seq
+                return envelope
+            except Exception as exc:
+                if _is_precondition_or_collision_error(exc):
+                    self._current_question_seq = max(self._current_question_seq, seq)
+                    if attempt >= max_retries:
+                        raise
+                    time.sleep(delay)
+                    delay *= 1.5
+                    continue
+                raise
 
     def wait_for_reply(
         self,
@@ -489,35 +545,46 @@ class StorageMessenger:
                 try:
                     content = b.download_as_text()
                     envelope = MailboxEnvelope.from_json(content)
-                    if (
-                        envelope.seq not in self._seen_steer_seqs
-                        and envelope.status != MessageStatus.ACKNOWLEDGED
-                    ):
+                    if envelope.status == MessageStatus.ACKNOWLEDGED:
+                        self._seen_steer_seqs.add(envelope.seq)
+                    elif envelope.seq not in self._seen_steer_seqs:
                         self._seen_steer_seqs.add(envelope.seq)
                         steer_envelopes.append(envelope)
-                        try:
-                            ack_env = MailboxEnvelope(
-                                session_id=envelope.session_id,
-                                task_index=envelope.task_index,
-                                seq=envelope.seq,
-                                msg_type=envelope.msg_type,
-                                sender=envelope.sender,
-                                recipient=envelope.recipient,
-                                timestamp=envelope.timestamp,
-                                payload=envelope.payload,
-                                status=MessageStatus.ACKNOWLEDGED,
-                                reply_to_seq=envelope.reply_to_seq,
-                            )
-                            b.upload_from_string(ack_env.to_json(), content_type="application/json")
-                        except Exception:
-                            pass
-                    elif envelope.status == MessageStatus.ACKNOWLEDGED:
-                        self._seen_steer_seqs.add(envelope.seq)
                 except Exception:
                     continue
 
         steer_envelopes.sort(key=lambda env: env.seq)
         return steer_envelopes
+
+    def ack_steer_instruction(self, seq: int) -> bool:
+        obj_path = self._inbox_steer_path(self.task_index, seq)
+        blob = self.bucket.blob(obj_path)
+        try:
+            if not blob.exists():
+                return False
+            envelope = MailboxEnvelope.from_json(blob.download_as_text())
+            if envelope.status == MessageStatus.ACKNOWLEDGED:
+                self._seen_steer_seqs.add(seq)
+                return True
+            ack_env = MailboxEnvelope(
+                session_id=envelope.session_id,
+                task_index=envelope.task_index,
+                seq=envelope.seq,
+                msg_type=envelope.msg_type,
+                sender=envelope.sender,
+                recipient=envelope.recipient,
+                timestamp=envelope.timestamp,
+                payload=envelope.payload,
+                status=MessageStatus.ACKNOWLEDGED,
+                reply_to_seq=envelope.reply_to_seq,
+            )
+            retry_gcs_operation(
+                lambda: blob.upload_from_string(ack_env.to_json(), content_type="application/json"),
+            )
+            self._seen_steer_seqs.add(seq)
+            return True
+        except Exception:
+            return False
 
     def list_pending_questions(self) -> List[MailboxEnvelope]:
         prefix = f"{self._session_prefix()}/tasks/"
@@ -569,7 +636,6 @@ class StorageMessenger:
         max_retries: int = 3,
         retry_delay: float = 0.05,
     ) -> MailboxEnvelope:
-        prefix = f"{self._session_prefix()}/tasks/task-{task_index}/inbox/"
         delay = retry_delay
 
         for attempt in range(max_retries + 1):
@@ -577,17 +643,7 @@ class StorageMessenger:
 
             def _resolve_max_seq():
                 nonlocal max_seq
-                blobs = self.bucket.list_blobs(prefix=prefix)
-                for b in blobs:
-                    name = getattr(b, "name", "")
-                    if "_steer.json" in name:
-                        base = name.split("/")[-1]
-                        try:
-                            seq_val = int(base.split("_")[0])
-                            if seq_val > max_seq:
-                                max_seq = seq_val
-                        except ValueError:
-                            pass
+                max_seq = self._max_seq_in_dir(task_index, "inbox", "_steer.json")
 
             try:
                 retry_gcs_operation(_resolve_max_seq, max_retries=max_retries, initial_delay=retry_delay)

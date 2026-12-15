@@ -203,21 +203,168 @@ class TestStorageMessenger(unittest.TestCase):
         orchestrator_messenger.send_steer(task_index=3, instruction="Fix unit tests first.")
         orchestrator_messenger.send_steer(task_index=3, instruction="Do not modify Cargo.lock.")
 
-        # Worker retrieves steer instructions
+        # Worker retrieves steer instructions (read-only on storage)
         steer_msgs = worker_messenger.check_steer_instructions()
         self.assertEqual(len(steer_msgs), 2)
         self.assertEqual(steer_msgs[0].payload["instruction"], "Fix unit tests first.")
         self.assertEqual(steer_msgs[1].payload["instruction"], "Do not modify Cargo.lock.")
 
-        # Second check returns empty because already processed
+        inbox_dir = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-3"
+            / "inbox"
+        )
+        for seq_num in (1, 2):
+            raw = json.loads((inbox_dir / f"{seq_num:04d}_steer.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["status"], "pending")
+
+        # Second check on the same live worker returns empty (in-memory deduplication)
         steer_msgs_2 = worker_messenger.check_steer_instructions()
         self.assertEqual(len(steer_msgs_2), 0)
 
+        # Restarted worker before ack redelivers unacked pending steers
+        restarted_unacked = StorageMessenger(
+            bucket_name=self.bucket_name,
+            session_id=self.session_id,
+            task_index=3,
+            is_worker=True,
+            local_dir=self.storage_root,
+        )
+        redelivered = restarted_unacked.check_steer_instructions()
+        self.assertEqual([m.seq for m in redelivered], [1, 2])
+
+        # Acknowledge after apply persists acknowledged status and prevents redelivery across restarts
+        self.assertTrue(restarted_unacked.ack_steer_instruction(1))
+        self.assertTrue(restarted_unacked.ack_steer_instruction(2))
+        self.assertTrue(restarted_unacked.ack_steer_instruction(2))
+        self.assertFalse(restarted_unacked.ack_steer_instruction(999))
+        for seq_num in (1, 2):
+            raw = json.loads((inbox_dir / f"{seq_num:04d}_steer.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["status"], "acknowledged")
+
+        restarted_acked = StorageMessenger(
+            bucket_name=self.bucket_name,
+            session_id=self.session_id,
+            task_index=3,
+            is_worker=True,
+            local_dir=self.storage_root,
+        )
+        self.assertEqual(restarted_acked.check_steer_instructions(), [])
+
         # Adding a third steer instruction returns only the third
         orchestrator_messenger.send_steer(task_index=3, instruction="Run integration tests.")
-        steer_msgs_3 = worker_messenger.check_steer_instructions()
+        steer_msgs_3 = restarted_acked.check_steer_instructions()
         self.assertEqual(len(steer_msgs_3), 1)
         self.assertEqual(steer_msgs_3[0].payload["instruction"], "Run integration tests.")
+
+    def test_send_question_cas_retry_and_local_blob_precondition(self):
+        from storage_messenger import PreconditionFailed
+
+        local_worker = StorageMessenger(
+            bucket_name=self.bucket_name,
+            session_id=self.session_id,
+            task_index=7,
+            is_worker=True,
+            local_dir=self.storage_root,
+        )
+        q1_local = local_worker.send_question("Original local question")
+        self.assertEqual(q1_local.seq, 1)
+
+        q1_blob = local_worker.bucket.blob(local_worker._outbox_question_path(7, 1))
+        with self.assertRaises(FileExistsError):
+            q1_blob.upload_from_string("{}", if_generation_match=0)
+
+        with patch.object(
+            local_worker.bucket,
+            "list_blobs",
+            side_effect=RuntimeError("list failure on restart"),
+        ):
+            restarted_local = StorageMessenger(
+                bucket_name=self.bucket_name,
+                session_id=self.session_id,
+                task_index=7,
+                is_worker=True,
+                local_dir=self.storage_root,
+            )
+            with patch.object(
+                restarted_local.bucket,
+                "list_blobs",
+                side_effect=RuntimeError("list failure on send"),
+            ):
+                q2_local = restarted_local.send_question("Second local question", retry_delay=0.001)
+
+        self.assertEqual(q2_local.seq, 2)
+        self.assertEqual(json.loads(q1_blob.download_as_text())["payload"]["question"], "Original local question")
+
+        objects = {}
+        upload_calls = []
+
+        class CasBlob:
+            def __init__(self, name: str):
+                self.name = name
+
+            def exists(self) -> bool:
+                return self.name in objects
+
+            def upload_from_string(
+                self,
+                data: str,
+                content_type: str = "application/json",
+                if_generation_match=None,
+            ) -> None:
+                upload_calls.append((self.name, if_generation_match))
+                if if_generation_match == 0 and self.name in objects:
+                    raise PreconditionFailed(f"412 exists: {self.name}")
+                objects[self.name] = data
+
+            def download_as_text(self) -> str:
+                return objects[self.name]
+
+        class CasBucket:
+            def __init__(self):
+                self.fail_list = False
+
+            def blob(self, name: str) -> CasBlob:
+                return CasBlob(name)
+
+            def list_blobs(self, prefix: str = ""):
+                if self.fail_list:
+                    raise RuntimeError("transient list_blobs outage")
+                return [CasBlob(k) for k in sorted(objects) if k.startswith(prefix)]
+
+        cas_bucket = CasBucket()
+        cas_client = MagicMock()
+        cas_client.bucket.return_value = cas_bucket
+
+        w1 = StorageMessenger(
+            bucket_name="cas-bkt",
+            session_id="cas-sess",
+            task_index=0,
+            is_worker=True,
+            storage_client=cas_client,
+        )
+        first = w1.send_question("First question", retry_delay=0.001)
+        self.assertEqual(first.seq, 1)
+
+        cas_bucket.fail_list = True
+        w2 = StorageMessenger(
+            bucket_name="cas-bkt",
+            session_id="cas-sess",
+            task_index=0,
+            is_worker=True,
+            storage_client=cas_client,
+        )
+        second = w2.send_question("Second question after restart", retry_delay=0.001)
+        self.assertEqual(second.seq, 2)
+        self.assertTrue(all(igm == 0 for _, igm in upload_calls))
+        q1_saved = json.loads(objects["swarms/cas-sess/tasks/task-0/outbox/0001_question.json"])
+        q2_saved = json.loads(objects["swarms/cas-sess/tasks/task-0/outbox/0002_question.json"])
+        self.assertEqual(q1_saved["payload"]["question"], "First question")
+        self.assertEqual(q2_saved["payload"]["question"], "Second question after restart")
 
     def test_list_pending_questions(self):
         w0 = StorageMessenger(

@@ -160,6 +160,17 @@ class TestConversationalSteeringTool(unittest.TestCase):
             self.assertTrue(res.allow)
             self.assertEqual(res.custom_context, "Prioritize latency regression fix")
             mock_milestone.assert_any_call(1, "STEER_APPLIED", "Prioritize latency regression fix")
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-1"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
 
     def test_03_abort_command_handling_emitting_abort_requested(self):
         """Verify ABORT command causes hook to reject execution and emit ABORT_REQUESTED."""
@@ -193,6 +204,17 @@ class TestConversationalSteeringTool(unittest.TestCase):
             mock_milestone.assert_any_call(
                 2, "ABORT_REQUESTED", "ABORT immediately due to resource saturation"
             )
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-2"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
 
     def test_04_broadcast_steering_instruction_to_all_workers(self):
         """Verify broadcasting instruction to all workers with --task all."""
@@ -320,18 +342,38 @@ class TestConversationalSteeringTool(unittest.TestCase):
         env1 = orch.send_steer(task_index=0, instruction="First directive")
         self.assertEqual(env1.seq, 1)
 
-        # First check consumes and acknowledges envelope seq 1
+        # First check returns envelope seq 1 without mutating GCS status
         steers = worker.check_steer_instructions()
         self.assertEqual(len(steers), 1)
         self.assertEqual(steers[0].seq, 1)
+
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-0"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "pending")
 
         # Immediate re-check returns empty list (in-memory deduplication)
         steers_again = worker.check_steer_instructions()
         self.assertEqual(len(steers_again), 0)
 
-        # Re-instantiate worker (simulating crash and recovery)
+        # Crash before ack: re-instantiated worker MUST redeliver pending seq 1
+        crashed_worker = self._create_messenger(task_index=0, is_worker=True)
+        steers_redelivered = crashed_worker.check_steer_instructions()
+        self.assertEqual([s.seq for s in steers_redelivered], [1])
+
+        # Explicit ack after apply transitions storage to acknowledged
+        self.assertTrue(crashed_worker.ack_steer_instruction(1))
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
+
+        # Re-instantiate worker after ack: must NOT redeliver acknowledged seq 1
         recovered_worker = self._create_messenger(task_index=0, is_worker=True)
-        # Should not re-deliver already ACKNOWLEDGED envelope seq 1
         steers_recovered = recovered_worker.check_steer_instructions()
         self.assertEqual(len(steers_recovered), 0)
 
@@ -409,6 +451,17 @@ class TestConversationalSteeringTool(unittest.TestCase):
         res = asyncio.run(pre_hook(tool_call))
         self.assertTrue(res.allow)
         self.assertEqual(res.custom_context, steer_text)
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-3"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
 
     def test_10_mailbox_cleanup_upon_session_completion(self):
         """Verify that ephemeral mailbox envelopes are completely purged on session cleanup."""

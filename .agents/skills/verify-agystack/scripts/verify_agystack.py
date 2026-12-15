@@ -1032,6 +1032,12 @@ def _drive_cloud_swarm_simulation(
                 "assert any(name.endswith('0002_steer.json') and igm == 0 for name, igm in c.b.uploads)\n"
                 "steers = w.check_steer_instructions()\n"
                 "assert [x.seq for x in steers] == [1, 2]\n"
+                "w_restarted = StorageMessenger('b', 's-1', task_index=0, is_worker=True, storage_client=c)\n"
+                "assert [x.seq for x in w_restarted.check_steer_instructions()] == [1, 2]\n"
+                "for x in steers:\n"
+                "    assert w_restarted.ack_steer_instruction(x.seq) is True\n"
+                "w_after_ack = StorageMessenger('b', 's-1', task_index=0, is_worker=True, storage_client=c)\n"
+                "assert w_after_ack.check_steer_instructions() == []\n"
                 "print(json.dumps({'q_seq': q.seq, 'steer_seq': s.seq}))\n"
             ),
         ],

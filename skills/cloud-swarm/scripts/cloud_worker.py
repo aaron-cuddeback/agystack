@@ -1249,8 +1249,8 @@ def main() -> None:
     if not verify_cmd_str:
         verify_cmd_str = os.environ.get("DEFAULT_VERIFY_COMMAND", "").strip() or None
 
-    # Check steering messages before verification and commit
     steer_messages: List[str] = []
+    applied_steer_seqs: List[int] = []
     if messenger:
         try:
             steer_envelopes = messenger.check_steer_instructions()
@@ -1258,6 +1258,8 @@ def main() -> None:
                 instruction = s_env.payload.get("instruction") or s_env.payload.get("text") or ""
                 if instruction:
                     steer_messages.append(instruction)
+                    if isinstance(getattr(s_env, "seq", None), int):
+                        applied_steer_seqs.append(s_env.seq)
                     emit_milestone(task_index, "STEER_RECEIVED", instruction[:80])
         except Exception as exc:
             print(f"Warning: Failed to check steer instructions: {exc}", file=sys.stderr)
@@ -1266,6 +1268,9 @@ def main() -> None:
         steer_summary = "; ".join(steer_messages)
         agent_summary += f"\n[Steering Instructions Applied]: {steer_summary}"
         print(f"Notice: Applied {len(steer_messages)} steering instruction(s): {steer_summary}", flush=True)
+        if hasattr(messenger, "ack_steer_instruction"):
+            for steer_seq in applied_steer_seqs:
+                messenger.ack_steer_instruction(steer_seq)
 
     if agent_status == "PASS" and verify_cmd_str:
         emit_milestone(task_index, "VALIDATING_CANDIDATE")
