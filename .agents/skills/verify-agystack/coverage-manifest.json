@@ -45,7 +45,9 @@
       "features": [
         "upstream-sync-dryrun"
       ],
-      "formal_models": []
+      "formal_models": [
+        "upstream-sync"
+      ]
     },
     "scripts/verification_manifest.py": {
       "sha256": "585f48eb2e72531c4cbe9ea0850b3fd47cccd73225befee4d69275ae442c4423",

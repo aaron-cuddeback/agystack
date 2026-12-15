@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs TLC on one config and checks the outcome.
 #   tlc.sh --ensure-jar
+#   tlc.sh --print-jar
 #   tlc.sh [--allow-open-bugs] <folder> <Module> <config> holds
 #   tlc.sh [--allow-open-bugs] <folder> <Module> <config> breaks:<Rule>
 # TLC 1.7.4 comes from $TLA2TOOLS_JAR / $TLA2TOOLS, or cached ~/.cache/h2f-tla or ~/.cache/agystack-tla, verified by sha256.
@@ -18,6 +19,7 @@ sha256_file() {
 
 allow_open_bugs=0
 ensure_jar_only=0
+print_jar_only=0
 extra=""
 dir=""
 module=""
@@ -28,6 +30,8 @@ for arg in "$@"; do
     allow_open_bugs=1
   elif [ "${arg}" = "--ensure-jar" ]; then
     ensure_jar_only=1
+  elif [ "${arg}" = "--print-jar" ]; then
+    print_jar_only=1
   elif [ -z "${dir}" ]; then
     dir=${arg}
   elif [ -z "${module}" ]; then
@@ -40,7 +44,7 @@ for arg in "$@"; do
     extra=${arg}
   fi
 done
-if [ "${ensure_jar_only}" -eq 0 ] && { [ -n "${extra}" ] || [ -z "${want}" ]; }; then
+if [ "${ensure_jar_only}" -eq 0 ] && [ "${print_jar_only}" -eq 0 ] && { [ -n "${extra}" ] || [ -z "${want}" ]; }; then
   echo "usage: tlc.sh [--allow-open-bugs] <folder> <Module> <config> <holds|breaks:Rule>" >&2
   exit 2
 fi
@@ -93,6 +97,10 @@ else
   fi
 fi
 
+if [ "${print_jar_only}" -eq 1 ]; then
+  printf '%s\n' "${jar}"
+  exit 0
+fi
 if [ "${ensure_jar_only}" -eq 1 ]; then
   exit 0
 fi

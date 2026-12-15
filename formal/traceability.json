@@ -35,6 +35,16 @@
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger._max_seq_in_dir",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger._sync_existing_question_seq",
+          "sha256": "cc5df71cfc1e09fc71a3c0fdcabb64de8f153c7528290a6ab7224f1eb28e9263"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_steer",
           "sha256": "1013b28f2f0922d8ab2c0413d38218e8382fd2c4411be01e8d454328da69c3c0"
         },
@@ -42,6 +52,11 @@
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.check_steer_instructions",
           "sha256": "ba0a44e9e8e7ec63803a53d8600059cacbfc62619e6892906075c05fb46ac2de"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.ack_steer_instruction",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
@@ -57,25 +72,104 @@
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.wait_for_reply",
           "sha256": "bcb41efdbf0a0c4d2b4861d8405d69eed49a1cceaa12a0b8bcf8ae7128f89ab1"
-        },
-        {
-          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
-          "symbol": "StorageMessenger._sync_existing_question_seq",
-          "sha256": "cc5df71cfc1e09fc71a3c0fdcabb64de8f153c7528290a6ab7224f1eb28e9263"
         }
       ],
       "safety_invariants": [
         "SteerSeqUnique",
-        "ReplyTargetsQuestion"
+        "ReplyTargetsQuestion",
+        "NoLostAckedSteer",
+        "NoQuestionOverwrite"
       ],
       "liveness_properties": [
         "ReplyEventuallyAcked"
       ],
       "mutation_cfgs": {
-        "SteerSeqUnique": "formal/mailbox/MailboxProtocol-mut-no-cas.cfg"
+        "SteerSeqUnique": "formal/mailbox/MailboxProtocol-mut-no-cas.cfg",
+        "NoLostAckedSteer": "formal/mailbox/MailboxProtocol-mut-early-ack.cfg",
+        "NoQuestionOverwrite": "formal/mailbox/MailboxProtocol-mut-q-overwrite.cfg"
       },
       "behavioral_features": [
         "cloud-swarm-simulation"
+      ]
+    },
+    "upstream-sync": {
+      "spec": "formal/upstream-sync/UpstreamSync.tla",
+      "base_cfgs": [
+        "formal/upstream-sync/UpstreamSync.cfg"
+      ],
+      "check_script": "formal/upstream-sync/check.sh",
+      "trace_validator": "formal/upstream-sync/trace_conformance_test.py",
+      "source_modules": [
+        "scripts/upstream_sync.py"
+      ],
+      "modeled_symbols": [
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "is_fork_only_path",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "_is_revert_commit",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "_extract_trailers",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "_extract_upstream_pstack_prs",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "_pair_trailers",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "_resolve_item_absorber",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "_upsert_manifest_entry",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "_cherry_pick_commit",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "scripts/upstream_sync.py",
+          "symbol": "reconcile",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "safety_invariants": [
+        "ForkOnlyPreserved",
+        "MultiTrailerKeptUnlessAllAbsorbed",
+        "AncestorGuardEnforced",
+        "DryRunReadOnly",
+        "NoStrandedTempBranch",
+        "CleanRollbackOnFailure"
+      ],
+      "liveness_properties": [
+        "ReconcileCompletesCleanly"
+      ],
+      "mutation_cfgs": {
+        "ForkOnlyPreserved": "formal/upstream-sync/UpstreamSync-mut-fork-only.cfg",
+        "MultiTrailerKeptUnlessAllAbsorbed": "formal/upstream-sync/UpstreamSync-mut-partial-multi.cfg",
+        "AncestorGuardEnforced": "formal/upstream-sync/UpstreamSync-mut-ancestor.cfg",
+        "DryRunReadOnly": "formal/upstream-sync/UpstreamSync-mut-dry-run.cfg",
+        "CleanRollbackOnFailure": "formal/upstream-sync/UpstreamSync-mut-rollback.cfg",
+        "NoStrandedTempBranch": "formal/upstream-sync/UpstreamSync-mut-temp-branch.cfg"
+      },
+      "behavioral_features": [
+        "upstream-sync-dryrun"
       ]
     }
   }
