@@ -2,8 +2,8 @@
 # Runs TLC on one config and checks the outcome.
 #   tlc.sh --ensure-jar
 #   tlc.sh --print-jar
-#   tlc.sh [--allow-open-bugs] <folder> <Module> <config> holds
-#   tlc.sh [--allow-open-bugs] <folder> <Module> <config> breaks:<Rule>
+#   tlc.sh <folder> <Module> <config> holds
+#   tlc.sh <folder> <Module> <config> breaks:<Rule>
 # TLC 1.7.4 comes from $TLA2TOOLS_JAR / $TLA2TOOLS, or cached ~/.cache/h2f-tla or ~/.cache/agystack-tla, verified by sha256.
 set -eu
 
@@ -17,7 +17,6 @@ sha256_file() {
   fi
 }
 
-allow_open_bugs=0
 ensure_jar_only=0
 print_jar_only=0
 extra=""
@@ -26,9 +25,7 @@ module=""
 cfg=""
 want=""
 for arg in "$@"; do
-  if [ "${arg}" = "--allow-open-bugs" ]; then
-    allow_open_bugs=1
-  elif [ "${arg}" = "--ensure-jar" ]; then
+  if [ "${arg}" = "--ensure-jar" ]; then
     ensure_jar_only=1
   elif [ "${arg}" = "--print-jar" ]; then
     print_jar_only=1
@@ -45,7 +42,7 @@ for arg in "$@"; do
   fi
 done
 if [ "${ensure_jar_only}" -eq 0 ] && [ "${print_jar_only}" -eq 0 ] && { [ -n "${extra}" ] || [ -z "${want}" ]; }; then
-  echo "usage: tlc.sh [--allow-open-bugs] <folder> <Module> <config> <holds|breaks:Rule>" >&2
+  echo "usage: tlc.sh <folder> <Module> <config> <holds|breaks:Rule>" >&2
   exit 2
 fi
 
@@ -55,6 +52,10 @@ if [ -n "${jar}" ]; then
     echo "FAIL  TLA2TOOLS_JAR does not exist: ${jar}" >&2
     exit 2
   fi
+  case "${jar}" in
+    /*) ;;
+    *) jar="$(cd "$(dirname "${jar}")" && pwd)/$(basename "${jar}")" ;;
+  esac
   sum=$(sha256_file "${jar}")
   if [ "${sum}" != "${EXPECTED_SHA256}" ]; then
     echo "FAIL  ${jar} checksum mismatch" >&2
@@ -108,7 +109,7 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "${tmp}"' EXIT
 out=$(cd "${dir}" && "${JAVA:-java}" -XX:+UseParallelGC -Djava.io.tmpdir="${tmp}" -cp "${jar}" tlc2.TLC -workers 1 -metadir "${tmp}/states" -config "${cfg}" "${module}.tla" 2>&1) || true
-states=$(printf '%s\n' "${out}" | sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' | tail -1)
+states=$(printf '%s\n' "${out}" | sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' | tail -n 1)
 if printf '%s\n' "${out}" | grep -q 'No error has been found'; then
   got=holds
 elif printf '%s\n' "${out}" | grep -q 'Temporal properties were violated'; then
@@ -126,7 +127,7 @@ elif printf '%s\n' "${out}" | grep -q 'Temporal properties were violated'; then
       exit
     }
     in_prop {
-      if ($0 ~ /^(SPECIFICATION|INIT|NEXT|CONSTANTS?|INVARIANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|ALIAS|POSTCONDITION|CHECK_DEADLOCK)\b/) {
+      if ($0 ~ /^(SPECIFICATION|INIT|NEXT|CONSTANTS?|INVARIANTS?|CONSTRAINTS?|ACTION_CONSTRAINTS?|SYMMETRY|VIEW|ALIAS|POSTCONDITION|CHECK_DEADLOCK)([[:space:]]|$)/) {
         in_prop=0
         next
       }
@@ -137,22 +138,8 @@ elif printf '%s\n' "${out}" | grep -q 'Temporal properties were violated'; then
   ' "${dir}/${cfg}")
   got="breaks:${prop_name}"
 else
-  got=breaks:$(printf '%s\n' "${out}" | sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated.*/\1/p' | head -1)
+  got=breaks:$(printf '%s\n' "${out}" | sed -n 's/^Error: Invariant \([A-Za-z0-9_]*\) is violated.*/\1/p' | head -n 1)
 fi
-
-case "${cfg}" in
-  *-open-*)
-    if [ "${got}" = "${want}" ]; then
-      echo "OPEN_BUG  ${cfg} breaks ${want#breaks:}"
-      echo "RESULT: OPEN_BUG"
-      if [ "${allow_open_bugs}" -eq 1 ]; then
-        exit 0
-      fi
-      exit 3
-    fi
-    ;;
-  *) ;;
-esac
 
 if [ "${got}" = "${want}" ]; then
   case "${want}" in
@@ -163,5 +150,5 @@ if [ "${got}" = "${want}" ]; then
 fi
 
 echo "FAIL  ${cfg}: wanted ${want}, got ${got:-an error}"
-printf '%s\n' "${out}" | sed -n '/^Error:/,$p' | head -60
+printf '%s\n' "${out}" | sed -n '/^Error:/,$p' | head -n 60
 exit 1

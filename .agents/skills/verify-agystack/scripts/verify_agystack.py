@@ -255,6 +255,7 @@ def _guarded_env(
     env["AGYSTACK_NET_ATTEMPTS_LOG"] = str(net_log)
     env.setdefault("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "true")
     env.setdefault("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "true")
+    env.setdefault("CLOUDSDK_CORE_CHECK_GCE_METADATA", "false")
     if extra:
         env.update(extra)
     return env

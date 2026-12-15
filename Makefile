@@ -21,8 +21,8 @@ test-statechart:
 		skills/statechart/scripts/test/lean-live.test.ts
 
 test-formal:
-	sh formal/mailbox/check.sh
-	sh formal/upstream-sync/check.sh
+	PATH="$(CURDIR)/.venv/bin:$$PATH" sh formal/mailbox/check.sh
+	PATH="$(CURDIR)/.venv/bin:$$PATH" sh formal/upstream-sync/check.sh
 	uv run python formal/lib/check_statecharts.py --check
 
 lint:

@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -16,121 +14,15 @@ from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+FORMAL_LIB_DIR = REPO_ROOT / "formal" / "lib"
+for _p in (SCRIPTS_DIR, FORMAL_LIB_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import upstream_sync  # noqa: E402
+from tla_trace import validate_tla_trace  # noqa: E402
 
-EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 UPSTREAM_SYNC_FORMAL_DIR = Path(__file__).resolve().parent
-
-
-def resolve_tla_jar() -> Path:
-    candidates: list[Path] = []
-    env_jar = os.environ.get("TLA2TOOLS_JAR") or os.environ.get("TLA2TOOLS")
-    if env_jar:
-        candidates.append(Path(env_jar))
-    cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    candidates.append(cache_base / "h2f-tla" / "tla2tools-1.7.4.jar")
-    candidates.append(cache_base / "agystack-tla" / "tla2tools-1.7.4.jar")
-
-    for cand in candidates:
-        if cand.is_file():
-            digest = hashlib.sha256(cand.read_bytes()).hexdigest()
-            if digest == EXPECTED_TLA_SHA256:
-                return cand
-    raise RuntimeError(
-        "tla2tools-1.7.4.jar matching expected SHA-256 not found; run formal/lib/tlc.sh --ensure-jar"
-    )
-
-
-def validate_tla_trace(
-    *,
-    model_dir: Path,
-    module_name: str,
-    constants: dict[str, str | int | bool],
-    steps: list[dict[str, str]],
-) -> tuple[bool, str]:
-    if not steps:
-        raise ValueError("trace steps must be non-empty")
-    jar = resolve_tla_jar()
-    java_bin = os.environ.get("JAVA", "java")
-    with tempfile.TemporaryDirectory(prefix="agystack-tla-trace-") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        mod_name = f"TraceCheck_{module_name}"
-        step_count = len(steps)
-        step_clauses: list[str] = []
-        for idx, step in enumerate(steps):
-            post = step.get("post")
-            post_clause = f"\n     /\\ ({post})" if post else ""
-            step_clauses.append(
-                f"  \\/ /\\ traceIdx = {idx}\n"
-                f"     /\\ ({step['action']})"
-                f"{post_clause}\n"
-                f"     /\\ traceIdx' = {idx + 1}"
-            )
-
-        tla_lines = [
-            f"---- MODULE {mod_name} ----",
-            f"EXTENDS Integers, {module_name}",
-            "VARIABLE traceIdx",
-            "TraceInit == Init /\\ traceIdx = 0",
-            "TraceNext ==",
-            *step_clauses,
-            f"  \\/ /\\ traceIdx = {step_count} /\\ UNCHANGED <<vars, traceIdx>>",
-            "TraceSpec == TraceInit /\\ [][TraceNext]_<<vars, traceIdx>>",
-            f"TraceNotComplete == traceIdx < {step_count}",
-            "====",
-            "",
-        ]
-        const_lines = []
-        for key, val in constants.items():
-            if isinstance(val, bool):
-                rendered = "TRUE" if val else "FALSE"
-            else:
-                rendered = str(val)
-            const_lines.append(f"  {key} = {rendered}")
-        cfg_lines = [
-            "SPECIFICATION TraceSpec",
-            "CHECK_DEADLOCK FALSE",
-            *(["CONSTANTS", *const_lines] if const_lines else []),
-            "INVARIANTS",
-            "  TraceNotComplete",
-            "",
-        ]
-        tla_path = tmp_path / f"{mod_name}.tla"
-        cfg_path = tmp_path / f"{mod_name}.cfg"
-        tla_path.write_text("\n".join(tla_lines), encoding="utf-8")
-        cfg_path.write_text("\n".join(cfg_lines), encoding="utf-8")
-
-        res = subprocess.run(
-            [
-                java_bin,
-                "-XX:+UseParallelGC",
-                f"-Djava.io.tmpdir={tmp_path}",
-                f"-DTLA-Library={model_dir}",
-                "-cp",
-                str(jar),
-                "tlc2.TLC",
-                "-workers",
-                "1",
-                "-metadir",
-                str(tmp_path / "states"),
-                "-config",
-                str(cfg_path),
-                str(tla_path),
-            ],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        output = (res.stdout or "") + "\n" + (res.stderr or "")
-        if "Error: Invariant TraceNotComplete is violated" in output:
-            return True, output
-        if "Model checking completed. No error has been found." in output:
-            return False, output
-        raise RuntimeError(f"TLC trace validation error for {module_name}:\n{output[:2000]}")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -470,7 +362,6 @@ class TestUpstreamSyncTraceConformance(unittest.TestCase):
             }
             present_kinds = {"fork_only", "multi_partial", "absorbed", "manifest_only"}
 
-            # 1. Dry-run leaves repo state untouched and validates against UpstreamSync.tla
             before_head = _git(repo, "rev-parse", "HEAD")
             before_manifest = manifest_path.read_text(encoding="utf-8")
             dry_res, dry_exc, dry_steps = _trace_reconcile(
@@ -495,7 +386,6 @@ class TestUpstreamSyncTraceConformance(unittest.TestCase):
             )
             self.assertTrue(ok_dry, out_dry)
 
-            # 2. Live rebuild preserves fork-only + multi-partial, drops absorbed + manifest-only
             res, exc, steps = _trace_reconcile(
                 manifest_path=manifest_path,
                 repo_root=repo,
@@ -527,7 +417,6 @@ class TestUpstreamSyncTraceConformance(unittest.TestCase):
             )
             self.assertTrue(ok_live, out_live)
 
-            # 3. Idempotent second reconcile conforms to NoOpReconcile
             noop_res, noop_exc, noop_steps = _trace_reconcile(
                 manifest_path=manifest_path,
                 repo_root=repo,
@@ -553,7 +442,6 @@ class TestUpstreamSyncTraceConformance(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            # Scenario A: Ancestor violation
             repo_anc = root / "anc"
             _init_repo(repo_anc)
             old_sha = _commit_files(repo_anc, {"README.md": "v1\n"}, "chore: v1")
@@ -594,7 +482,6 @@ class TestUpstreamSyncTraceConformance(unittest.TestCase):
             )
             self.assertTrue(ok_anc, out_anc)
 
-            # Scenario B: Cherry-pick conflict rollback
             repo_cp = root / "conflict"
             _init_repo(repo_cp)
             base_cp = _commit_files(repo_cp, {"shared.txt": "line1\n"}, "chore: base")
@@ -644,7 +531,6 @@ class TestUpstreamSyncTraceConformance(unittest.TestCase):
             )
             self.assertTrue(ok_cp, out_cp)
 
-            # Scenario C: Fast-path and temp-branch manifest commit failure rollbacks via pre-commit hook
             repo_hook = root / "hook_fail"
             _init_repo(repo_hook)
             base_hk = _commit_files(repo_hook, {"README.md": "base\n"}, "chore: base")

@@ -55,6 +55,11 @@
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
+          "symbol": "StorageMessenger.release_unapplied_steers",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.ack_steer_instruction",
           "sha256": "26d9ec4af5e442669a488920ca48508041699492f2c20b0a6df6ed2d8db2b1d3"
         },

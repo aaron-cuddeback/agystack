@@ -5,19 +5,26 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
+LIB_DIR = Path(__file__).resolve().parent
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+from tla_trace import parse_tla_cfg_properties, resolve_tla_jar  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TRACEABILITY_REL = "formal/traceability.json"
 STATECHART_CLI_REL = "skills/statechart/scripts/statechart"
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+STATECHART_TIMEOUT_SECONDS = 180
 
 
 def _normalize_lf(text: str) -> str:
@@ -55,6 +62,7 @@ def _atomic_write_text(target: Path, text: str) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target)
         tmp_path = None
     finally:
@@ -62,35 +70,16 @@ def _atomic_write_text(target: Path, text: str) -> None:
             tmp_path.unlink()
 
 
-def resolve_tla_jar() -> Path:
-    env_jar = os.environ.get("TLA2TOOLS_JAR") or os.environ.get("TLA2TOOLS")
-    if env_jar:
-        cand = Path(env_jar)
-        if cand.is_symlink() or not cand.is_file():
-            raise RuntimeError(f"TLA2TOOLS jar is missing or a symlink: {cand}")
-        digest = hashlib.sha256(cand.read_bytes()).hexdigest()
-        if digest != EXPECTED_TLA_SHA256:
-            raise RuntimeError(f"TLA2TOOLS jar SHA-256 mismatch for {cand}: {digest}")
-        return cand
-
-    cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    for cand in (
-        cache_base / "h2f-tla" / "tla2tools-1.7.4.jar",
-        cache_base / "agystack-tla" / "tla2tools-1.7.4.jar",
-    ):
-        if cand.is_file() and not cand.is_symlink():
-            digest = hashlib.sha256(cand.read_bytes()).hexdigest()
-            if digest == EXPECTED_TLA_SHA256:
-                return cand
-    raise RuntimeError(
-        "tla2tools-1.7.4.jar matching expected SHA-256 not found; run formal/lib/tlc.sh --ensure-jar"
-    )
-
-
 def _resolve_statechart_cli(root: Path) -> Path:
+    if _has_symlink_component(root, STATECHART_CLI_REL):
+        raise RuntimeError(f"Statechart CLI must not be or traverse a symlink: {root / STATECHART_CLI_REL}")
     local_cli = root / STATECHART_CLI_REL
     if local_cli.is_file():
         return local_cli
+    if _has_symlink_component(REPO_ROOT, STATECHART_CLI_REL):
+        raise RuntimeError(
+            f"Statechart CLI must not be or traverse a symlink: {REPO_ROOT / STATECHART_CLI_REL}"
+        )
     fallback_cli = REPO_ROOT / STATECHART_CLI_REL
     if fallback_cli.is_file():
         return fallback_cli
@@ -130,6 +119,7 @@ def _render_canonical_statechart(
             env=env,
             capture_output=True,
             text=True,
+            timeout=STATECHART_TIMEOUT_SECONDS,
             check=False,
         )
         if proc.returncode != 0:
@@ -163,6 +153,43 @@ def _render_canonical_statechart(
         )
 
 
+def _check_chart_cfg_rule_parity(
+    *,
+    slug: str,
+    cfg_rel: str,
+    cfg_path: Path,
+    model_cfg: dict[str, object],
+) -> list[str]:
+    errs: list[str] = []
+    safety_raw = model_cfg.get("safety_invariants")
+    liveness_raw = model_cfg.get("liveness_properties")
+    if not isinstance(safety_raw, list) or not all(isinstance(x, str) for x in safety_raw):
+        return [f"{slug}: safety_invariants list missing in {TRACEABILITY_REL}"]
+    if not isinstance(liveness_raw, list) or not all(isinstance(x, str) for x in liveness_raw):
+        return [f"{slug}: liveness_properties list missing in {TRACEABILITY_REL}"]
+
+    invs, props = parse_tla_cfg_properties(cfg_path.read_text(encoding="utf-8"))
+    cfg_invs = {inv for inv in invs if inv != "TypeOK"}
+    reg_invs = set(safety_raw)
+    cfg_props = set(props)
+    reg_props = set(liveness_raw)
+
+    missing_invs = sorted(reg_invs - cfg_invs)
+    extra_invs = sorted(cfg_invs - reg_invs)
+    if missing_invs:
+        errs.append(f"{slug}: {cfg_rel} omits safety_invariants {missing_invs}")
+    if extra_invs:
+        errs.append(f"{slug}: {cfg_rel} adds undeclared invariants {extra_invs}")
+
+    missing_props = sorted(reg_props - cfg_props)
+    extra_props = sorted(cfg_props - reg_props)
+    if missing_props:
+        errs.append(f"{slug}: {cfg_rel} omits liveness_properties {missing_props}")
+    if extra_props:
+        errs.append(f"{slug}: {cfg_rel} adds undeclared properties {extra_props}")
+    return errs
+
+
 def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool, list[str]]:
     if _has_symlink_component(root, TRACEABILITY_REL):
         return False, [f"{TRACEABILITY_REL} must not be or traverse a symlink"]
@@ -186,24 +213,49 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
     ok = True
 
     for slug, model_cfg in sorted(models.items()):
+        if not isinstance(slug, str) or SLUG_RE.fullmatch(slug) is None:
+            messages.append(f"invalid model slug {slug!r} in {TRACEABILITY_REL}")
+            ok = False
+            continue
         if not isinstance(model_cfg, dict):
             messages.append(f"{slug}: model entry must be an object")
             ok = False
             continue
+
+        model_prefix = f"formal/{slug}/"
         spec_rel = model_cfg.get("spec")
         base_cfgs = model_cfg.get("base_cfgs")
         if (
             not isinstance(spec_rel, str)
             or not _is_safe_rel_path(spec_rel)
+            or not spec_rel.startswith(model_prefix)
+            or not spec_rel.endswith(".tla")
             or _has_symlink_component(root, spec_rel)
             or not (root / spec_rel).is_file()
         ):
-            messages.append(f"{slug}: missing or unsafe spec {spec_rel!r}")
+            messages.append(
+                f"{slug}: spec must be a regular non-symlink .tla path under {model_prefix}: {spec_rel!r}"
+            )
             ok = False
             continue
 
-        if not isinstance(base_cfgs, list) or not base_cfgs or not isinstance(base_cfgs[0], str):
+        if (
+            not isinstance(base_cfgs, list)
+            or not base_cfgs
+            or not isinstance(base_cfgs[0], str)
+        ):
             messages.append(f"{slug}: base_cfgs[0] missing")
+            ok = False
+            continue
+
+        base_cfg_rel = base_cfgs[0]
+        if (
+            not _is_safe_rel_path(base_cfg_rel)
+            or not base_cfg_rel.startswith(model_prefix)
+            or _has_symlink_component(root, base_cfg_rel)
+            or not (root / base_cfg_rel).is_file()
+        ):
+            messages.append(f"{slug}: missing or unsafe base config {base_cfg_rel!r}")
             ok = False
             continue
 
@@ -215,18 +267,18 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
             messages.append(f"{slug}: {chart_cfg_rel} must not be or traverse a symlink")
             ok = False
             continue
-        if chart_cfg_path.is_file():
-            cfg_rel = chart_cfg_rel
-        else:
-            cfg_rel = base_cfgs[0]
-            if (
-                not _is_safe_rel_path(cfg_rel)
-                or _has_symlink_component(root, cfg_rel)
-                or not (root / cfg_rel).is_file()
-            ):
-                messages.append(f"{slug}: missing or unsafe config {cfg_rel!r}")
-                ok = False
-                continue
+
+        cfg_rel = chart_cfg_rel if chart_cfg_path.is_file() else base_cfg_rel
+        parity_errors = _check_chart_cfg_rule_parity(
+            slug=slug,
+            cfg_rel=cfg_rel,
+            cfg_path=root / cfg_rel,
+            model_cfg=model_cfg,
+        )
+        if parity_errors:
+            messages.extend(parity_errors)
+            ok = False
+            continue
 
         view_rel = f"{model_rel_dir}/view.mjs"
         if _has_symlink_component(root, view_rel) or not (root / view_rel).is_file():
@@ -241,15 +293,20 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
             continue
         target_path = root / target_rel
 
-        canonical = _render_canonical_statechart(
-            root=root,
-            slug=slug,
-            spec_rel=spec_rel,
-            cfg_rel=cfg_rel,
-            view_rel=view_rel,
-            jar_path=jar_path,
-            cli_path=cli_path,
-        )
+        try:
+            canonical = _render_canonical_statechart(
+                root=root,
+                slug=slug,
+                spec_rel=spec_rel,
+                cfg_rel=cfg_rel,
+                view_rel=view_rel,
+                jar_path=jar_path,
+                cli_path=cli_path,
+            )
+        except Exception as exc:
+            messages.append(f"{slug}: {exc}")
+            ok = False
+            continue
 
         if write:
             _atomic_write_text(target_path, canonical)

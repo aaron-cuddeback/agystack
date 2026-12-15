@@ -3,133 +3,23 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SWARM_SCRIPTS = REPO_ROOT / "skills" / "cloud-swarm" / "scripts"
-if str(SWARM_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SWARM_SCRIPTS))
+FORMAL_LIB_DIR = REPO_ROOT / "formal" / "lib"
+for _p in (SWARM_SCRIPTS, FORMAL_LIB_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from storage_messenger import PreconditionFailed, StorageMessenger  # noqa: E402
+from tla_trace import validate_tla_trace  # noqa: E402
 
-EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 MAILBOX_FORMAL_DIR = Path(__file__).resolve().parent
-
-
-def resolve_tla_jar() -> Path:
-    candidates: list[Path] = []
-    env_jar = os.environ.get("TLA2TOOLS_JAR") or os.environ.get("TLA2TOOLS")
-    if env_jar:
-        candidates.append(Path(env_jar))
-    cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    candidates.append(cache_base / "h2f-tla" / "tla2tools-1.7.4.jar")
-    candidates.append(cache_base / "agystack-tla" / "tla2tools-1.7.4.jar")
-
-    for cand in candidates:
-        if cand.is_file():
-            digest = hashlib.sha256(cand.read_bytes()).hexdigest()
-            if digest == EXPECTED_TLA_SHA256:
-                return cand
-    raise RuntimeError(
-        "tla2tools-1.7.4.jar matching expected SHA-256 not found; run formal/lib/tlc.sh --ensure-jar"
-    )
-
-
-def validate_tla_trace(
-    *,
-    model_dir: Path,
-    module_name: str,
-    constants: dict[str, str | int | bool],
-    steps: list[dict[str, str]],
-) -> tuple[bool, str]:
-    if not steps:
-        raise ValueError("trace steps must be non-empty")
-    jar = resolve_tla_jar()
-    java_bin = os.environ.get("JAVA", "java")
-    with tempfile.TemporaryDirectory(prefix="agystack-tla-trace-") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        mod_name = f"TraceCheck_{module_name}"
-        step_count = len(steps)
-        step_clauses: list[str] = []
-        for idx, step in enumerate(steps):
-            post = step.get("post")
-            post_clause = f"\n     /\\ ({post})" if post else ""
-            step_clauses.append(
-                f"  \\/ /\\ traceIdx = {idx}\n"
-                f"     /\\ ({step['action']})"
-                f"{post_clause}\n"
-                f"     /\\ traceIdx' = {idx + 1}"
-            )
-
-        tla_lines = [
-            f"---- MODULE {mod_name} ----",
-            f"EXTENDS {module_name}",
-            "VARIABLE traceIdx",
-            "TraceInit == Init /\\ traceIdx = 0",
-            "TraceNext ==",
-            *step_clauses,
-            f"  \\/ /\\ traceIdx = {step_count} /\\ UNCHANGED <<vars, traceIdx>>",
-            "TraceSpec == TraceInit /\\ [][TraceNext]_<<vars, traceIdx>>",
-            f"TraceNotComplete == traceIdx < {step_count}",
-            "====",
-            "",
-        ]
-        const_lines = []
-        for key, val in constants.items():
-            if isinstance(val, bool):
-                rendered = "TRUE" if val else "FALSE"
-            else:
-                rendered = str(val)
-            const_lines.append(f"  {key} = {rendered}")
-        cfg_lines = [
-            "SPECIFICATION TraceSpec",
-            "CHECK_DEADLOCK FALSE",
-            *(["CONSTANTS", *const_lines] if const_lines else []),
-            "INVARIANTS",
-            "  TraceNotComplete",
-            "",
-        ]
-        tla_path = tmp_path / f"{mod_name}.tla"
-        cfg_path = tmp_path / f"{mod_name}.cfg"
-        tla_path.write_text("\n".join(tla_lines), encoding="utf-8")
-        cfg_path.write_text("\n".join(cfg_lines), encoding="utf-8")
-
-        res = subprocess.run(
-            [
-                java_bin,
-                "-XX:+UseParallelGC",
-                f"-Djava.io.tmpdir={tmp_path}",
-                f"-DTLA-Library={model_dir}",
-                "-cp",
-                str(jar),
-                "tlc2.TLC",
-                "-workers",
-                "1",
-                "-metadir",
-                str(tmp_path / "states"),
-                "-config",
-                str(cfg_path),
-                str(tla_path),
-            ],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        output = (res.stdout or "") + "\n" + (res.stderr or "")
-        if "Error: Invariant TraceNotComplete is violated" in output:
-            return True, output
-        if "Model checking completed. No error has been found." in output:
-            return False, output
-        raise RuntimeError(f"TLC trace validation error for {module_name}:\n{output[:2000]}")
 
 
 class FakeGcsBlob:
@@ -407,7 +297,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertTrue(accepted, f"Real StorageMessenger trace rejected by TLC:\n{output}")
 
-        # Negative trace 1: SendReply before SendQuestion must be rejected.
         mutated_reply_first = list(steps)
         mutated_reply_first[0], mutated_reply_first[1] = (
             mutated_reply_first[1],
@@ -421,7 +310,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertFalse(bad_reply, "Out-of-order SendReply before SendQuestion unexpectedly accepted")
 
-        # Negative trace 2: AckSteer before ApplySteer must be rejected.
         mutated_ack_early = list(steps)
         mutated_ack_early[5], mutated_ack_early[6] = (
             mutated_ack_early[6],
@@ -435,7 +323,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertFalse(bad_ack, "AckSteer before ApplySteer unexpectedly accepted")
 
-        # Negative trace 3: ApplySteer before PollSteer must be rejected.
         mutated_apply_early = list(steps)
         mutated_apply_early[4], mutated_apply_early[5] = (
             mutated_apply_early[5],
@@ -530,7 +417,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         self.assertFalse(bad_double_write, "UseSteerCAS=TRUE must reject duplicate SendSteer(1)")
 
     def test_crash_redelivery_ack_no_redelivery_and_question_cas_restart(self) -> None:
-        # Scenario A: Unacked steer stays pending and redelivers after restart; acked steer does not redeliver.
         client_ack = FakeGcsClient()
         bucket_ack = client_ack.bucket("ack-bucket")
         orch = StorageMessenger(
@@ -558,7 +444,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertEqual(stored_before_crash["status"], "pending")
 
-        # Crash before apply; restarted worker redelivers pending steer, applies it, then acks it.
         bucket_ack.events.append({"op": "worker_restart"})
         worker_b = StorageMessenger(
             bucket_name="ack-bucket",
@@ -571,14 +456,30 @@ class TestMailboxTraceConformance(unittest.TestCase):
         self.assertEqual([s.seq for s in polled_b], [1])
         bucket_ack.events.append({"op": "poll_steer", "seq": 1})
         bucket_ack.events.append({"op": "apply_steer", "seq": 1})
-        self.assertTrue(worker_b.ack_steer_instruction(1))
+
+        fail_first_ack = {"active": True}
+
+        def fail_ack_once(name: str, data: str, _igm: int | None) -> None:
+            if (
+                fail_first_ack["active"]
+                and name.endswith("0001_steer.json")
+                and json.loads(data).get("status") == "acknowledged"
+            ):
+                fail_first_ack["active"] = False
+                raise RuntimeError("transient ack upload error")
+
+        bucket_ack.before_upload = fail_ack_once
+        self.assertFalse(worker_b.ack_steer_instruction(1))
+        self.assertEqual(worker_b._pending_ack_steer_seqs, {1})
+        bucket_ack.before_upload = None
+        self.assertEqual(worker_b.check_steer_instructions(), [])
+        self.assertEqual(worker_b._pending_ack_steer_seqs, set())
 
         stored_after_ack = json.loads(
             bucket_ack.objects["swarms/ack-sess/tasks/task-0/inbox/0001_steer.json"]["data"]
         )
         self.assertEqual(stored_after_ack["status"], "acknowledged")
 
-        # Restart after ack must NOT redeliver steer 1.
         worker_c = StorageMessenger(
             bucket_name="ack-bucket",
             session_id="ack-sess",
@@ -605,7 +506,6 @@ class TestMailboxTraceConformance(unittest.TestCase):
         )
         self.assertFalse(early_ack_rejected, "EarlyAckBeforeApply=TRUE must reject read-only poll trace")
 
-        # Scenario B: Restart with failing outbox list_blobs advances via CAS retry to seq 2 without overwriting seq 1.
         client_q = FakeGcsClient()
         bucket_q = client_q.bucket("q-bucket")
         w1 = StorageMessenger(

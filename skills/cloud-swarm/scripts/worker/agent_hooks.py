@@ -185,16 +185,31 @@ def create_agent_hooks(
                 except Exception:
                     pass
 
+    def _release_seqs(seqs: List[int]) -> None:
+        if not messenger or not seqs:
+            return
+        if hasattr(messenger, "release_unapplied_steers"):
+            try:
+                messenger.release_unapplied_steers(seqs)
+                return
+            except Exception:
+                pass
+        seen = getattr(messenger, "_seen_steer_seqs", None)
+        if isinstance(seen, set):
+            for seq in seqs:
+                seen.discard(seq)
+
     @h.pre_tool_call_decide
     async def pre_tool_call_decide(tool_call: Any) -> Any:
-        steer_context = None
+        normal_instructions: List[str] = []
         applied_seqs: List[int] = []
+        steer_context: Optional[str] = None
         if messenger and hasattr(messenger, "check_steer_instructions"):
             try:
                 steer_envelopes = messenger.check_steer_instructions() or []
             except Exception:
                 steer_envelopes = []
-            applied_instructions: List[str] = []
+            parsed_steers: List[tuple[str, Optional[int]]] = []
             for item in steer_envelopes:
                 instruction = ""
                 if isinstance(item, str):
@@ -211,27 +226,42 @@ def create_agent_hooks(
 
                 raw_seq = item.get("seq") if isinstance(item, dict) else getattr(item, "seq", None)
                 seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
+                parsed_steers.append((instruction, seq))
 
-                trimmed = instruction.strip()
-                if trimmed.startswith("ABORT") or trimmed.startswith("CANCEL"):
-                    emit_milestone(task_index, "ABORT_REQUESTED", instruction)
-                    try:
-                        abort_result = t.HookResult(
-                            allow=False,
-                            error_message=f"Execution aborted by orchestrator: {instruction}",
-                        )
-                    except TypeError:
-                        abort_result = t.HookResult(allow=False)
-                    if seq is not None:
-                        _ack_seqs([seq])
-                    return abort_result
+            abort_items = [
+                (inst, seq)
+                for inst, seq in parsed_steers
+                if inst.strip().startswith("ABORT") or inst.strip().startswith("CANCEL")
+            ]
+            if abort_items:
+                first_abort_inst = abort_items[0][0]
+                for abort_inst, _ in abort_items:
+                    emit_milestone(task_index, "ABORT_REQUESTED", abort_inst)
+                try:
+                    abort_result = t.HookResult(
+                        allow=False,
+                        error_message=f"Execution aborted by orchestrator: {first_abort_inst}",
+                    )
+                except TypeError:
+                    abort_result = t.HookResult(allow=False)
+                non_abort_seqs = [
+                    seq
+                    for inst, seq in parsed_steers
+                    if seq is not None
+                    and not (inst.strip().startswith("ABORT") or inst.strip().startswith("CANCEL"))
+                ]
+                abort_seqs = [seq for _, seq in abort_items if seq is not None]
+                _release_seqs(non_abort_seqs)
+                if abort_seqs:
+                    _ack_seqs(abort_seqs)
+                return abort_result
 
-                emit_milestone(task_index, "STEER_APPLIED", instruction)
-                applied_instructions.append(instruction)
+            for inst, seq in parsed_steers:
+                normal_instructions.append(inst)
                 if seq is not None:
                     applied_seqs.append(seq)
-            if applied_instructions:
-                steer_context = "\n".join(applied_instructions)
+            if normal_instructions:
+                steer_context = "\n".join(normal_instructions)
 
         tool_name = getattr(tool_call, "name", "tool")
         tool_args = getattr(tool_call, "args", {})
@@ -247,13 +277,18 @@ def create_agent_hooks(
         emit_milestone(task_index, "TOOL_START", f"{tool_name}: {record.args_summary[:60]}")
         emit_tool_invocation(task_index, tool_name, tool_args, call_id=str(record.args_hash))
 
-        def _allow_with_context(ctx: str) -> Any:
+        def _allow_with_context(ctx: str, has_steers: bool) -> Any:
             try:
                 hook_res = t.HookResult(allow=True, custom_context=ctx)
             except TypeError:
+                if has_steers and applied_seqs:
+                    _release_seqs(applied_seqs)
                 return t.HookResult(allow=True)
-            if applied_seqs:
-                _ack_seqs(applied_seqs)
+            if has_steers:
+                for inst in normal_instructions:
+                    emit_milestone(task_index, "STEER_APPLIED", inst)
+                if applied_seqs:
+                    _ack_seqs(applied_seqs)
             return hook_res
 
         if is_stagnant:
@@ -263,10 +298,10 @@ def create_agent_hooks(
                 flush=True,
             )
             combined_context = f"{steer_context}\n\n{warning}" if steer_context else warning
-            return _allow_with_context(combined_context)
+            return _allow_with_context(combined_context, bool(steer_context))
 
         if steer_context:
-            return _allow_with_context(steer_context)
+            return _allow_with_context(steer_context, True)
 
         return t.HookResult(allow=True)
 

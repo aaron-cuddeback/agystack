@@ -1011,11 +1011,13 @@ def test_reconcile_rollback_on_manifest_commit_failure_and_base_exception(monkey
         _commit_files(repo, {"scripts/upstream_sync.py": "# fork sync\n"}, "chore(fork): add sync tool")
         orig_head = _git(repo, "rev-parse", "HEAD")
 
-        # 1. Fast-path manifest commit failure (agystack_sha == target, pstack_sha changed)
         hook_path = repo / ".git" / "hooks" / "pre-commit"
         hook_path.parent.mkdir(parents=True, exist_ok=True)
         hook_path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         hook_path.chmod(0o755)
+
+        untracked_note = repo / "untracked_notes.txt"
+        untracked_note.write_text("keep me safe\n", encoding="utf-8")
 
         with pytest.raises(upstream_sync.SyncError):
             upstream_sync.reconcile(
@@ -1025,10 +1027,10 @@ def test_reconcile_rollback_on_manifest_commit_failure_and_base_exception(monkey
                 pstack_sha="2222222222222222222222222222222222222222",
             )
         assert _git(repo, "rev-parse", "HEAD") == orig_head
-        assert _git(repo, "status", "--porcelain") == ""
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
         assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+        assert untracked_note.read_text(encoding="utf-8") == "keep me safe\n"
 
-        # 2. Temp-branch rebuild manifest commit failure via pre-commit hook
         with pytest.raises(upstream_sync.SyncError):
             upstream_sync.reconcile(
                 manifest_path=manifest_path,
@@ -1037,11 +1039,11 @@ def test_reconcile_rollback_on_manifest_commit_failure_and_base_exception(monkey
             )
         assert _git(repo, "symbolic-ref", "--short", "HEAD") == "main"
         assert _git(repo, "rev-parse", "HEAD") == orig_head
-        assert _git(repo, "status", "--porcelain") == ""
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
         assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
         assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+        assert untracked_note.read_text(encoding="utf-8") == "keep me safe\n"
 
-        # 3. BaseException (KeyboardInterrupt) during rebuild manifest commit
         hook_path.unlink()
         real_run_git = upstream_sync._run_git
 
@@ -1060,11 +1062,29 @@ def test_reconcile_rollback_on_manifest_commit_failure_and_base_exception(monkey
                 )
         assert _git(repo, "symbolic-ref", "--short", "HEAD") == "main"
         assert _git(repo, "rev-parse", "HEAD") == orig_head
-        assert _git(repo, "status", "--porcelain") == ""
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
         assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
         assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
 
-        # 4. Subsequent clean reconcile succeeds idempotently after rollback
+        _git(repo, "checkout", "--detach", orig_head)
+        hook_path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook_path.chmod(0o755)
+        with pytest.raises(upstream_sync.SyncError):
+            upstream_sync.reconcile(
+                manifest_path=manifest_path,
+                repo_root=repo,
+                agystack_ref="upstream-main",
+            )
+        assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+        assert _git(repo, "rev-parse", "HEAD") == orig_head
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+        assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
+        assert untracked_note.read_text(encoding="utf-8") == "keep me safe\n"
+
+        hook_path.unlink()
+        _git(repo, "checkout", "main")
+        untracked_note.unlink()
+
         res = upstream_sync.reconcile(
             manifest_path=manifest_path,
             repo_root=repo,
@@ -1074,4 +1094,68 @@ def test_reconcile_rollback_on_manifest_commit_failure_and_base_exception(monkey
         assert _git(repo, "status", "--porcelain") == ""
         assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
         assert json.loads(manifest_path.read_text(encoding="utf-8"))["agystack_sha"] == up_sha
+
+        outside_manifest = Path(tmp) / "outside-manifest.json"
+        outside_manifest.write_text(orig_manifest_text, encoding="utf-8")
+        with pytest.raises(upstream_sync.SyncError, match="inside repository root"):
+            upstream_sync.reconcile(
+                manifest_path=outside_manifest,
+                repo_root=repo,
+                agystack_ref="upstream-main",
+            )
+
+
+def test_reconcile_untracked_manifest_fast_path_post_commit_rollback(monkeypatch):
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _init_repo(repo)
+        base_sha = _commit_files(repo, {"README.md": "base\n"}, "chore: base")
+        orig_head = _git(repo, "rev-parse", "HEAD")
+        manifest_path = repo / ".agystack-sync" / "manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        orig_manifest_text = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "agystack_sha": base_sha,
+                    "pstack_sha": "1111111111111111111111111111111111111111",
+                    "ported_pstack_commits": [],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+        unrelated_untracked = repo / "local_scratch.txt"
+        unrelated_untracked.write_text("preserve\n", encoding="utf-8")
+
+        real_run_git = upstream_sync._run_git
+
+        def interrupt_after_commit(r: Path, args, **kwargs):
+            proc = real_run_git(r, args, **kwargs)
+            if args and args[0] == "commit":
+                raise KeyboardInterrupt("post-commit interrupt")
+            return proc
+
+        with monkeypatch.context() as mp:
+            mp.setattr(upstream_sync, "_run_git", interrupt_after_commit)
+            with pytest.raises(KeyboardInterrupt):
+                upstream_sync.reconcile(
+                    manifest_path=manifest_path,
+                    repo_root=repo,
+                    agystack_ref=base_sha,
+                    pstack_sha="2222222222222222222222222222222222222222",
+                )
+
+        assert _git(repo, "rev-parse", "HEAD") == orig_head
+        assert _git(repo, "diff", "--cached", "--quiet") == ""
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+        assert unrelated_untracked.read_text(encoding="utf-8") == "preserve\n"
+        proc_tracked = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "--error-unmatch", ".agystack-sync/manifest.json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_tracked.returncode != 0
 

@@ -520,6 +520,180 @@ class TestStorageMessenger(unittest.TestCase):
         self.assertEqual(reply, "Mock reply")
         mock_client.bucket.assert_called_with("gcp-bucket")
 
+    def test_max_seq_in_dir_direct_children_only_and_cas_never_stripped(self):
+        class FakeBlob:
+            def __init__(self, name: str):
+                self.name = name
+
+        client = MagicMock()
+        bucket = MagicMock()
+        client.bucket.return_value = bucket
+        worker = StorageMessenger(
+            bucket_name="bkt",
+            session_id="sess",
+            task_index=0,
+            is_worker=True,
+            storage_client=client,
+        )
+        prefix = f"{worker._session_prefix()}/tasks/task-0/outbox/"
+        bucket.list_blobs.return_value = [
+            FakeBlob(f"{prefix}0002_question.json"),
+            FakeBlob(f"{prefix}nested/0099_question.json"),
+            FakeBlob(f"{prefix}0088_question.json.bak"),
+            FakeBlob(f"{prefix}notes_0077_question.json"),
+            FakeBlob("other/tasks/task-0/outbox/0066_question.json"),
+        ]
+        self.assertEqual(worker._max_seq_in_dir(0, "outbox", "_question.json"), 2)
+
+        with self.assertRaises(ValueError):
+            worker.send_question("bad retries", max_retries=-1)
+        with self.assertRaises(ValueError):
+            worker.send_steer(0, "bad retries", max_retries=-1)
+
+        strict_blob = MagicMock()
+
+        def upload_no_cas(data: str, content_type: str = "application/json") -> None:
+            raise AssertionError("CAS must not be stripped")
+
+        strict_blob.upload_from_string = upload_no_cas
+        bucket.blob.return_value = strict_blob
+        bucket.list_blobs.return_value = []
+        with self.assertRaises(TypeError):
+            worker.send_question("requires cas")
+        with self.assertRaises(TypeError):
+            worker.send_steer(0, "requires cas")
+
+    def test_ack_retries_exists_and_download_and_pending_ack_recovers_on_poll(self):
+        import io
+        import urllib.error
+        from storage_messenger import PreconditionFailed, _GcsRestBlob
+
+        rest_blob = _GcsRestBlob("bkt", "swarms/s/tasks/task-0/inbox/0001_steer.json", "tok")
+
+        def raise_404(*_args, **_kwargs):
+            raise urllib.error.HTTPError("https://example.test", 404, "Not Found", {}, io.BytesIO(b""))
+
+        with patch("urllib.request.urlopen", side_effect=raise_404):
+            self.assertFalse(rest_blob.exists())
+
+        def raise_500(*_args, **_kwargs):
+            raise urllib.error.HTTPError("https://example.test", 500, "Server Error", {}, io.BytesIO(b""))
+
+        with patch("urllib.request.urlopen", side_effect=raise_500):
+            with self.assertRaises(urllib.error.HTTPError):
+                rest_blob.exists()
+
+        orch = StorageMessenger(
+            bucket_name=self.bucket_name,
+            session_id=self.session_id,
+            task_index=2,
+            is_worker=False,
+            local_dir=self.storage_root,
+        )
+        orch.send_steer(task_index=2, instruction="Check edge case")
+        worker = StorageMessenger(
+            bucket_name=self.bucket_name,
+            session_id=self.session_id,
+            task_index=2,
+            is_worker=True,
+            local_dir=self.storage_root,
+        )
+        steers = worker.check_steer_instructions()
+        self.assertEqual([s.seq for s in steers], [1])
+
+        real_blob = worker.bucket.blob(worker._inbox_steer_path(2, 1))
+        attempts = {"exists": 0, "download": 0}
+        orig_exists = real_blob.exists
+        orig_download = real_blob.download_as_text
+
+        def flaky_exists() -> bool:
+            attempts["exists"] += 1
+            if attempts["exists"] == 1:
+                raise TimeoutError("transient exists timeout")
+            return orig_exists()
+
+        def flaky_download() -> str:
+            attempts["download"] += 1
+            if attempts["download"] == 1:
+                raise TimeoutError("transient download timeout")
+            return orig_download()
+
+        real_blob.exists = flaky_exists
+        real_blob.download_as_text = flaky_download
+        with patch.object(worker.bucket, "blob", return_value=real_blob):
+            self.assertTrue(worker.ack_steer_instruction(1))
+        self.assertEqual(attempts, {"exists": 3, "download": 2})
+
+        orch.send_steer(task_index=2, instruction="Retry ack on poll")
+        steers_2 = worker.check_steer_instructions()
+        self.assertEqual([s.seq for s in steers_2], [2])
+
+        with patch.object(worker.bucket, "blob") as mock_blob_fn:
+            failing_blob = MagicMock()
+            failing_blob.exists.side_effect = TimeoutError("persistent read outage")
+            mock_blob_fn.return_value = failing_blob
+            self.assertFalse(worker.ack_steer_instruction(2))
+        self.assertEqual(worker._pending_ack_steer_seqs, {2})
+
+        self.assertEqual(worker.check_steer_instructions(), [])
+        self.assertEqual(worker._pending_ack_steer_seqs, set())
+        steer2_disk = json.loads(
+            worker.bucket.blob(worker._inbox_steer_path(2, 2)).download_as_text()
+        )
+        self.assertEqual(steer2_disk["status"], "acknowledged")
+
+        orch.send_steer(task_index=2, instruction="Release unapplied")
+        steers_3 = worker.check_steer_instructions()
+        self.assertEqual([s.seq for s in steers_3], [3])
+        worker.release_unapplied_steers([3])
+        self.assertEqual([s.seq for s in worker.check_steer_instructions()], [3])
+
+    def test_send_question_no_quadratic_list_blobs_retry_amplification(self):
+        from storage_messenger import PreconditionFailed
+
+        objects = {
+            "swarms/amp-sess/tasks/task-0/outbox/0001_question.json": json.dumps(
+                {"seq": 1, "status": "pending", "payload": {"question": "existing"}}
+            )
+        }
+        list_calls = {"count": 0}
+
+        class AmpBlob:
+            def __init__(self, name: str):
+                self.name = name
+
+            def upload_from_string(
+                self,
+                data: str,
+                content_type: str = "application/json",
+                if_generation_match=None,
+            ) -> None:
+                if if_generation_match == 0 and self.name in objects:
+                    raise PreconditionFailed("412 exists")
+                objects[self.name] = data
+
+        class AmpBucket:
+            def blob(self, name: str) -> AmpBlob:
+                return AmpBlob(name)
+
+            def list_blobs(self, prefix: str = ""):
+                list_calls["count"] += 1
+                raise TimeoutError("persistent list timeout")
+
+        client = MagicMock()
+        client.bucket.return_value = AmpBucket()
+        worker = StorageMessenger(
+            bucket_name="amp-bkt",
+            session_id="amp-sess",
+            task_index=0,
+            is_worker=True,
+            storage_client=client,
+        )
+        list_calls["count"] = 0
+        q2 = worker.send_question("Second question", max_retries=2, retry_delay=0.001)
+        self.assertEqual(q2.seq, 2)
+        self.assertEqual(list_calls["count"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
