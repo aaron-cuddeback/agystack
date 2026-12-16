@@ -633,7 +633,7 @@ class StorageMessenger:
     def list_pending_questions(self) -> List[MailboxEnvelope]:
         prefix = f"{self._session_prefix()}/tasks/"
         try:
-            blobs = retry_gcs_operation(lambda: self.bucket.list_blobs(prefix=prefix))
+            blobs = retry_gcs_operation(lambda: list(self.bucket.list_blobs(prefix=prefix)))
         except Exception:
             return []
 

@@ -961,6 +961,40 @@ class TestStorageMessenger(unittest.TestCase):
         self.assertEqual([q.seq for q in pending_rest], [1])
         self.assertEqual(http_calls["count"], 3)
 
+        iter_calls = {"count": 0}
+
+        def flaky_lazy_list_blobs(*_args, **_kwargs):
+            iter_calls["count"] += 1
+            call_num = iter_calls["count"]
+
+            def _gen():
+                if call_num == 1:
+                    raise TimeoutError("transient lazy pagination timeout")
+                yield real_q_blob
+
+            return _gen()
+
+        real_q_blob.download_as_text = orig_q_download
+        real_reply_blob.exists = orig_reply_exists
+        with (
+            patch.object(orch.bucket, "list_blobs", side_effect=flaky_lazy_list_blobs),
+            patch.object(orch.bucket, "blob", return_value=real_reply_blob),
+        ):
+            pending_lazy = orch.list_pending_questions()
+
+        self.assertEqual([q.seq for q in pending_lazy], [1])
+        self.assertEqual(iter_calls["count"], 2)
+
+        def always_failing_lazy_list_blobs(*_args, **_kwargs):
+            def _gen():
+                raise TimeoutError("persistent pagination timeout")
+                yield real_q_blob  # pragma: no cover
+
+            return _gen()
+
+        with patch.object(orch.bucket, "list_blobs", side_effect=always_failing_lazy_list_blobs):
+            self.assertEqual(orch.list_pending_questions(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

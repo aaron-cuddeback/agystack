@@ -646,6 +646,28 @@ def test_tla_jar_fail_closed_without_cache_fallback(tmp_path: Path) -> None:
         assert res_sym_cache.returncode == 1
         assert "symlink" in res_sym_cache.stderr
 
+    fallback_cache = tmp_path / "fallback-cache"
+    (fallback_cache / "h2f-tla").mkdir(parents=True, exist_ok=True)
+    (fallback_cache / "h2f-tla" / "tla2tools-1.7.4.jar").write_bytes(b"stale-jar")
+    valid_agy_jar = fallback_cache / "agystack-tla" / "tla2tools-1.7.4.jar"
+    valid_sha = _write_fake_jar(valid_agy_jar)
+    old_xdg = os.environ.get("XDG_CACHE_HOME")
+    old_jar = os.environ.pop("TLA2TOOLS_JAR", None)
+    old_legacy = os.environ.pop("TLA2TOOLS", None)
+    os.environ["XDG_CACHE_HOME"] = str(fallback_cache)
+    try:
+        resolved = STATECHARTS_MOD._resolve_shared_tla_jar(expected_sha256=valid_sha)
+        assert resolved == valid_agy_jar.resolve()
+    finally:
+        if old_xdg is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = old_xdg
+        if old_jar is not None:
+            os.environ["TLA2TOOLS_JAR"] = old_jar
+        if old_legacy is not None:
+            os.environ["TLA2TOOLS"] = old_legacy
+
 
 def test_statechart_bin_symlinks_windows_cmd_and_multi_model_collection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -79,16 +79,21 @@ def resolve_tla_jar(*, expected_sha256: str | None = None) -> Path:
         return resolved
 
     cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    cache_errors: list[str] = []
     for rel in ("h2f-tla/tla2tools-1.7.4.jar", "agystack-tla/tla2tools-1.7.4.jar"):
         cand = cache_base / rel
         if _has_symlink_component(cache_base, rel):
-            raise RuntimeError(f"Cached tla2tools jar must not be or traverse a symlink: {cand}")
+            cache_errors.append(f"Cached tla2tools jar must not be or traverse a symlink: {cand}")
+            continue
         if cand.is_file():
             resolved = cand.resolve(strict=True)
             digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
             if digest != expected:
-                raise RuntimeError(f"Cached tla2tools jar SHA-256 mismatch for {cand}: {digest}")
+                cache_errors.append(f"Cached tla2tools jar SHA-256 mismatch for {cand}: {digest}")
+                continue
             return resolved
+    if cache_errors:
+        raise RuntimeError("; ".join(cache_errors))
     raise RuntimeError(
         "tla2tools-1.7.4.jar matching expected SHA-256 not found; "
         "run sh formal/lib/tlc.sh --ensure-jar"
