@@ -301,9 +301,10 @@ def test_policy_flags_default_windows_and_ci_disable_worker(
 
     assert not tlc_worker_client.is_worker_enabled(env={}, platform="linux")
     assert tlc_worker_client.is_worker_enabled(env={"AGYSTACK_TLC_WORKER": "1"}, platform="linux")
-    assert not tlc_worker_client.is_worker_enabled(
-        env={"AGYSTACK_TLC_WORKER": "1"}, platform="win32"
-    )
+    for unsupported_plat in ("win32", "darwin"):
+        assert not tlc_worker_client.is_worker_enabled(
+            env={"AGYSTACK_TLC_WORKER": "1"}, platform=unsupported_plat
+        )
     for ci_val in ("true", "TRUE", "1", "yes"):
         assert not tlc_worker_client.is_worker_enabled(
             env={"AGYSTACK_TLC_WORKER": "1", "CI": ci_val}, platform="linux"
@@ -326,21 +327,22 @@ def test_policy_flags_default_windows_and_ci_disable_worker(
         assert cold_via_client.exit_code == 0
 
     sock_path = tmp_path / "should-not-exist.sock"
-    win_res = tlc_worker_client.run_tlc(
-        jar_path=stub_tla_jar,
-        cwd=tmp_path,
-        tmpdir=tmp_path,
-        tlc_args=["-workers", "1", "Spec.tla"],
-        socket_path=sock_path,
-        auto_start=True,
-        platform="win32",
-        env={"AGYSTACK_TLC_WORKER": "1"},
-    )
-    assert not win_res.used_worker
-    assert win_res.worker_pid is None
-    assert win_res.exit_code == 0
-    assert "No error has been found" in win_res.output
-    assert not sock_path.exists()
+    for unsupported_plat in ("win32", "darwin"):
+        res = tlc_worker_client.run_tlc(
+            jar_path=stub_tla_jar,
+            cwd=tmp_path,
+            tmpdir=tmp_path,
+            tlc_args=["-workers", "1", "Spec.tla"],
+            socket_path=sock_path,
+            auto_start=True,
+            platform=unsupported_plat,
+            env={"AGYSTACK_TLC_WORKER": "1"},
+        )
+        assert not res.used_worker
+        assert res.worker_pid is None
+        assert res.exit_code == 0
+        assert "No error has been found" in res.output
+        assert not sock_path.exists()
 
     ci_res = tlc_worker_client.run_tlc(
         jar_path=stub_tla_jar,
@@ -634,6 +636,7 @@ def test_stop_worker_respects_exclusive_lock_and_preserves_lock_file(tmp_path: P
 def test_stale_non_worker_pid_is_not_killed(
     tmp_path: Path,
     stub_tla_jar: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cache_dir = tmp_path / "runner-cache"
     clean_env = {k: v for k, v in os.environ.items() if k != "CI"}
@@ -641,19 +644,34 @@ def test_stale_non_worker_pid_is_not_killed(
     sock_path = sock_dir / "tlc.sock"
     ready_path = Path(f"{sock_path}.ready")
     pid_file = sock_dir / "worker.pid"
+    other_sock = sock_dir / "other.sock"
     decoy = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"],
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    other_worker_decoy = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin.read()",
+            "FormalBatchRunner",
+            str(other_sock),
+        ],
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
-        ready_path.write_text(f"{decoy.pid}\n", encoding="utf-8")
-        pid_file.write_text(f"{decoy.pid}\n", encoding="utf-8")
-        tlc_worker_client.stop_worker(sock_path, pid_file=pid_file, timeout=1.0)
-        assert decoy.poll() is None
+        for proc in (decoy, other_worker_decoy):
+            ready_path.write_text(f"{proc.pid}\n", encoding="utf-8")
+            pid_file.write_text(f"{proc.pid}\n", encoding="utf-8")
+            tlc_worker_client.stop_worker(sock_path, pid_file=pid_file, timeout=1.0)
+            assert proc.poll() is None
 
         ready_path.write_text(f"{decoy.pid}\n", encoding="utf-8")
-        pid_file.write_text(f"{decoy.pid}\n", encoding="utf-8")
+        pid_file.write_text(f"{other_worker_decoy.pid}\n", encoding="utf-8")
         worker_pid = tlc_worker_client.start_worker(
             sock_path,
             stub_tla_jar,
@@ -662,12 +680,33 @@ def test_stale_non_worker_pid_is_not_killed(
             cache_dir=cache_dir,
             env=clean_env,
         )
-        assert worker_pid != decoy.pid
+        assert worker_pid not in {decoy.pid, other_worker_decoy.pid}
         assert decoy.poll() is None
+        assert other_worker_decoy.poll() is None
+        tlc_worker_client.stop_worker(sock_path, pid_file=pid_file)
+
+        monkeypatch.chdir(sock_dir)
+        rel_pid = tlc_worker_client.start_worker(
+            Path("tlc.sock"),
+            stub_tla_jar,
+            pid_file=pid_file,
+            parent_pid=os.getpid(),
+            cache_dir=cache_dir,
+            env=clean_env,
+        )
+        assert tlc_worker_client._is_worker_process(rel_pid, sock_path)
+        tlc_worker_client.stop_worker(sock_path, pid_file=pid_file)
+        assert not tlc_worker_client._pid_alive(rel_pid)
     finally:
         tlc_worker_client.stop_worker(sock_path, pid_file=pid_file)
-        decoy.terminate()
-        decoy.wait(timeout=5.0)
+        for proc in (decoy, other_worker_decoy):
+            if proc.stdin is not None:
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                proc.wait(timeout=5.0)
         if created_dir and sock_dir.exists():
             for child in sock_dir.iterdir():
                 child.unlink(missing_ok=True)
@@ -913,9 +952,35 @@ def test_start_worker_stops_busy_worker_and_java_cleanup_preserves_replacement_s
         assert sock2.read_text(encoding="utf-8") == "replacement-socket\n"
         assert ready2.is_file()
         assert ready2.read_text(encoding="utf-8") == "99999999\n"
+
+        sock3 = sock_dir / "tlc3.sock"
+        ready3 = Path(f"{sock3}.ready")
+        lock3 = Path(f"{sock3}.lock")
+        pid_d = tlc_worker_client.start_worker(
+            sock3,
+            stub_tla_jar,
+            parent_pid=os.getpid(),
+            cache_dir=cache_dir,
+            env=clean_env,
+        )
+        held_lock = tlc_worker_client._acquire_file_lock(lock3)
+        try:
+            os.kill(pid_d, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                tlc_worker_client._reap_active_procs()
+                if not tlc_worker_client._pid_alive(pid_d):
+                    break
+                time.sleep(0.05)
+            assert not tlc_worker_client._pid_alive(pid_d)
+            assert sock3.exists()
+            assert ready3.exists()
+        finally:
+            tlc_worker_client._release_file_lock(held_lock)
     finally:
         tlc_worker_client.stop_worker(sock_path, pid_file=pid_file)
         tlc_worker_client.stop_worker(sock2)
+        tlc_worker_client.stop_worker(sock_dir / "tlc3.sock")
         if created_dir and sock_dir.exists():
             for child in sock_dir.iterdir():
                 child.unlink(missing_ok=True)

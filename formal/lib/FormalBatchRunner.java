@@ -13,6 +13,9 @@ import java.net.URLClassLoader;
 import java.net.UnixDomainSocketAddress;
 import java.nio.channels.Channels;
 import java.nio.channels.ClosedChannelException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
@@ -21,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.Permission;
@@ -469,6 +473,7 @@ public final class FormalBatchRunner {
 
         final Path sockPath = Path.of(sockStr);
         final Path readyPath = Path.of(sockStr + ".ready");
+        final Path lockPath = Path.of(sockStr + ".lock");
         Files.deleteIfExists(readyPath);
         Files.deleteIfExists(sockPath);
 
@@ -485,23 +490,44 @@ public final class FormalBatchRunner {
         final Runnable cleanupSocketFiles = () -> {
             synchronized (cleanupLock) {
                 if (pathsUnlinked.compareAndSet(false, true)) {
-                    boolean ownsReady = readyMarkerMatchesPid(readyPath, selfPid);
-                    boolean readyAbsent = !Files.exists(readyPath, LinkOption.NOFOLLOW_LINKS);
-                    Object curSockKey = readFileKey(sockPath);
-                    boolean ownsSock = sockFileKey != null
-                        ? sockFileKey.equals(curSockKey)
-                        : ownsReady;
-                    if (ownsReady) {
+                    try (FileChannel lockChannel = FileChannel.open(
+                        lockPath,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.WRITE
+                    )) {
+                        FileLock fileLock = null;
                         try {
-                            Files.deleteIfExists(readyPath);
-                        } catch (IOException ignored) {
+                            fileLock = lockChannel.tryLock();
+                        } catch (OverlappingFileLockException ignored) {
                         }
-                    }
-                    if (ownsSock && (ownsReady || readyAbsent)) {
-                        try {
-                            Files.deleteIfExists(sockPath);
-                        } catch (IOException ignored) {
+                        if (fileLock != null) {
+                            try {
+                                boolean ownsReady = readyMarkerMatchesPid(readyPath, selfPid);
+                                boolean readyAbsent = !Files.exists(readyPath, LinkOption.NOFOLLOW_LINKS);
+                                Object curSockKey = readFileKey(sockPath);
+                                boolean ownsSock = sockFileKey != null
+                                    ? sockFileKey.equals(curSockKey)
+                                    : ownsReady;
+                                if (ownsReady) {
+                                    try {
+                                        Files.deleteIfExists(readyPath);
+                                    } catch (IOException ignored) {
+                                    }
+                                }
+                                if (ownsSock && (ownsReady || readyAbsent)) {
+                                    try {
+                                        Files.deleteIfExists(sockPath);
+                                    } catch (IOException ignored) {
+                                    }
+                                }
+                            } finally {
+                                try {
+                                    fileLock.release();
+                                } catch (IOException ignored) {
+                                }
+                            }
                         }
+                    } catch (IOException ignored) {
                     }
                     try {
                         server.close();

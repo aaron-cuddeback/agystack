@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -104,7 +105,7 @@ def is_worker_supported(
     env: Mapping[str, str] | None = None,
 ) -> bool:
     plat = sys.platform if platform is None else platform
-    if plat == "win32" or not hasattr(socket, "AF_UNIX"):
+    if not plat.startswith("linux") or not hasattr(socket, "AF_UNIX"):
         return False
     if is_ci_env(env):
         return False
@@ -681,41 +682,70 @@ def _signal_pid(pid: int, sig: int) -> None:
         pass
 
 
-def _acquire_file_lock(lock_path: Path) -> BinaryIO:
-    handle = open(lock_path, "a+b")
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+
+
+class _FileLockHandle:
+    def __init__(self, handle: BinaryIO, thread_lock: threading.Lock) -> None:
+        self.handle = handle
+        self.thread_lock = thread_lock
+
+
+def _get_thread_lock(lock_path: Path) -> threading.Lock:
+    key = lock_path.parent.resolve(strict=False) / lock_path.name
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _acquire_file_lock(lock_path: Path) -> _FileLockHandle:
+    thread_lock = _get_thread_lock(lock_path)
+    thread_lock.acquire()
     try:
-        if sys.platform == "win32":
-            import msvcrt
+        handle = open(lock_path, "a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
 
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
+                handle.seek(0, os.SEEK_END)
+                if handle.tell() == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                fcntl.lockf(handle.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            handle.close()
+            raise
+        return _FileLockHandle(handle, thread_lock)
     except Exception:
-        handle.close()
+        thread_lock.release()
         raise
-    return handle
 
 
-def _release_file_lock(handle: BinaryIO) -> None:
+def _release_file_lock(lock: _FileLockHandle) -> None:
     try:
-        if sys.platform == "win32":
-            import msvcrt
+        try:
+            if sys.platform == "win32":
+                import msvcrt
 
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
+                lock.handle.seek(0)
+                msvcrt.locking(lock.handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.lockf(lock.handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock.handle.close()
     finally:
-        handle.close()
+        lock.thread_lock.release()
 
 
 _ACTIVE_PROCS: list[subprocess.Popen[bytes]] = []
@@ -816,11 +846,20 @@ def start_worker(
     env: Mapping[str, str] | None = None,
 ) -> int:
     _reap_active_procs()
-    if sys.platform == "win32" or not is_worker_supported(platform=platform, env=env):
+    if not sys.platform.startswith("linux") or not is_worker_supported(platform=platform, env=env):
         raise WorkerUnavailableError("warm TLC worker disabled on this platform or CI environment")
-    _check_socket_path(socket_path)
-    if not socket_path.parent.is_dir() or socket_path.parent.is_symlink():
+    if socket_path.parent.is_symlink() or not socket_path.parent.is_dir():
         raise WorkerUnavailableError(f"invalid socket parent directory: {socket_path.parent}")
+    try:
+        resolved_parent = socket_path.parent.resolve(strict=True)
+    except OSError as exc:
+        raise WorkerUnavailableError(
+            f"invalid socket parent directory: {socket_path.parent}"
+        ) from exc
+    if not resolved_parent.is_dir():
+        raise WorkerUnavailableError(f"invalid socket parent directory: {socket_path.parent}")
+    socket_path = resolved_parent / socket_path.name
+    _check_socket_path(socket_path)
     if not jar_path.is_file():
         raise WorkerUnavailableError(f"tla2tools jar does not exist: {jar_path}")
 
@@ -1046,7 +1085,7 @@ def run_tlc_via_worker(
     platform: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> TlcRunResult:
-    if sys.platform == "win32" or not is_worker_supported(platform=platform, env=env):
+    if not sys.platform.startswith("linux") or not is_worker_supported(platform=platform, env=env):
         raise WorkerUnavailableError("warm TLC worker disabled on this platform or CI environment")
 
     if not auto_start:
@@ -1263,7 +1302,7 @@ class TlcWorkerClient:
         self.env = env
         self._owned_dir: Path | None = None
         if socket_path is None:
-            if sys.platform != "win32" and is_worker_supported(platform=platform, env=env):
+            if sys.platform.startswith("linux") and is_worker_supported(platform=platform, env=env):
                 self._owned_dir = _create_short_socket_dir(env=env)
                 self.socket_path: Path | None = self._owned_dir / "tlc.sock"
                 self.pid_file: Path | None = self._owned_dir / "worker.pid"
