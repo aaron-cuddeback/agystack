@@ -20,10 +20,17 @@ import setup_runtime
 from check_upstream_purity import (
     ANTIGRAVITY_TOOL_ALLOWLIST,
     CheckStatus,
+    _GitBatchObjectReader,
+    _git_show_bytes,
+    _iter_layer2_markdown_docs,
+    _iter_markdown_docs,
     check_antigravity_tool_allowlist,
+    check_cursor_leakage,
     check_fork_pollution,
     check_model_and_overlay_purity,
+    check_pstack_base_parity,
     main,
+    run_purity_checks,
 )
 
 
@@ -1180,4 +1187,222 @@ def test_fail_on_skip_rejects_unresolvable_base_ref_and_shallow_while_head_passe
     shallow_fail = _run_purity("--repo", str(shallow), "--fail-on-skip", "--json")
     assert shallow_fail.returncode == 1
     assert json.loads(shallow_fail.stdout)["ok"] is False
+
+
+def test_git_batch_object_reader_missing_blobs_trees_spaces_and_crlf_bytes(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "batch-reader"
+    _init_repo(repo)
+    _git(repo, "config", "core.autocrlf", "false")
+
+    fixtures: dict[str, bytes] = {
+        "crlf.md": b"line1\r\nline2\r\n",
+        "empty.md": b"",
+        "skills/spaced dir/doc.md": b"spaced\r\ncontent\n",
+        "binary.bin": b"\x00\r\n\xff\n",
+    }
+    for rel, raw in fixtures.items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    _git(repo, "add", *fixtures.keys())
+    _git(repo, "commit", "-m", "test: commit crlf, empty, spaced, and binary blobs")
+
+    with _GitBatchObjectReader(repo) as reader:
+        for rel, expected in fixtures.items():
+            actual = reader.read_blob("HEAD", rel)
+            assert actual == expected
+            assert actual == _git_show_bytes(repo, "HEAD", rel)
+
+        assert reader.read_blob("HEAD", "does/not/exist.md") is None
+        assert reader.read_blob("HEAD", "skills/missing dir/file.md") is None
+        assert reader.read_blob("nonexistent-ref", "crlf.md") is None
+        assert (
+            reader.read_blob("0000000000000000000000000000000000000000", "crlf.md")
+            is None
+        )
+        assert reader.read_blob("HEAD", "skills") is None
+        assert reader.read_blob("HEAD", "crlf.md") == fixtures["crlf.md"]
+
+    assert reader._proc is None
+    with pytest.raises(RuntimeError, match="closed"):
+        reader.read_blob("HEAD", "crlf.md")
+
+    non_git = tmp_path / "not-a-git-repo"
+    non_git.mkdir()
+    with _GitBatchObjectReader(non_git) as non_git_reader:
+        assert non_git_reader.read_blob("HEAD", "crlf.md") is None
+        assert non_git_reader.read_blob("HEAD", "empty.md") is None
+
+
+def test_batched_fork_pollution_multi_commit_history_missing_blobs_renames_and_target_ref(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    manifest = json.loads(
+        (repo / ".agystack-sync" / "manifest.json").read_text(encoding="utf-8")
+    )
+    ported_sha = manifest["ported_pstack_commits"][0]["sha"]
+    poteto_rel = "skills/poteto-mode/SKILL.md"
+    new_guide_rel = "skills/poteto-mode/playbooks/new-guide.md"
+    unapproved_rel = "skills/poteto-mode/playbooks/unapproved.md"
+
+    approved_v1 = (repo / poteto_rel).read_text(encoding="utf-8") + "\napproved v1\n"
+    c1 = _commit_files(
+        repo,
+        {
+            poteto_rel: approved_v1,
+            new_guide_rel: "# New guide\nPorted from pstack.\n",
+        },
+        f"feat(poteto-mode): port batch 1\n\nUpstream-Pstack-Commit: {ported_sha}\n",
+    )
+    c2 = _commit_files(
+        repo,
+        {
+            poteto_rel: approved_v1 + "unapproved edit\n",
+            unapproved_rel: "# Unapproved v1\n",
+        },
+        "docs(poteto-mode): unapproved edit 1",
+    )
+    c3 = _commit_files(
+        repo,
+        {unapproved_rel: "# Unapproved v2\n"},
+        "docs(poteto-mode): unapproved edit 2",
+    )
+
+    (repo / poteto_rel).write_text(approved_v1, encoding="utf-8")
+    _git(repo, "add", poteto_rel)
+    _git(repo, "rm", unapproved_rel)
+    _git(repo, "commit", "-m", "revert: restore approved poteto-mode and drop unapproved file")
+    c4 = _git(repo, "rev-parse", "HEAD")
+
+    (repo / poteto_rel).write_text(approved_v1 + "approved v2\n", encoding="utf-8")
+    _git(repo, "add", poteto_rel)
+    _git(repo, "rm", new_guide_rel)
+    _git(
+        repo,
+        "commit",
+        "-m",
+        f"feat(poteto-mode): port batch 2\n\nUpstream-Pstack-Commit: {ported_sha}\n",
+    )
+    c5 = _git(repo, "rev-parse", "HEAD")
+
+    assert check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c1).status == CheckStatus.PASS
+
+    c2_res = check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c2)
+    assert c2_res.status == CheckStatus.FAIL
+    c2_text = "\n".join(c2_res.violations)
+    assert f"{poteto_rel}: modified in commit(s) {c2[:12]}" in c2_text
+    assert f"{unapproved_rel}: modified in commit(s) {c2[:12]}" in c2_text
+
+    c3_res = check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c3)
+    assert c3_res.status == CheckStatus.FAIL
+    c3_text = "\n".join(c3_res.violations)
+    assert f"{unapproved_rel}: modified in commit(s) {c2[:12]}, {c3[:12]}" in c3_text
+
+    assert check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c4).status == CheckStatus.PASS
+    assert check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c5).status == CheckStatus.PASS
+
+    _git(repo, "mv", "skills/statechart/SKILL.md", "skills/statechart/RENAMED.md")
+    _git(repo, "commit", "-m", "refactor: unapproved rename")
+    c6 = _git(repo, "rev-parse", "HEAD")
+
+    c6_res = check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c6)
+    assert c6_res.status == CheckStatus.FAIL
+    c6_text = "\n".join(c6_res.violations)
+    assert f"skills/statechart/RENAMED.md: modified in commit(s) {c6[:12]}" in c6_text
+
+    (repo / poteto_rel).write_text("dirty working tree\n", encoding="utf-8")
+    assert check_fork_pollution(repo_root=repo, manifest=manifest).status == CheckStatus.FAIL
+    assert check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c5).status == CheckStatus.PASS
+
+
+def test_pstack_base_parity_and_markdown_scanners_preserve_crlf_under_target_ref(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    _git(repo, "config", "core.autocrlf", "false")
+
+    principle_rel = "skills/principle-prove-it-works/SKILL.md"
+    crlf_principle = (
+        b"---\r\n"
+        b"name: principle-prove-it-works\r\n"
+        b"description: test crlf\r\n"
+        b"---\r\n"
+        b"Principle CRLF body\r\n"
+    )
+    lf_principle = crlf_principle.replace(b"\r\n", b"\n")
+    assert hashlib.sha256(crlf_principle).hexdigest() != hashlib.sha256(lf_principle).hexdigest()
+
+    hashes_path = repo / ".agystack-sync" / "pstack_base_hashes.json"
+    hashes_doc = json.loads(hashes_path.read_text(encoding="utf-8"))
+    hashes_doc["files"][principle_rel] = hashlib.sha256(crlf_principle).hexdigest()
+
+    (repo / principle_rel).write_bytes(crlf_principle)
+    hashes_path.write_text(json.dumps(hashes_doc, indent=2) + "\n", encoding="utf-8")
+    (repo / "README.md").write_bytes(b"# agystack\r\n\r\nClean CRLF readme.\r\n")
+    (repo / "rules" / "AGENTS.md").write_bytes(b"# Rules\r\nClean CRLF rules.\r\n")
+    _git(repo, "add", principle_rel, ".agystack-sync/pstack_base_hashes.json", "README.md", "rules/AGENTS.md")
+    manifest = json.loads(
+        (repo / ".agystack-sync" / "manifest.json").read_text(encoding="utf-8")
+    )
+    ported_sha = manifest["ported_pstack_commits"][0]["sha"]
+    _git(
+        repo,
+        "commit",
+        "-m",
+        f"test: commit crlf base and docs\n\nUpstream-Pstack-Commit: {ported_sha}\n",
+    )
+    crlf_sha = _git(repo, "rev-parse", "HEAD")
+
+    wt_report = run_purity_checks(repo_root=repo, fail_on_skip=True)
+    ref_report = run_purity_checks(repo_root=repo, target_ref=crlf_sha, fail_on_skip=True)
+    assert wt_report.ok is True, wt_report.to_dict()
+    assert ref_report.to_dict() == wt_report.to_dict()
+    ref_md = dict(_iter_markdown_docs(repo, crlf_sha))
+    wt_md_raw = {
+        rel: (repo / rel).read_bytes().decode("utf-8")
+        for rel, _ in _iter_markdown_docs(repo, None)
+    }
+    assert ref_md == wt_md_raw
+    assert "\r\n" in ref_md["rules/AGENTS.md"]
+
+    ref_l2 = dict(_iter_layer2_markdown_docs(repo, crlf_sha))
+    wt_l2_raw = {
+        rel: (repo / rel).read_bytes().decode("utf-8")
+        for rel, _ in _iter_layer2_markdown_docs(repo, None)
+    }
+    assert ref_l2 == wt_l2_raw
+    assert "\r\n" in ref_l2["README.md"]
+
+    (repo / principle_rel).write_bytes(lf_principle)
+    (repo / "rules" / "AGENTS.md").write_bytes(
+        b"# Rules\r\nUse StrReplace, `schedule`, and GEMINI.md.\r\n"
+    )
+    _git(repo, "add", principle_rel, "rules/AGENTS.md")
+    _git(repo, "commit", "-m", "test: mutate crlf to lf and inject line-2 violations")
+    bad_sha = _git(repo, "rev-parse", "HEAD")
+
+    base_res = check_pstack_base_parity(
+        repo_root=repo,
+        manifest=manifest,
+        hashes_path=hashes_path,
+        target_ref=bad_sha,
+    )
+    assert base_res.status == CheckStatus.FAIL
+    assert any(principle_rel in v for v in base_res.violations)
+
+    cursor_res = check_cursor_leakage(repo_root=repo, target_ref=bad_sha)
+    assert cursor_res.status == CheckStatus.FAIL
+    assert any("rules/AGENTS.md:2" in v for v in cursor_res.violations)
+
+    tool_res = check_antigravity_tool_allowlist(repo_root=repo, target_ref=bad_sha)
+    assert tool_res.status == CheckStatus.FAIL
+    assert any("rules/AGENTS.md:2" in v for v in tool_res.violations)
+
+    overlay_res = check_model_and_overlay_purity(repo_root=repo, target_ref=bad_sha)
+    assert overlay_res.status == CheckStatus.FAIL
+    assert any("rules/AGENTS.md:2" in v for v in overlay_res.violations)
+
 
