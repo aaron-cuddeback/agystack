@@ -984,3 +984,178 @@ def test_multi_trailer_commit_partial_and_full_absorption():
             "status": "absorbed",
             "absorbed_by": up_multi,
         }
+
+
+def test_reconcile_rollback_on_manifest_commit_failure_and_base_exception(monkeypatch):
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _init_repo(repo)
+        base_sha = _commit_files(repo, {"README.md": "base\n"}, "chore: base")
+        _git(repo, "checkout", "-b", "upstream-main", base_sha)
+        up_sha = _commit_files(repo, {"README.md": "upstream v2\n"}, "feat: upstream update (#70)")
+
+        _git(repo, "checkout", "main")
+        manifest_path = repo / ".agystack-sync" / "manifest.json"
+        orig_manifest = {
+            "schema_version": 1,
+            "agystack_upstream": "https://github.com/jtaroreh/agystack.git",
+            "agystack_sha": base_sha,
+            "pstack_upstream": "https://github.com/cursor/plugins.git",
+            "pstack_subdir": "pstack",
+            "pstack_sha": "1111111111111111111111111111111111111111",
+            "cooldown_days": 0,
+            "ported_pstack_commits": [],
+        }
+        orig_manifest_text = json.dumps(orig_manifest, indent=2) + "\n"
+        _commit_files(repo, {".agystack-sync/manifest.json": orig_manifest_text}, "chore(fork): init manifest")
+        _commit_files(repo, {"scripts/upstream_sync.py": "# fork sync\n"}, "chore(fork): add sync tool")
+        orig_head = _git(repo, "rev-parse", "HEAD")
+
+        hook_path = repo / ".git" / "hooks" / "pre-commit"
+        hook_path.parent.mkdir(parents=True, exist_ok=True)
+        hook_path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook_path.chmod(0o755)
+
+        untracked_note = repo / "untracked_notes.txt"
+        untracked_note.write_text("keep me safe\n", encoding="utf-8")
+
+        with pytest.raises(upstream_sync.SyncError):
+            upstream_sync.reconcile(
+                manifest_path=manifest_path,
+                repo_root=repo,
+                agystack_ref=base_sha,
+                pstack_sha="2222222222222222222222222222222222222222",
+            )
+        assert _git(repo, "rev-parse", "HEAD") == orig_head
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+        assert untracked_note.read_text(encoding="utf-8") == "keep me safe\n"
+
+        with pytest.raises(upstream_sync.SyncError):
+            upstream_sync.reconcile(
+                manifest_path=manifest_path,
+                repo_root=repo,
+                agystack_ref="upstream-main",
+            )
+        assert _git(repo, "symbolic-ref", "--short", "HEAD") == "main"
+        assert _git(repo, "rev-parse", "HEAD") == orig_head
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+        assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+        assert untracked_note.read_text(encoding="utf-8") == "keep me safe\n"
+
+        hook_path.unlink()
+        real_run_git = upstream_sync._run_git
+
+        def interrupt_on_commit(r: Path, args, **kwargs):
+            if args and args[0] == "commit":
+                raise KeyboardInterrupt("simulated interrupt during manifest commit")
+            return real_run_git(r, args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(upstream_sync, "_run_git", interrupt_on_commit)
+            with pytest.raises(KeyboardInterrupt):
+                upstream_sync.reconcile(
+                    manifest_path=manifest_path,
+                    repo_root=repo,
+                    agystack_ref="upstream-main",
+                )
+        assert _git(repo, "symbolic-ref", "--short", "HEAD") == "main"
+        assert _git(repo, "rev-parse", "HEAD") == orig_head
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+        assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+
+        _git(repo, "checkout", "--detach", orig_head)
+        hook_path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        hook_path.chmod(0o755)
+        with pytest.raises(upstream_sync.SyncError):
+            upstream_sync.reconcile(
+                manifest_path=manifest_path,
+                repo_root=repo,
+                agystack_ref="upstream-main",
+            )
+        assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+        assert _git(repo, "rev-parse", "HEAD") == orig_head
+        assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+        assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
+        assert untracked_note.read_text(encoding="utf-8") == "keep me safe\n"
+
+        hook_path.unlink()
+        _git(repo, "checkout", "main")
+        untracked_note.unlink()
+
+        res = upstream_sync.reconcile(
+            manifest_path=manifest_path,
+            repo_root=repo,
+            agystack_ref="upstream-main",
+        )
+        assert res["changed"] is True
+        assert _git(repo, "status", "--porcelain") == ""
+        assert _git(repo, "branch", "--list", "_agystack-reconcile-*") == ""
+        assert json.loads(manifest_path.read_text(encoding="utf-8"))["agystack_sha"] == up_sha
+
+        outside_manifest = Path(tmp) / "outside-manifest.json"
+        outside_manifest.write_text(orig_manifest_text, encoding="utf-8")
+        with pytest.raises(upstream_sync.SyncError, match="inside repository root"):
+            upstream_sync.reconcile(
+                manifest_path=outside_manifest,
+                repo_root=repo,
+                agystack_ref="upstream-main",
+            )
+
+
+def test_reconcile_untracked_manifest_fast_path_post_commit_rollback(monkeypatch):
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _init_repo(repo)
+        base_sha = _commit_files(repo, {"README.md": "base\n"}, "chore: base")
+        orig_head = _git(repo, "rev-parse", "HEAD")
+        manifest_path = repo / ".agystack-sync" / "manifest.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        orig_manifest_text = (
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "agystack_sha": base_sha,
+                    "pstack_sha": "1111111111111111111111111111111111111111",
+                    "ported_pstack_commits": [],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        manifest_path.write_text(orig_manifest_text, encoding="utf-8")
+        unrelated_untracked = repo / "local_scratch.txt"
+        unrelated_untracked.write_text("preserve\n", encoding="utf-8")
+
+        real_run_git = upstream_sync._run_git
+
+        def interrupt_after_commit(r: Path, args, **kwargs):
+            proc = real_run_git(r, args, **kwargs)
+            if args and args[0] == "commit":
+                raise KeyboardInterrupt("post-commit interrupt")
+            return proc
+
+        with monkeypatch.context() as mp:
+            mp.setattr(upstream_sync, "_run_git", interrupt_after_commit)
+            with pytest.raises(KeyboardInterrupt):
+                upstream_sync.reconcile(
+                    manifest_path=manifest_path,
+                    repo_root=repo,
+                    agystack_ref=base_sha,
+                    pstack_sha="2222222222222222222222222222222222222222",
+                )
+
+        assert _git(repo, "rev-parse", "HEAD") == orig_head
+        assert _git(repo, "diff", "--cached", "--quiet") == ""
+        assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+        assert unrelated_untracked.read_text(encoding="utf-8") == "preserve\n"
+        proc_tracked = subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "--error-unmatch", ".agystack-sync/manifest.json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_tracked.returncode != 0
+

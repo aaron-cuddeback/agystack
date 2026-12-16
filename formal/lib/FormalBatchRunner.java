@@ -372,7 +372,7 @@ public final class FormalBatchRunner {
         System.setErr(capPs);
         if (!tmpdir.isEmpty()) {
             System.setProperty("java.io.tmpdir", tmpdir);
-        } else if (origTmpdir != null) {
+        } else {
             System.setProperty("java.io.tmpdir", origTmpdir);
         }
         if (!tlaLib.isEmpty()) {
@@ -420,11 +420,7 @@ public final class FormalBatchRunner {
             capPs.flush();
             System.setOut(origOut);
             System.setErr(origErr);
-            if (origTmpdir != null) {
-                System.setProperty("java.io.tmpdir", origTmpdir);
-            } else {
-                System.clearProperty("java.io.tmpdir");
-            }
+            System.setProperty("java.io.tmpdir", origTmpdir);
             if (origTlaLib != null) {
                 System.setProperty("TLA-Library", origTlaLib);
             } else {
@@ -459,6 +455,11 @@ public final class FormalBatchRunner {
             System.err.println("Missing tla2tools jar: " + jarStr);
             System.exit(2);
         }
+        final String origTmpdir = System.getProperty("java.io.tmpdir");
+        if (origTmpdir == null || origTmpdir.isBlank()) {
+            System.err.println("Missing java.io.tmpdir system property");
+            System.exit(2);
+        }
         final JarByteCache jarCache = new JarByteCache(jarFile);
 
         final ExitTrapSecurityManager exitTrap = new ExitTrapSecurityManager();
@@ -467,7 +468,6 @@ public final class FormalBatchRunner {
 
         final PrintStream origOut = System.out;
         final PrintStream origErr = System.err;
-        final String origTmpdir = System.getProperty("java.io.tmpdir");
         final String origTlaLib = System.getProperty("TLA-Library");
         final int selfPid = (int) ProcessHandle.current().pid();
 

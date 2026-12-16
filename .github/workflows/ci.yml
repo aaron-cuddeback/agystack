@@ -73,8 +73,8 @@ jobs:
       - name: Run shell script checks
         run: |
           bash -n scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh
-          sh -n formal/lib/tlc.sh formal/mailbox/check.sh
-          shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh formal/mailbox/check.sh
+          sh -n formal/lib/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh
+          shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh
 
       - name: Run setup runtime doctor
         run: |
@@ -90,39 +90,52 @@ jobs:
         run: |
           export PATH="${PWD}/.venv/bin:${PATH}"
           sh formal/lib/tlc.sh --ensure-jar
-          sh formal/mailbox/check.sh --allow-open-bugs
+          sh formal/mailbox/check.sh
+          sh formal/upstream-sync/check.sh
+          uv run python formal/lib/check_statecharts.py --check
           HEAD_SHA=$(git rev-parse HEAD)
-          python3 - "${FORMAL_PROOF_DIR}/mailbox.proof.json" "${HEAD_SHA}" <<'PY'
+          python3 - "${FORMAL_PROOF_DIR}" "${HEAD_SHA}" <<'PY'
           import json
           import sys
           from pathlib import Path
 
-          proof_path = Path(sys.argv[1])
+          proof_dir = Path(sys.argv[1])
           head_sha = sys.argv[2]
-          if proof_path.is_symlink() or not proof_path.is_file():
-              raise SystemExit(f"Missing or symlinked formal proof: {proof_path}")
-          proof = json.loads(proof_path.read_text(encoding="utf-8"))
-          if proof.get("kind") != "formal-check" or proof.get("model") != "mailbox":
-              raise SystemExit(f"Invalid formal proof metadata: {proof!r}")
-          if proof.get("status") != "PASS" or proof.get("head_sha") != head_sha:
-              raise SystemExit(f"Formal proof status/head_sha mismatch: {proof!r} vs {head_sha}")
-          if "clean_worktree" not in proof or proof.get("clean_worktree") is not True:
-              raise SystemExit(f"Formal proof clean_worktree must be explicit True, got {proof.get('clean_worktree')!r}")
-
           trace_doc = json.loads(Path("formal/traceability.json").read_text(encoding="utf-8"))
-          mailbox_cfg = trace_doc["models"]["mailbox"]
-          min_holds = len(mailbox_cfg["base_cfgs"])
-          min_muts = len(mailbox_cfg["mutation_cfgs"])
-          for key in ("tlc_holds_passed", "mutation_checks_passed", "trace_checks_passed"):
-              val = proof.get(key)
-              if type(val) is not int or val <= 0:
-                  raise SystemExit(f"Invalid counter {key}={val!r}")
-          if proof["tlc_holds_passed"] < min_holds:
-              raise SystemExit(f"tlc_holds_passed {proof['tlc_holds_passed']} < {min_holds}")
-          if proof["mutation_checks_passed"] < min_muts:
-              raise SystemExit(f"mutation_checks_passed {proof['mutation_checks_passed']} < {min_muts}")
-          if proof["trace_checks_passed"] < 1:
-              raise SystemExit(f"trace_checks_passed {proof['trace_checks_passed']} < 1")
+          models = trace_doc.get("models")
+          if not isinstance(models, dict) or not models:
+              raise SystemExit("formal/traceability.json missing non-empty models")
+
+          for model_slug, model_cfg in sorted(models.items()):
+              proof_path = proof_dir / f"{model_slug}.proof.json"
+              if proof_path.is_symlink() or not proof_path.is_file():
+                  raise SystemExit(f"Missing or symlinked formal proof: {proof_path}")
+              proof = json.loads(proof_path.read_text(encoding="utf-8"))
+              if proof.get("kind") != "formal-check" or proof.get("model") != model_slug:
+                  raise SystemExit(f"{model_slug}: invalid formal proof metadata: {proof!r}")
+              if proof.get("status") != "PASS" or proof.get("head_sha") != head_sha:
+                  raise SystemExit(
+                      f"{model_slug}: formal proof status/head_sha mismatch: {proof!r} vs {head_sha}"
+                  )
+              if "clean_worktree" not in proof or proof.get("clean_worktree") is not True:
+                  raise SystemExit(
+                      f"{model_slug}: formal proof clean_worktree must be explicit True, got {proof.get('clean_worktree')!r}"
+                  )
+
+              min_holds = len(model_cfg["base_cfgs"])
+              min_muts = len(model_cfg["mutation_cfgs"])
+              for key in ("tlc_holds_passed", "mutation_checks_passed", "trace_checks_passed"):
+                  val = proof.get(key)
+                  if type(val) is not int or val <= 0:
+                      raise SystemExit(f"{model_slug}: invalid counter {key}={val!r}")
+              if proof["tlc_holds_passed"] < min_holds:
+                  raise SystemExit(f"{model_slug}: tlc_holds_passed {proof['tlc_holds_passed']} < {min_holds}")
+              if proof["mutation_checks_passed"] < min_muts:
+                  raise SystemExit(
+                      f"{model_slug}: mutation_checks_passed {proof['mutation_checks_passed']} < {min_muts}"
+                  )
+              if proof["trace_checks_passed"] < 1:
+                  raise SystemExit(f"{model_slug}: trace_checks_passed {proof['trace_checks_passed']} < 1")
           PY
 
       - name: Run offline verify-agystack harness
@@ -222,6 +235,10 @@ jobs:
         run: |
           ! command -v lean
           make test-statechart
+          TLA2TOOLS="$(sh formal/lib/tlc.sh --print-jar)"
+          export TLA2TOOLS
+          test -f "${TLA2TOOLS}"
+          node --test skills/statechart/scripts/test/tlc-out.test.ts
 
       - name: Verify plugin packaging archive
         run: |

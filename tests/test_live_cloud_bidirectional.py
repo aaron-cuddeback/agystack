@@ -148,9 +148,11 @@ class TestLiveCloudBidirectional(unittest.TestCase):
         self.assertGreaterEqual(len(steers), 1)
         self.assertIn(steer_inst, [s.payload.get("instruction") for s in steers])
 
-        # Second check should return empty (already processed)
+        # Second check should return empty (already seen in-memory)
         steers_second = worker.check_steer_instructions()
         self.assertEqual(len(steers_second), 0)
+        for steer_env in steers:
+            self.assertTrue(worker.ack_steer_instruction(steer_env.seq))
 
     def test_03_cli_mailbox_commands_against_live_gcs(self):
         worker = StorageMessenger(
@@ -191,6 +193,8 @@ class TestLiveCloudBidirectional(unittest.TestCase):
         )
         steers = worker.check_steer_instructions()
         self.assertIn("Add rollback script.", [s.payload.get("instruction") for s in steers])
+        for steer_env in steers:
+            self.assertTrue(worker.ack_steer_instruction(steer_env.seq))
 
 
 if __name__ == "__main__":

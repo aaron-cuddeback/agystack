@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ctypes
 import hashlib
 import os
 import shutil
@@ -20,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO, Protocol
+from typing import BinaryIO
 
 EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 DEFAULT_MAX_REQUESTS = 25
@@ -49,40 +48,6 @@ _SYSTEM_PREFIXES = frozenset(
 
 class WorkerUnavailableError(RuntimeError):
     pass
-
-
-class Kernel32(Protocol):
-    def OpenProcess(self, desired_access: int, inherit_handle: bool, process_id: int) -> int: ...
-    def GetExitCodeProcess(self, process: int, exit_code: ctypes._CArgObject) -> int: ...
-    def CloseHandle(self, handle: int) -> int: ...
-
-
-class _Kernel32:
-    def __init__(self, dll: ctypes.CDLL) -> None:
-        open_proc = getattr(dll, "OpenProcess", None)
-        get_exit = getattr(dll, "GetExitCodeProcess", None)
-        close_handle = getattr(dll, "CloseHandle", None)
-        if not (callable(open_proc) and callable(get_exit) and callable(close_handle)):
-            raise WorkerUnavailableError("kernel32 missing required process inspection symbols")
-        self._open_process = open_proc
-        self._get_exit_code_process = get_exit
-        self._close_handle = close_handle
-
-    def OpenProcess(self, desired_access: int, inherit_handle: bool, process_id: int) -> int:
-        return int(self._open_process(desired_access, inherit_handle, process_id))
-
-    def GetExitCodeProcess(self, process: int, exit_code: ctypes._CArgObject) -> int:
-        return int(self._get_exit_code_process(process, exit_code))
-
-    def CloseHandle(self, handle: int) -> int:
-        return int(self._close_handle(handle))
-
-
-def load_kernel32() -> Kernel32:
-    loader = getattr(ctypes, "WinDLL", None)
-    if not (isinstance(loader, type) and issubclass(loader, ctypes.CDLL)):
-        raise WorkerUnavailableError("ctypes.WinDLL unavailable on this platform")
-    return _Kernel32(loader("kernel32", use_last_error=True))
 
 
 @dataclass(frozen=True)
@@ -556,6 +521,8 @@ def _read_response(sock: socket.socket) -> tuple[int, int, int, bytes]:
 
 
 def ping_worker(socket_path: Path, *, timeout: float = 2.0) -> tuple[int, int, int] | None:
+    if not sys.platform.startswith("linux"):
+        return None
     try:
         sock = _connect_unix(socket_path, timeout=timeout)
     except WorkerUnavailableError:
@@ -612,22 +579,8 @@ def _read_pid(path: Path) -> int | None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if pid <= 0 or not sys.platform.startswith("linux"):
         return False
-    if sys.platform == "win32":
-        process_query_limited_information = 0x1000
-        still_active = 259
-        kernel32 = load_kernel32()
-        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
-        if not handle:
-            return False
-        try:
-            exit_code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return False
-            return int(exit_code.value) == still_active
-        finally:
-            kernel32.CloseHandle(handle)
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.is_file():
         try:
@@ -649,7 +602,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _is_worker_process(pid: int, socket_path: Path | None = None) -> bool:
-    if pid <= 0 or pid == os.getpid():
+    if pid <= 0 or pid == os.getpid() or not sys.platform.startswith("linux"):
         return False
     cmdline_path = Path(f"/proc/{pid}/cmdline")
     if cmdline_path.is_file():
@@ -674,7 +627,7 @@ def _is_worker_process(pid: int, socket_path: Path | None = None) -> bool:
 
 
 def _signal_pid(pid: int, sig: int) -> None:
-    if sys.platform == "win32" or pid <= 0:
+    if not sys.platform.startswith("linux") or pid <= 0:
         return
     try:
         os.kill(pid, sig)
@@ -970,7 +923,7 @@ def stop_worker(
     pid_file: Path | None = None,
     timeout: float = 5.0,
 ) -> None:
-    if sys.platform == "win32":
+    if not sys.platform.startswith("linux"):
         return
 
     try:
@@ -1264,7 +1217,7 @@ def _create_short_socket_dir(env: Mapping[str, str] | None = None) -> Path:
     sys_tmp = tempfile.gettempdir()
     if sys_tmp not in candidates and len(os.fsencode(sys_tmp)) <= 70 and Path(sys_tmp).is_dir():
         candidates.append(sys_tmp)
-    if os.name == "posix" and "/tmp" not in candidates and Path("/tmp").is_dir():
+    if sys.platform.startswith("linux") and "/tmp" not in candidates and Path("/tmp").is_dir():
         candidates.append("/tmp")
     for base in candidates:
         cand = Path(tempfile.mkdtemp(prefix="agy-tlc-", dir=base))
@@ -1313,6 +1266,10 @@ class TlcWorkerClient:
             self.socket_path = socket_path
             self.pid_file = None
         self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def __enter__(self) -> TlcWorkerClient:
         return self
@@ -1443,6 +1400,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "stop":
+        if not sys.platform.startswith("linux"):
+            return 0
         stop_worker(args.socket, pid_file=args.pid_file)
         return 0
 
