@@ -20,7 +20,7 @@
   },
   "modules": {
     "scripts/check_upstream_purity.py": {
-      "sha256": "a38665b18f9873074d9fe00f0e8d1a649a808cf006964ea5224f865154d33c6b",
+      "sha256": "c51d330ddb0f9af109e59e7acb437f335efdfbd833d5d94bf7fb19a5f14018c6",
       "features": [
         "purity-gate"
       ],
