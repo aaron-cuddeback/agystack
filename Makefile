@@ -21,14 +21,16 @@ test-statechart:
 		skills/statechart/scripts/test/lean-live.test.ts
 
 test-formal:
-	sh formal/mailbox/check.sh --allow-open-bugs
+	PATH="$(CURDIR)/.venv/bin:$$PATH" sh formal/mailbox/check.sh
+	PATH="$(CURDIR)/.venv/bin:$$PATH" sh formal/upstream-sync/check.sh
+	uv run python formal/lib/check_statecharts.py --check
 
 lint:
 	uv run ruff check .
 	bash -n scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh
-	sh -n formal/lib/tlc.sh formal/mailbox/check.sh
+	sh -n formal/lib/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh formal/mailbox/check.sh; \
+		shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh; \
 	else \
 		echo "WARNING: shellcheck not found on PATH; skipping shellcheck."; \
 	fi

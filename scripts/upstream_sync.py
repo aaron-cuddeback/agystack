@@ -837,7 +837,12 @@ def reconcile(
     superseded_manifest_commits: list[dict[str, Any]] = []
     commit_item_results: dict[str, list[tuple[str | None, int | None, str | None]]] = {}
 
-    rel_manifest = manifest_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    try:
+        rel_manifest = manifest_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError as exc:
+        raise SyncError(
+            f"Manifest path {manifest_path} must reside inside repository root {repo_root}."
+        ) from exc
 
     for commit in local_commits:
         changed_files = _git_commit_changed_files(repo_root, commit["sha"])
@@ -975,25 +980,36 @@ def reconcile(
 
     git_cfg = _ensure_git_identity_config(repo_root)
     new_manifest_text = _serialize_manifest(new_manifest)
+    orig_manifest_bytes = manifest_path.read_bytes()
+    manifest_tracked = (
+        _run_git(repo_root, ["ls-files", "--error-unmatch", rel_manifest], check=False).returncode == 0
+    )
 
     if not needs_rebuild and manifest_changed:
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        manifest_path.write_text(new_manifest_text, encoding="utf-8")
-        _run_git(repo_root, ["add", rel_manifest])
-        head_subject = _run_git(repo_root, ["log", "-1", "--format=%s", "HEAD"]).stdout.strip()
-        head_files = _git_commit_changed_files(repo_root, head_sha)
-        if head_subject.startswith(SYNC_COMMIT_PREFIX) and head_files == [rel_manifest]:
-            _run_git(
-                repo_root,
-                ["commit", "--amend", "-m", f"{SYNC_COMMIT_PREFIX} to {target_agystack_sha[:7]}"],
-                extra_config=git_cfg,
-            )
-        else:
-            _run_git(
-                repo_root,
-                ["commit", "-m", f"{SYNC_COMMIT_PREFIX} to {target_agystack_sha[:7]}"],
-                extra_config=git_cfg,
-            )
+        try:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(new_manifest_text, encoding="utf-8")
+            _run_git(repo_root, ["add", rel_manifest])
+            head_subject = _run_git(repo_root, ["log", "-1", "--format=%s", "HEAD"]).stdout.strip()
+            head_files = _git_commit_changed_files(repo_root, head_sha)
+            if head_subject.startswith(SYNC_COMMIT_PREFIX) and head_files == [rel_manifest]:
+                _run_git(
+                    repo_root,
+                    ["commit", "--amend", "-m", f"{SYNC_COMMIT_PREFIX} to {target_agystack_sha[:7]}"],
+                    extra_config=git_cfg,
+                )
+            else:
+                _run_git(
+                    repo_root,
+                    ["commit", "-m", f"{SYNC_COMMIT_PREFIX} to {target_agystack_sha[:7]}"],
+                    extra_config=git_cfg,
+                )
+        except BaseException:
+            _run_git(repo_root, ["reset", "--hard", head_sha], check=False)
+            if not manifest_tracked:
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                manifest_path.write_bytes(orig_manifest_bytes)
+            raise
         final_head = _rev_parse(repo_root, "HEAD")
         return {
             "changed": True,
@@ -1032,15 +1048,37 @@ def reconcile(
             _run_git(repo_root, ["checkout", "-B", orig_branch, new_head])
         else:
             _run_git(repo_root, ["checkout", "--detach", new_head])
-    except Exception:
+    except BaseException:
         _run_git(repo_root, ["cherry-pick", "--abort"], check=False)
+        _run_git(repo_root, ["reset", "--hard"], check=False)
         if orig_branch:
-            _run_git(repo_root, ["checkout", orig_branch], check=False)
+            restore_proc = _run_git(
+                repo_root, ["checkout", "-f", "-B", orig_branch, head_sha], check=False
+            )
         else:
-            _run_git(repo_root, ["checkout", "--detach", head_sha], check=False)
+            restore_proc = _run_git(
+                repo_root, ["checkout", "-f", "--detach", head_sha], check=False
+            )
+        if restore_proc.returncode != 0:
+            detail = (restore_proc.stderr or restore_proc.stdout).strip()
+            print(
+                f"Warning: failed to restore HEAD {head_sha[:7]} during rollback: {detail}",
+                file=sys.stderr,
+            )
+        if not manifest_tracked:
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_bytes(orig_manifest_bytes)
         raise
     finally:
-        _run_git(repo_root, ["branch", "-D", temp_branch], check=False)
+        del_proc = _run_git(repo_root, ["branch", "-D", temp_branch], check=False)
+        if del_proc.returncode != 0 and _run_git(
+            repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{temp_branch}"], check=False
+        ).returncode == 0:
+            detail = (del_proc.stderr or del_proc.stdout).strip()
+            print(
+                f"Warning: failed to delete temporary branch {temp_branch}: {detail}",
+                file=sys.stderr,
+            )
 
     final_head = _rev_parse(repo_root, "HEAD")
     return {

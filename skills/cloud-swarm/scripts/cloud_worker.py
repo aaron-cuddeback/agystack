@@ -1249,23 +1249,56 @@ def main() -> None:
     if not verify_cmd_str:
         verify_cmd_str = os.environ.get("DEFAULT_VERIFY_COMMAND", "").strip() or None
 
-    # Check steering messages before verification and commit
-    steer_messages: List[str] = []
+    post_task_aborts: List[Tuple[str, Optional[int]]] = []
+    late_steer_messages: List[str] = []
+    late_steer_seqs: List[int] = []
     if messenger:
         try:
-            steer_envelopes = messenger.check_steer_instructions()
+            steer_envelopes = messenger.check_steer_instructions() or []
             for s_env in steer_envelopes:
-                instruction = s_env.payload.get("instruction") or s_env.payload.get("text") or ""
-                if instruction:
-                    steer_messages.append(instruction)
-                    emit_milestone(task_index, "STEER_RECEIVED", instruction[:80])
+                instruction = ""
+                if isinstance(s_env, str):
+                    instruction = s_env
+                elif isinstance(s_env, dict):
+                    instruction = s_env.get("instruction") or s_env.get("text") or ""
+                elif hasattr(s_env, "payload") and isinstance(s_env.payload, dict):
+                    instruction = s_env.payload.get("instruction") or s_env.payload.get("text") or ""
+                if not instruction:
+                    continue
+                raw_seq = s_env.get("seq") if isinstance(s_env, dict) else getattr(s_env, "seq", None)
+                seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
+                trimmed = instruction.strip()
+                if trimmed.startswith("ABORT") or trimmed.startswith("CANCEL"):
+                    post_task_aborts.append((instruction, seq))
+                else:
+                    late_steer_messages.append(instruction)
+                    if seq is not None:
+                        late_steer_seqs.append(seq)
         except Exception as exc:
             print(f"Warning: Failed to check steer instructions: {exc}", file=sys.stderr)
 
-    if steer_messages:
-        steer_summary = "; ".join(steer_messages)
-        agent_summary += f"\n[Steering Instructions Applied]: {steer_summary}"
-        print(f"Notice: Applied {len(steer_messages)} steering instruction(s): {steer_summary}", flush=True)
+    if post_task_aborts:
+        for abort_inst, _ in post_task_aborts:
+            emit_milestone(task_index, "ABORT_REQUESTED", abort_inst)
+        abort_summary = "; ".join(inst for inst, _ in post_task_aborts)
+        agent_status = "BLOCKED"
+        agent_summary += f"\n[Execution Aborted After Agent Exit]: {abort_summary}"
+        candidate_files = []
+        if late_steer_seqs and hasattr(messenger, "release_unapplied_steers"):
+            messenger.release_unapplied_steers(late_steer_seqs)
+        if hasattr(messenger, "ack_steer_instruction"):
+            for _, abort_seq in post_task_aborts:
+                if abort_seq is not None:
+                    messenger.ack_steer_instruction(abort_seq)
+    elif late_steer_messages:
+        if late_steer_seqs and hasattr(messenger, "release_unapplied_steers"):
+            messenger.release_unapplied_steers(late_steer_seqs)
+        for late_inst in late_steer_messages:
+            emit_milestone(task_index, "LATE_STEER_UNAPPLIED", late_inst[:80])
+        print(
+            f"Notice: {len(late_steer_messages)} late steering instruction(s) arrived after execute_task exited and were not applied.",
+            flush=True,
+        )
 
     if agent_status == "PASS" and verify_cmd_str:
         emit_milestone(task_index, "VALIDATING_CANDIDATE")

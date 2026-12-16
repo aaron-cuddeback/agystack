@@ -27,12 +27,12 @@ Drive features map to the recipes in [features/README.md](./features/README.md):
 
 - Require `proof.json` per driven feature with `status == "PASS"`, non-empty `run_id`, `head_sha == git rev-parse HEAD`, strict integer `network_attempts == 0`, strict boolean `manifest_bootstrap: false`, and strict integer `verdict` counts (`passed > 0`, `failed == 0`, `skipped == 0`, `xpass == 0`, `xfail >= 0`), plus `<evidence-dir>/summary.json`.
 - `cleanup` deletes `/tmp/verify-agystack-<run-id>` while preserving `<evidence-dir>`.
-- After editing any covered module or modeled symbol, commit that clean tree, re-run every affected `verify_agystack.py` drive and `formal/mailbox/check.sh --allow-open-bugs` (with `FORMAL_PROOF_DIR` set) at that exact `HEAD`, then refresh manifests on a clean worktree:
+- After editing any covered module or modeled symbol, commit that clean tree, re-run every affected `verify_agystack.py` drive and `formal/<model>/check.sh` (with `FORMAL_PROOF_DIR` set) at that exact `HEAD`, then refresh manifests on a clean worktree:
 
 ```bash
 uv run python scripts/verification_manifest.py --update \
   --proof <evidence-dir>/<feature>/proof.json \
-  --formal-proof <formal-proof-dir>/mailbox.proof.json
+  --formal-proof <formal-proof-dir>/<model>.proof.json
 ```
 
 - `--update` requires a clean git worktree, same-HEAD `--proof` receipts for every drifted module's feature (or at least one same-HEAD `--proof` when zero modules or models drifted), and a same-HEAD `--formal-proof` for any drifted formal model.

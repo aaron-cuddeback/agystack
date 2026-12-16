@@ -1,0 +1,190 @@
+#!/bin/sh
+set -u
+cd "$(cd "$(dirname "$0")" && pwd)" || exit 1
+
+if [ "$#" -ne 0 ]; then
+  echo "usage: check.sh" >&2
+  exit 2
+fi
+
+here=$(pwd)
+tlc="${here}/../lib/tlc.sh"
+fail=0
+tlc_holds_passed=0
+mutation_checks_passed=0
+trace_checks_passed=0
+
+if [ -n "${FORMAL_PROOF_DIR:-}" ]; then
+  case "${FORMAL_PROOF_DIR}" in
+    /*) ;;
+    *)
+      echo "FORMAL_PROOF_DIR must be an absolute path: ${FORMAL_PROOF_DIR}" >&2
+      exit 1
+      ;;
+  esac
+  if [ -L "${FORMAL_PROOF_DIR}" ]; then
+    echo "FORMAL_PROOF_DIR must not be a symlink: ${FORMAL_PROOF_DIR}" >&2
+    exit 1
+  fi
+  if ! mkdir -p "${FORMAL_PROOF_DIR}"; then
+    echo "FORMAL_PROOF_DIR could not be created: ${FORMAL_PROOF_DIR}" >&2
+    exit 1
+  fi
+  if [ -L "${FORMAL_PROOF_DIR}" ] || [ ! -d "${FORMAL_PROOF_DIR}" ]; then
+    echo "FORMAL_PROOF_DIR must be a regular directory: ${FORMAL_PROOF_DIR}" >&2
+    exit 1
+  fi
+  stale_proof="${FORMAL_PROOF_DIR}/upstream-sync.proof.json"
+  if [ -L "${stale_proof}" ] || [ -e "${stale_proof}" ]; then
+    rm -f -- "${stale_proof}" || {
+      echo "could not remove stale formal proof: ${stale_proof}" >&2
+      exit 1
+    }
+  fi
+fi
+
+sh "${tlc}" --ensure-jar || fail=1
+
+run_tlc() {
+  rc=0
+  sh "${tlc}" "${here}" "$1" "$2" "$3" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    fail=1
+  else
+    case "$3" in
+      holds)
+        tlc_holds_passed=$((tlc_holds_passed + 1))
+        ;;
+      breaks:*)
+        mutation_checks_passed=$((mutation_checks_passed + 1))
+        ;;
+    esac
+  fi
+}
+
+echo "== trace conformance (real upstream_sync.reconcile vs UpstreamSync.tla)"
+if python3 - "${here}" <<'PY'
+import io
+import sys
+import unittest
+from pathlib import Path
+
+formal_dir = Path(sys.argv[1])
+sys.path.insert(0, str(formal_dir))
+loader = unittest.TestLoader()
+suite = loader.discover(start_dir=str(formal_dir), pattern="trace_conformance_test.py")
+stream = io.StringIO()
+runner = unittest.TextTestRunner(stream=stream, verbosity=2)
+result = runner.run(suite)
+sys.stdout.write(stream.getvalue())
+if (
+    result.testsRun <= 0
+    or result.failures
+    or result.errors
+    or result.skipped
+    or result.unexpectedSuccesses
+):
+    raise SystemExit(
+        f"trace_conformance_test failed: run={result.testsRun}, "
+        f"failures={len(result.failures)}, errors={len(result.errors)}, "
+        f"skipped={len(result.skipped)}, xpass={len(result.unexpectedSuccesses)}"
+    )
+PY
+then
+  trace_checks_passed=$((trace_checks_passed + 1))
+else
+  fail=1
+fi
+
+echo "== model (UpstreamSync.tla)"
+run_tlc UpstreamSync UpstreamSync.cfg holds
+run_tlc UpstreamSync UpstreamSync-mut-fork-only.cfg breaks:ForkOnlyPreserved
+run_tlc UpstreamSync UpstreamSync-mut-partial-multi.cfg breaks:MultiTrailerKeptUnlessAllAbsorbed
+run_tlc UpstreamSync UpstreamSync-mut-ancestor.cfg breaks:AncestorGuardEnforced
+run_tlc UpstreamSync UpstreamSync-mut-dry-run.cfg breaks:DryRunReadOnly
+run_tlc UpstreamSync UpstreamSync-mut-rollback.cfg breaks:CleanRollbackOnFailure
+run_tlc UpstreamSync UpstreamSync-mut-temp-branch.cfg breaks:NoStrandedTempBranch
+
+if [ "${fail}" -ne 0 ]; then
+  echo "RESULT: FAIL"
+  exit 1
+fi
+
+if [ -n "${FORMAL_PROOF_DIR:-}" ]; then
+  repo_root=$(cd "${here}/../.." && pwd)
+  if ! head_sha=$(git -C "${repo_root}" rev-parse HEAD) || [ -z "${head_sha}" ]; then
+    echo "RESULT: FAIL"
+    exit 1
+  fi
+  if ! wt_status=$(git -C "${repo_root}" status --porcelain --untracked-files=all); then
+    echo "RESULT: FAIL"
+    exit 1
+  fi
+  if [ -z "${wt_status}" ]; then
+    clean_worktree="true"
+  else
+    clean_worktree="false"
+  fi
+  proof_file="${FORMAL_PROOF_DIR}/upstream-sync.proof.json"
+  if [ -L "${proof_file}" ]; then
+    echo "formal proof target must not be a symlink: ${proof_file}" >&2
+    echo "RESULT: FAIL"
+    exit 1
+  fi
+  if ! python3 - "${proof_file}" "upstream-sync" "${head_sha}" "${tlc_holds_passed}" "${mutation_checks_passed}" "${trace_checks_passed}" "${clean_worktree}" <<'PY'
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+proof_path = Path(sys.argv[1])
+proof_dir = proof_path.parent
+if proof_dir.is_symlink() or not proof_dir.is_dir():
+    raise SystemExit(1)
+if proof_path.is_symlink():
+    raise SystemExit(1)
+
+payload = (
+    json.dumps(
+        {
+            "kind": "formal-check",
+            "model": sys.argv[2],
+            "status": "PASS",
+            "head_sha": sys.argv[3],
+            "clean_worktree": sys.argv[7] == "true",
+            "tlc_holds_passed": int(sys.argv[4]),
+            "mutation_checks_passed": int(sys.argv[5]),
+            "trace_checks_passed": int(sys.argv[6]),
+        },
+        indent=2,
+    )
+    + "\n"
+).encode("utf-8")
+
+tmp_path = None
+try:
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=proof_dir,
+        prefix=f".{proof_path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, proof_path)
+    tmp_path = None
+finally:
+    if tmp_path is not None and tmp_path.exists():
+        tmp_path.unlink()
+PY
+  then
+    echo "RESULT: FAIL"
+    exit 1
+  fi
+fi
+
+echo "RESULT: PASS"

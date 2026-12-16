@@ -31,3 +31,4 @@ Preconditions
 - Never run `upstream_sync.py detect-drift` without `--pstack-repo` inside an offline sandbox unless a `pstack` remote is configured locally; otherwise `upstream_sync.py` attempts `git clone` against `pstack_upstream`.
 - Running `reconcile` without `--dry-run` on a dirty worktree raises `SyncError`; synthetic fixtures must commit all files before calling `reconcile`.
 - Reconciling absorbed ports relies on exact `Upstream-Pstack-Commit` or `Upstream-Pstack-PR` trailers matching upstream commits.
+- `scripts/upstream_sync.py` is cross-linked with `formal/upstream-sync/UpstreamSync.tla`; edits to modeled functions require updating `formal/traceability.json` with a valid `--formal-proof`.

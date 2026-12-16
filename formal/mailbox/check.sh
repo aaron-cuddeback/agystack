@@ -2,18 +2,14 @@
 set -u
 cd "$(cd "$(dirname "$0")" && pwd)" || exit 1
 
-allow_open=""
-if [ "${1:-}" = "--allow-open-bugs" ]; then
-  allow_open="--allow-open-bugs"
-elif [ -n "${1:-}" ]; then
-  echo "usage: check.sh [--allow-open-bugs]" >&2
+if [ "$#" -ne 0 ]; then
+  echo "usage: check.sh" >&2
   exit 2
 fi
 
 here=$(pwd)
 tlc="${here}/../lib/tlc.sh"
 fail=0
-open_bug=0
 tlc_holds_passed=0
 mutation_checks_passed=0
 trace_checks_passed=0
@@ -51,14 +47,8 @@ sh "${tlc}" --ensure-jar || fail=1
 
 run_tlc() {
   rc=0
-  if [ -n "${allow_open}" ]; then
-    sh "${tlc}" "${allow_open}" "${here}" "$1" "$2" "$3" || rc=$?
-  else
-    sh "${tlc}" "${here}" "$1" "$2" "$3" || rc=$?
-  fi
-  if [ "${rc}" -eq 3 ]; then
-    open_bug=1
-  elif [ "${rc}" -ne 0 ]; then
+  sh "${tlc}" "${here}" "$1" "$2" "$3" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
     fail=1
   else
     case "$3" in
@@ -66,10 +56,7 @@ run_tlc() {
         tlc_holds_passed=$((tlc_holds_passed + 1))
         ;;
       breaks:*)
-        case "$2" in
-          *-open-*) ;;
-          *) mutation_checks_passed=$((mutation_checks_passed + 1)) ;;
-        esac
+        mutation_checks_passed=$((mutation_checks_passed + 1))
         ;;
     esac
   fi
@@ -112,15 +99,11 @@ fi
 echo "== model (MailboxProtocol.tla)"
 run_tlc MailboxProtocol MailboxProtocol.cfg holds
 run_tlc MailboxProtocol MailboxProtocol-mut-no-cas.cfg breaks:SteerSeqUnique
-run_tlc MailboxProtocol MailboxProtocol-open-early-ack.cfg breaks:NoLostAckedSteer
-run_tlc MailboxProtocol MailboxProtocol-open-q-overwrite.cfg breaks:NoQuestionOverwrite
+run_tlc MailboxProtocol MailboxProtocol-mut-early-ack.cfg breaks:NoLostAckedSteer
+run_tlc MailboxProtocol MailboxProtocol-mut-q-overwrite.cfg breaks:NoQuestionOverwrite
 
 if [ "${fail}" -ne 0 ]; then
   echo "RESULT: FAIL"
-  exit 1
-fi
-if [ "${open_bug}" -ne 0 ]; then
-  echo "RESULT: OPEN_BUG"
   exit 1
 fi
 

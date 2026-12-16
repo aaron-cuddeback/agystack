@@ -160,6 +160,17 @@ class TestConversationalSteeringTool(unittest.TestCase):
             self.assertTrue(res.allow)
             self.assertEqual(res.custom_context, "Prioritize latency regression fix")
             mock_milestone.assert_any_call(1, "STEER_APPLIED", "Prioritize latency regression fix")
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-1"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
 
     def test_03_abort_command_handling_emitting_abort_requested(self):
         """Verify ABORT command causes hook to reject execution and emit ABORT_REQUESTED."""
@@ -193,6 +204,17 @@ class TestConversationalSteeringTool(unittest.TestCase):
             mock_milestone.assert_any_call(
                 2, "ABORT_REQUESTED", "ABORT immediately due to resource saturation"
             )
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-2"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
 
     def test_04_broadcast_steering_instruction_to_all_workers(self):
         """Verify broadcasting instruction to all workers with --task all."""
@@ -320,18 +342,38 @@ class TestConversationalSteeringTool(unittest.TestCase):
         env1 = orch.send_steer(task_index=0, instruction="First directive")
         self.assertEqual(env1.seq, 1)
 
-        # First check consumes and acknowledges envelope seq 1
+        # First check returns envelope seq 1 without mutating GCS status
         steers = worker.check_steer_instructions()
         self.assertEqual(len(steers), 1)
         self.assertEqual(steers[0].seq, 1)
+
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-0"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "pending")
 
         # Immediate re-check returns empty list (in-memory deduplication)
         steers_again = worker.check_steer_instructions()
         self.assertEqual(len(steers_again), 0)
 
-        # Re-instantiate worker (simulating crash and recovery)
+        # Crash before ack: re-instantiated worker MUST redeliver pending seq 1
+        crashed_worker = self._create_messenger(task_index=0, is_worker=True)
+        steers_redelivered = crashed_worker.check_steer_instructions()
+        self.assertEqual([s.seq for s in steers_redelivered], [1])
+
+        # Explicit ack after apply transitions storage to acknowledged
+        self.assertTrue(crashed_worker.ack_steer_instruction(1))
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
+
+        # Re-instantiate worker after ack: must NOT redeliver acknowledged seq 1
         recovered_worker = self._create_messenger(task_index=0, is_worker=True)
-        # Should not re-deliver already ACKNOWLEDGED envelope seq 1
         steers_recovered = recovered_worker.check_steer_instructions()
         self.assertEqual(len(steers_recovered), 0)
 
@@ -409,6 +451,17 @@ class TestConversationalSteeringTool(unittest.TestCase):
         res = asyncio.run(pre_hook(tool_call))
         self.assertTrue(res.allow)
         self.assertEqual(res.custom_context, steer_text)
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-3"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "acknowledged")
 
     def test_10_mailbox_cleanup_upon_session_completion(self):
         """Verify that ephemeral mailbox envelopes are completely purged on session cleanup."""
@@ -633,6 +686,210 @@ class TestConversationalSteeringTool(unittest.TestCase):
         self.assertTrue(callable(mc_list))
         self.assertTrue(callable(mc_reply))
         self.assertTrue(callable(mc_steer))
+
+    def test_19_mixed_normal_and_abort_batch_acks_only_abort_and_releases_normal(self):
+        orch = self._create_messenger(is_worker=False)
+        worker = self._create_messenger(task_index=5, is_worker=True)
+        orch.send_steer(task_index=5, instruction="Check edge case")
+        orch.send_steer(task_index=5, instruction="ABORT immediately")
+
+        fake_hooks = FakeHooks()
+        fake_types = MagicMock()
+        fake_types.HookResult = FakeHookResult
+        pre_hook = create_agent_hooks(
+            messenger=worker,
+            task_index=5,
+            tracker=StagnancyTracker(),
+            hooks_module=fake_hooks,
+            types_module=fake_types,
+        )[0]
+
+        tool_call = MagicMock()
+        tool_call.name = "run_command"
+        tool_call.args = {"command": "pytest"}
+
+        with patch("cloud_worker.emit_milestone") as mock_milestone:
+            res = asyncio.run(pre_hook(tool_call))
+            self.assertFalse(res.allow)
+            phases = [call.args[1] for call in mock_milestone.call_args_list]
+            self.assertIn("ABORT_REQUESTED", phases)
+            self.assertNotIn("STEER_APPLIED", phases)
+
+        inbox = (
+            self.storage_root / self.bucket_name / "swarms" / self.session_id / "tasks" / "task-5" / "inbox"
+        )
+        self.assertEqual(json.loads((inbox / "0001_steer.json").read_text(encoding="utf-8"))["status"], "pending")
+        self.assertEqual(json.loads((inbox / "0002_steer.json").read_text(encoding="utf-8"))["status"], "acknowledged")
+        self.assertEqual([s.seq for s in worker.check_steer_instructions()], [1])
+
+    def test_20_hook_result_typeerror_fallback_skips_steer_applied_and_releases_steer(self):
+        class MinimalHookResult:
+            def __init__(self, allow=True, error_message=""):
+                self.allow = allow
+                self.error_message = error_message
+
+        orch = self._create_messenger(is_worker=False)
+        worker = self._create_messenger(task_index=6, is_worker=True)
+        orch.send_steer(task_index=6, instruction="Use BFS")
+
+        fake_hooks = FakeHooks()
+        fake_types = MagicMock()
+        fake_types.HookResult = MinimalHookResult
+        pre_hook = create_agent_hooks(
+            messenger=worker,
+            task_index=6,
+            tracker=StagnancyTracker(),
+            hooks_module=fake_hooks,
+            types_module=fake_types,
+        )[0]
+
+        tool_call = MagicMock()
+        tool_call.name = "run_command"
+        tool_call.args = {"command": "echo ok"}
+
+        with patch("cloud_worker.emit_milestone") as mock_milestone:
+            res = asyncio.run(pre_hook(tool_call))
+            self.assertTrue(res.allow)
+            phases = [call.args[1] for call in mock_milestone.call_args_list]
+            self.assertNotIn("STEER_APPLIED", phases)
+
+        steer_path = (
+            self.storage_root
+            / self.bucket_name
+            / "swarms"
+            / self.session_id
+            / "tasks"
+            / "task-6"
+            / "inbox"
+            / "0001_steer.json"
+        )
+        self.assertEqual(json.loads(steer_path.read_text(encoding="utf-8"))["status"], "pending")
+        self.assertEqual([s.seq for s in worker.check_steer_instructions()], [1])
+
+    def test_21_cloud_worker_post_task_late_steer_and_abort_handling(self):
+        import subprocess
+        import cloud_worker
+
+        orig_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp_ws:
+            ws_root = Path(tmp_ws)
+            expected_repo_dir = ws_root / "repo-task-0"
+            captured_heads: dict[str, str] = {}
+
+            def fake_clone(*, repo_dir, **_kwargs):
+                subprocess.run(["git", "init", "-b", "main", str(repo_dir)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"], check=True)
+                (repo_dir / "README.md").write_text("init\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo_dir), "add", "README.md"], check=True)
+                subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
+                captured_heads["before"] = subprocess.run(
+                    ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            orch_late = StorageMessenger(
+                bucket_name=self.bucket_name,
+                session_id="worker-late-sess",
+                task_index=0,
+                is_worker=False,
+                local_dir=self.storage_root,
+            )
+            orch_late.send_steer(task_index=0, instruction="Post-exit steer should stay pending")
+
+            def fake_exec_late(**kwargs):
+                (kwargs["repo_dir"] / "README.md").write_text("edited\n", encoding="utf-8")
+                return ("PASS", "agent completed")
+
+            env_late = {
+                "CLOUD_RUN_TASK_INDEX": "0",
+                "REPO_URL": "https://example.com/repo.git",
+                "TASK_BRIEF": "Test late steer",
+                "SWARM_SESSION_ID": "worker-late-sess",
+                "GCS_BUCKET": self.bucket_name,
+                "STORAGE_MESSENGER_LOCAL_DIR": str(self.storage_root),
+                "USE_VERTEX_AI": "0",
+                "GEMINI_API_KEY": "fake-key",
+            }
+            fake_uploader = MagicMock()
+            fake_uploader.upload_run_artifacts.return_value = {
+                "status.json": "gs://b/status.json",
+                "patch.diff": "gs://b/patch.diff",
+            }
+
+            try:
+                with patch.dict(os.environ, env_late, clear=False), \
+                     patch.dict(sys.modules, {"storage_uploader": fake_uploader}), \
+                     patch.object(cloud_worker.tempfile, "gettempdir", return_value=str(ws_root)), \
+                     patch.object(cloud_worker, "clone_and_checkout_task", side_effect=fake_clone), \
+                     patch.object(cloud_worker, "execute_task", side_effect=fake_exec_late), \
+                     patch("sys.stdout", new_callable=io.StringIO) as out_late:
+                    cloud_worker.main()
+                self.assertNotIn("[Steering Instructions Applied]", out_late.getvalue())
+                late_path = (
+                    self.storage_root
+                    / self.bucket_name
+                    / "swarms"
+                    / "worker-late-sess"
+                    / "tasks"
+                    / "task-0"
+                    / "inbox"
+                    / "0001_steer.json"
+                )
+                self.assertEqual(json.loads(late_path.read_text(encoding="utf-8"))["status"], "pending")
+
+                orch_abort = StorageMessenger(
+                    bucket_name=self.bucket_name,
+                    session_id="worker-abort-sess",
+                    task_index=0,
+                    is_worker=False,
+                    local_dir=self.storage_root,
+                )
+                orch_abort.send_steer(task_index=0, instruction="Normal steer before abort")
+                orch_abort.send_steer(task_index=0, instruction="ABORT post-exit")
+
+                def fake_exec_abort(**kwargs):
+                    (kwargs["repo_dir"] / "uncommitted.txt").write_text("should not commit\n", encoding="utf-8")
+                    return ("PASS", "agent completed")
+
+                env_abort = dict(env_late, SWARM_SESSION_ID="worker-abort-sess")
+                fake_uploader.reset_mock()
+                fake_uploader.upload_run_artifacts.return_value = {"status.json": "gs://b/status.json"}
+                with patch.dict(os.environ, env_abort, clear=False), \
+                     patch.dict(sys.modules, {"storage_uploader": fake_uploader}), \
+                     patch.object(cloud_worker.tempfile, "gettempdir", return_value=str(ws_root)), \
+                     patch.object(cloud_worker, "clone_and_checkout_task", side_effect=fake_clone), \
+                     patch.object(cloud_worker, "execute_task", side_effect=fake_exec_abort), \
+                     patch("sys.stdout", new_callable=io.StringIO) as out_abort:
+                    with self.assertRaises(SystemExit) as sys_exit:
+                        cloud_worker.main()
+                self.assertEqual(sys_exit.exception.code, 1)
+                self.assertIn("[STATUS: BLOCKED]", out_abort.getvalue())
+                head_after = subprocess.run(
+                    ["git", "-C", str(expected_repo_dir), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                self.assertEqual(head_after, captured_heads["before"])
+                upload_kwargs = fake_uploader.upload_run_artifacts.call_args.kwargs
+                self.assertEqual(upload_kwargs["status"], "BLOCKED")
+                self.assertEqual(upload_kwargs["candidate_files"], [])
+                abort_inbox = (
+                    self.storage_root
+                    / self.bucket_name
+                    / "swarms"
+                    / "worker-abort-sess"
+                    / "tasks"
+                    / "task-0"
+                    / "inbox"
+                )
+                self.assertEqual(json.loads((abort_inbox / "0001_steer.json").read_text(encoding="utf-8"))["status"], "pending")
+                self.assertEqual(json.loads((abort_inbox / "0002_steer.json").read_text(encoding="utf-8"))["status"], "acknowledged")
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":
