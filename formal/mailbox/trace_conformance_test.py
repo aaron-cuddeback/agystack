@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -15,13 +16,46 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SWARM_SCRIPTS = REPO_ROOT / "skills" / "cloud-swarm" / "scripts"
-if str(SWARM_SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SWARM_SCRIPTS))
+FORMAL_LIB = REPO_ROOT / "formal" / "lib"
+for _path in (SWARM_SCRIPTS, FORMAL_LIB):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
+import tlc_worker_client
 from storage_messenger import PreconditionFailed, StorageMessenger  # noqa: E402
 
 EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 MAILBOX_FORMAL_DIR = Path(__file__).resolve().parent
+
+_STANDALONE_WORKER: tlc_worker_client.TlcWorkerClient | None = None
+_VERIFIED_JAR_FINGERPRINTS: set[tuple[Path, int, int]] = set()
+
+
+def _shutdown_standalone_worker() -> None:
+    global _STANDALONE_WORKER
+    if _STANDALONE_WORKER is not None:
+        worker = _STANDALONE_WORKER
+        _STANDALONE_WORKER = None
+        worker.close()
+
+
+atexit.register(_shutdown_standalone_worker)
+
+
+def tearDownModule() -> None:
+    _shutdown_standalone_worker()
+
+
+def _get_standalone_worker(jar: Path) -> tlc_worker_client.TlcWorkerClient:
+    global _STANDALONE_WORKER
+    if _STANDALONE_WORKER is not None and _STANDALONE_WORKER.jar_path != jar:
+        _shutdown_standalone_worker()
+    if _STANDALONE_WORKER is None:
+        _STANDALONE_WORKER = tlc_worker_client.TlcWorkerClient(
+            jar_path=jar,
+            auto_start=True,
+        )
+    return _STANDALONE_WORKER
 
 
 def resolve_tla_jar() -> Path:
@@ -35,12 +69,60 @@ def resolve_tla_jar() -> Path:
 
     for cand in candidates:
         if cand.is_file():
+            resolved = cand.resolve()
+            st = resolved.stat()
+            fp = (resolved, st.st_size, st.st_mtime_ns)
+            if fp in _VERIFIED_JAR_FINGERPRINTS:
+                return cand
             digest = hashlib.sha256(cand.read_bytes()).hexdigest()
             if digest == EXPECTED_TLA_SHA256:
+                _VERIFIED_JAR_FINGERPRINTS.add(fp)
                 return cand
     raise RuntimeError(
         "tla2tools-1.7.4.jar matching expected SHA-256 not found; run formal/lib/tlc.sh --ensure-jar"
     )
+
+
+def _try_run_via_worker(
+    *,
+    jar: Path,
+    tmp_path: Path,
+    model_dir: Path,
+    tlc_args: list[str],
+) -> str | None:
+    if not tlc_worker_client.is_worker_enabled():
+        return None
+    env_sock = os.environ.get("AGYSTACK_TLC_WORKER_SOCKET", "").strip()
+    try:
+        if env_sock:
+            managed = os.environ.get("AGYSTACK_TLC_WORKER_MANAGED", "").strip() == "1"
+            raw_pf = os.environ.get("AGYSTACK_TLC_WORKER_PID_FILE", "").strip()
+            pid_file = Path(raw_pf) if raw_pf else None
+            raw_ppid = os.environ.get("AGYSTACK_TLC_WORKER_PARENT_PID", "").strip()
+            parent_pid = int(raw_ppid) if raw_ppid.isdigit() else None
+            res = tlc_worker_client.run_tlc_via_worker(
+                socket_path=Path(env_sock),
+                jar_path=jar,
+                cwd=tmp_path,
+                tmpdir=tmp_path,
+                tlc_args=tlc_args,
+                tla_lib=model_dir,
+                auto_start=managed,
+                pid_file=pid_file,
+                parent_pid=parent_pid,
+            )
+            return res.output
+        worker = _get_standalone_worker(jar)
+        res = worker.run_tlc(
+            cwd=tmp_path,
+            tmpdir=tmp_path,
+            tlc_args=tlc_args,
+            tla_lib=model_dir,
+            fallback_to_cold=False,
+        )
+        return res.output
+    except tlc_worker_client.WorkerUnavailableError:
+        return None
 
 
 def validate_tla_trace(
@@ -102,29 +184,41 @@ def validate_tla_trace(
         tla_path.write_text("\n".join(tla_lines), encoding="utf-8")
         cfg_path.write_text("\n".join(cfg_lines), encoding="utf-8")
 
-        res = subprocess.run(
-            [
-                java_bin,
-                "-XX:+UseParallelGC",
-                f"-Djava.io.tmpdir={tmp_path}",
-                f"-DTLA-Library={model_dir}",
-                "-cp",
-                str(jar),
-                "tlc2.TLC",
-                "-workers",
-                "1",
-                "-metadir",
-                str(tmp_path / "states"),
-                "-config",
-                str(cfg_path),
-                str(tla_path),
-            ],
-            cwd=tmp_path,
-            capture_output=True,
-            text=True,
-            check=False,
+        tlc_args = [
+            "-workers",
+            "1",
+            "-metadir",
+            str(tmp_path / "states"),
+            "-config",
+            str(cfg_path),
+            str(tla_path),
+        ]
+        worker_output = _try_run_via_worker(
+            jar=jar,
+            tmp_path=tmp_path,
+            model_dir=model_dir,
+            tlc_args=tlc_args,
         )
-        output = (res.stdout or "") + "\n" + (res.stderr or "")
+        if worker_output is not None:
+            output = worker_output
+        else:
+            res = subprocess.run(
+                [
+                    java_bin,
+                    "-XX:+UseParallelGC",
+                    f"-Djava.io.tmpdir={tmp_path}",
+                    f"-DTLA-Library={model_dir}",
+                    "-cp",
+                    str(jar),
+                    "tlc2.TLC",
+                    *tlc_args,
+                ],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            output = (res.stdout or "") + "\n" + (res.stderr or "")
         if "Error: Invariant TraceNotComplete is violated" in output:
             return True, output
         if "Model checking completed. No error has been found." in output:
