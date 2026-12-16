@@ -46,7 +46,7 @@
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_steer",
-          "sha256": "400cbf759fd788c15c76b927b3fb15aef54d2f4d3c8281d57a7bda1783aa7d94"
+          "sha256": "e599d53d11549192be2eafbca3159388f600f0bc3a8ec1acd3ab7fd5f8d60d00"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
@@ -66,7 +66,7 @@
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.send_question",
-          "sha256": "36d9a66b82b63ec281fdf10b0ca15eeea0a2d637a6a8aa0162cfac5eae59151e"
+          "sha256": "6d9fd45b1319e214ee990bc6b051548d657a8243fa4fcd834ca4928c9e8c2ffc"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
