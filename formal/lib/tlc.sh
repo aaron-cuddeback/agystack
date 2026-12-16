@@ -102,7 +102,7 @@ trap 'rm -rf "${tmp}"' EXIT
 
 ran_via_worker=0
 out=""
-if [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ -n "${AGYSTACK_TLC_WORKER_SOCKET:-}" ]; then
+if [ "$(uname -s)" = "Linux" ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ -n "${AGYSTACK_TLC_WORKER_SOCKET:-}" ]; then
   is_ci=0
   case "${CI:-}" in
     [Tt][Rr][Uu][Ee]|1|[Yy][Ee][Ss]) is_ci=1 ;;

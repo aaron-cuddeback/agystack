@@ -83,17 +83,23 @@ case "${CI:-}" in
   *) ;;
 esac
 
-if [ "${fail}" -eq 0 ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ "${is_ci}" -eq 0 ] && [ -z "${AGYSTACK_TLC_WORKER_SOCKET:-}" ] && [ -f "${worker_client}" ] && command -v python3 >/dev/null 2>&1; then
-  base_tmp=${TMPDIR:-/tmp}
+if [ "${fail}" -eq 0 ] && [ "$(uname -s)" = "Linux" ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ "${is_ci}" -eq 0 ] && [ -z "${AGYSTACK_TLC_WORKER_SOCKET:-}" ] && [ -f "${worker_client}" ] && command -v python3 >/dev/null 2>&1; then
+  base_tmp=${TMPDIR:-}
   base_tmp=${base_tmp%/}
-  if [ -z "${base_tmp}" ] || [ ! -d "${base_tmp}" ]; then
-    base_tmp="/tmp"
+  worker_dir=""
+  if [ -n "${base_tmp}" ] && [ -d "${base_tmp}" ]; then
+    case "${#base_tmp}" in
+      [0-9]|[1-6][0-9]|7[0-5])
+        worker_dir=$(mktemp -d "${base_tmp}/agy-tlc.XXXXXX" 2>/dev/null) || worker_dir=""
+        ;;
+      *)
+        worker_dir=$(unset TMPDIR; mktemp -d 2>/dev/null) || worker_dir=""
+        ;;
+    esac
+  else
+    worker_dir=$(unset TMPDIR; mktemp -d 2>/dev/null) || worker_dir=""
   fi
-  case "${#base_tmp}" in
-    [0-9]|[1-6][0-9]|7[0-5]) ;;
-    *) base_tmp="/tmp" ;;
-  esac
-  if worker_dir=$(mktemp -d "${base_tmp}/agy-tlc.XXXXXX" 2>/dev/null) && [ -n "${worker_dir}" ]; then
+  if [ -n "${worker_dir}" ]; then
     worker_socket="${worker_dir}/tlc.sock"
     worker_pid_file="${worker_dir}/worker.pid"
     worker_started=1

@@ -18,10 +18,13 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.Permission;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -95,6 +98,55 @@ public final class FormalBatchRunner {
             cur = cur.getCause();
         }
         return null;
+    }
+
+    static boolean hasVirtualMachineError(Throwable start) {
+        if (start == null) {
+            return false;
+        }
+        IdentityHashMap<Throwable, Boolean> seen = new IdentityHashMap<>();
+        ArrayDeque<Throwable> stack = new ArrayDeque<>();
+        stack.push(start);
+        while (!stack.isEmpty()) {
+            Throwable cur = stack.pop();
+            if (cur == null || seen.containsKey(cur)) {
+                continue;
+            }
+            seen.put(cur, Boolean.TRUE);
+            if (cur instanceof VirtualMachineError) {
+                return true;
+            }
+            Throwable cause = cur.getCause();
+            if (cause != null) {
+                stack.push(cause);
+            }
+            for (Throwable sup : cur.getSuppressed()) {
+                if (sup != null) {
+                    stack.push(sup);
+                }
+            }
+        }
+        return false;
+    }
+
+    private static Object readFileKey(Path path) {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).fileKey();
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean readyMarkerMatchesPid(Path readyPath, int expectedPid) {
+        try {
+            if (Files.isSymbolicLink(readyPath) || !Files.isRegularFile(readyPath)) {
+                return false;
+            }
+            String raw = Files.readString(readyPath, StandardCharsets.UTF_8).trim();
+            return Long.parseLong(raw) == expectedPid;
+        } catch (IOException | NumberFormatException ignored) {
+            return false;
+        }
     }
 
     private static String readStr(DataInputStream in) throws IOException {
@@ -314,7 +366,11 @@ public final class FormalBatchRunner {
 
         System.setOut(capPs);
         System.setErr(capPs);
-        System.setProperty("java.io.tmpdir", tmpdir.isEmpty() ? origTmpdir : tmpdir);
+        if (!tmpdir.isEmpty()) {
+            System.setProperty("java.io.tmpdir", tmpdir);
+        } else if (origTmpdir != null) {
+            System.setProperty("java.io.tmpdir", origTmpdir);
+        }
         if (!tlaLib.isEmpty()) {
             System.setProperty("TLA-Library", tlaLib);
         } else {
@@ -349,7 +405,7 @@ public final class FormalBatchRunner {
             if (trapped != null) {
                 exitCode = trapped;
             } else {
-                if (t instanceof VirtualMachineError) {
+                if (hasVirtualMachineError(t)) {
                     fatalError.set(true);
                 }
                 t.printStackTrace(capPs);
@@ -360,7 +416,11 @@ public final class FormalBatchRunner {
             capPs.flush();
             System.setOut(origOut);
             System.setErr(origErr);
-            System.setProperty("java.io.tmpdir", origTmpdir);
+            if (origTmpdir != null) {
+                System.setProperty("java.io.tmpdir", origTmpdir);
+            } else {
+                System.clearProperty("java.io.tmpdir");
+            }
             if (origTlaLib != null) {
                 System.setProperty("TLA-Library", origTlaLib);
             } else {
@@ -403,7 +463,7 @@ public final class FormalBatchRunner {
 
         final PrintStream origOut = System.out;
         final PrintStream origErr = System.err;
-        final String origTmpdir = System.getProperty("java.io.tmpdir", "/tmp");
+        final String origTmpdir = System.getProperty("java.io.tmpdir");
         final String origTlaLib = System.getProperty("TLA-Library");
         final int selfPid = (int) ProcessHandle.current().pid();
 
@@ -418,6 +478,7 @@ public final class FormalBatchRunner {
             Files.setPosixFilePermissions(sockPath, PosixFilePermissions.fromString("rw-------"));
         } catch (UnsupportedOperationException | IOException ignored) {
         }
+        final Object sockFileKey = readFileKey(sockPath);
 
         final AtomicBoolean pathsUnlinked = new AtomicBoolean(false);
         final Runnable cleanupSocketFiles = () -> {
@@ -426,13 +487,23 @@ public final class FormalBatchRunner {
                     server.close();
                 } catch (IOException ignored) {
                 }
-                try {
-                    Files.deleteIfExists(readyPath);
-                } catch (IOException ignored) {
+                boolean ownsReady = readyMarkerMatchesPid(readyPath, selfPid);
+                boolean readyAbsent = !Files.exists(readyPath, LinkOption.NOFOLLOW_LINKS);
+                Object curSockKey = readFileKey(sockPath);
+                boolean ownsSock = sockFileKey != null
+                    ? sockFileKey.equals(curSockKey)
+                    : ownsReady;
+                if (ownsReady) {
+                    try {
+                        Files.deleteIfExists(readyPath);
+                    } catch (IOException ignored) {
+                    }
                 }
-                try {
-                    Files.deleteIfExists(sockPath);
-                } catch (IOException ignored) {
+                if (ownsSock && (ownsReady || readyAbsent)) {
+                    try {
+                        Files.deleteIfExists(sockPath);
+                    } catch (IOException ignored) {
+                    }
                 }
             }
         };

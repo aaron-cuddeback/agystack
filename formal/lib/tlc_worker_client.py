@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Pure-Python AF_UNIX client and lifecycle manager for FormalBatchRunner.java."""
 
 from __future__ import annotations
 
@@ -9,6 +8,7 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -31,10 +31,22 @@ FLAG_RECYCLING = 1
 
 MAX_UNIX_SOCKET_BYTES = 104
 RUNNER_JAVA = Path(__file__).resolve().parent / "FormalBatchRunner.java"
+CLASS_FILE_MAGIC = b"\xca\xfe\xba\xbe"
+
+_SYSTEM_PREFIXES = frozenset(
+    {
+        Path("/"),
+        Path("/tmp"),
+        Path("/var"),
+        Path("/private"),
+        Path("/private/tmp"),
+        Path("/private/var"),
+    }
+)
 
 
 class WorkerUnavailableError(RuntimeError):
-    """Raised when the warm FormalBatchRunner JVM cannot serve a request."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -121,9 +133,9 @@ def resolve_compile_cache_dir(env: Mapping[str, str] | None = None) -> Path:
     xdg_cache = source.get("XDG_CACHE_HOME", "").strip()
     if xdg_cache:
         return Path(xdg_cache) / "agystack-tlc-worker"
-    tmp_dir = source.get("TMPDIR", "").strip()
-    base = Path(tmp_dir) if tmp_dir else Path(tempfile.gettempdir())
-    return base / "agystack-tlc-worker"
+    home_override = source.get("HOME", "").strip()
+    home_dir = Path(home_override) if home_override else Path.home()
+    return home_dir / ".cache" / "agystack-tlc-worker"
 
 
 def resolve_tla_jar(env: Mapping[str, str] | None = None) -> Path:
@@ -147,35 +159,208 @@ def resolve_tla_jar(env: Mapping[str, str] | None = None) -> Path:
     )
 
 
+def _resolve_executable(raw: str, *, search_path: str | None, label: str) -> Path:
+    candidate = Path(raw)
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    found = shutil.which(raw, path=search_path)
+    if found:
+        return Path(found)
+    raise WorkerUnavailableError(f"{label} executable not found: {raw}")
+
+
+def resolve_java_executable(
+    *,
+    override: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    source = os.environ if env is None else env
+    search_path = source.get("PATH") or None
+    raw = (override or "").strip() or source.get("JAVA", "").strip() or "java"
+    return _resolve_executable(raw, search_path=search_path, label="java")
+
+
+def resolve_javac_executable(
+    *,
+    override: str | None = None,
+    java_bin: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    source = os.environ if env is None else env
+    search_path = source.get("PATH") or None
+    raw_override = (override or "").strip()
+    if raw_override:
+        return _resolve_executable(raw_override, search_path=search_path, label="javac")
+    env_javac = source.get("JAVAC", "").strip()
+    if env_javac:
+        return _resolve_executable(env_javac, search_path=search_path, label="javac")
+    raw_java = (java_bin or "").strip() or source.get("JAVA", "").strip()
+    if raw_java:
+        java_path = resolve_java_executable(override=raw_java, env=source)
+        sibling_names = ("javac.exe", "javac") if sys.platform == "win32" else ("javac",)
+        for name in sibling_names:
+            sibling = java_path.resolve().parent / name
+            if sibling.is_file() and os.access(sibling, os.X_OK):
+                return sibling
+    return _resolve_executable("javac", search_path=search_path, label="javac")
+
+
 def _resolve_javac_bin(
     javac_bin: str | None = None,
     java_bin: str | None = None,
     env: Mapping[str, str] | None = None,
-) -> str:
-    if javac_bin:
-        return javac_bin
-    source = os.environ if env is None else env
-    env_javac = source.get("JAVAC", "").strip()
-    if env_javac:
-        return env_javac
-    java_exe = java_bin or source.get("JAVA", "").strip()
-    if java_exe:
-        sibling = Path(java_exe).resolve().parent / "javac"
-        if sibling.is_file() and os.access(sibling, os.X_OK):
-            return str(sibling)
-    found = shutil.which("javac")
-    if found:
-        return found
-    raise WorkerUnavailableError("javac not found on PATH")
+) -> Path:
+    return resolve_javac_executable(override=javac_bin, java_bin=java_bin, env=env)
 
 
-def _javac_fingerprint(javac_exe: str) -> str:
+def _javac_fingerprint(javac_exe: Path) -> str:
     try:
-        resolved = Path(javac_exe).resolve()
+        resolved = javac_exe.resolve()
         st = resolved.stat()
     except OSError as exc:
         raise WorkerUnavailableError(f"cannot stat javac {javac_exe}: {exc}") from exc
     return f"{resolved}:{st.st_size}:{st.st_mtime_ns}"
+
+
+def _is_lstat_symlink(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(st.st_mode)
+
+
+def _has_symlink_component(path: Path) -> bool:
+    if _is_lstat_symlink(path):
+        return True
+    for parent in path.parents:
+        if parent in _SYSTEM_PREFIXES:
+            break
+        if _is_lstat_symlink(parent):
+            return True
+    if not path.is_absolute():
+        cur_cwd = Path.cwd()
+        for parent in (cur_cwd, *cur_cwd.parents):
+            if parent in _SYSTEM_PREFIXES:
+                break
+            if _is_lstat_symlink(parent):
+                return True
+    return False
+
+
+def _validate_private_dir(path: Path) -> os.stat_result:
+    if _has_symlink_component(path):
+        raise WorkerUnavailableError(f"refusing symlinked cache path: {path}")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise WorkerUnavailableError(f"cannot lstat cache dir {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise WorkerUnavailableError(f"cache path is not a regular directory: {path}")
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            raise WorkerUnavailableError(f"cache dir not owned by current user: {path}")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o022 != 0:
+            raise WorkerUnavailableError(
+                f"cache dir has unsafe group/world write permissions ({oct(mode)}): {path}"
+            )
+    return st
+
+
+def _validate_private_file(path: Path) -> os.stat_result:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise WorkerUnavailableError(f"cannot lstat cache file {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise WorkerUnavailableError(f"cache entry is not a regular file: {path}")
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            raise WorkerUnavailableError(f"cache file not owned by current user: {path}")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o022 != 0:
+            raise WorkerUnavailableError(
+                f"cache file has unsafe group/world write permissions ({oct(mode)}): {path}"
+            )
+    return st
+
+
+def _ensure_secure_cache_root(cache_root: Path) -> None:
+    if _has_symlink_component(cache_root):
+        raise WorkerUnavailableError(f"refusing symlinked cache path: {cache_root}")
+    try:
+        os.lstat(cache_root)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    except OSError as exc:
+        raise WorkerUnavailableError(f"cannot inspect cache dir {cache_root}: {exc}") from exc
+
+    if not exists:
+        parent = cache_root.parent
+        if os.name == "posix":
+            try:
+                pst = os.lstat(parent)
+                pmode = stat.S_IMODE(pst.st_mode)
+                if (pmode & 0o002 != 0) and not (pmode & stat.S_ISVTX):
+                    raise WorkerUnavailableError(
+                        f"cache parent dir is world-writable without sticky bit ({oct(pmode)}): {parent}"
+                    )
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise WorkerUnavailableError(f"cannot inspect cache parent {parent}: {exc}") from exc
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            cache_root.mkdir(mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise WorkerUnavailableError(f"unable to create cache dir {cache_root}: {exc}") from exc
+
+    st = _validate_private_dir(cache_root)
+    if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o700:
+        try:
+            os.chmod(cache_root, 0o700)
+        except OSError as exc:
+            raise WorkerUnavailableError(f"unable to enforce 0700 on {cache_root}: {exc}") from exc
+        _validate_private_dir(cache_root)
+
+
+def _check_compiled_dir(target_dir: Path, expected_sha256: str) -> bool:
+    try:
+        os.lstat(target_dir)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise WorkerUnavailableError(f"cannot inspect compiled dir {target_dir}: {exc}") from exc
+
+    st = _validate_private_dir(target_dir)
+    if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o700:
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError as exc:
+            raise WorkerUnavailableError(f"unable to enforce 0700 on {target_dir}: {exc}") from exc
+
+    try:
+        entries = list(target_dir.iterdir())
+    except OSError as exc:
+        raise WorkerUnavailableError(f"cannot read compiled dir {target_dir}: {exc}") from exc
+    for entry in entries:
+        _validate_private_file(entry)
+
+    marker = target_dir / ".compiled.ok"
+    class_file = target_dir / "FormalBatchRunner.class"
+    if not marker.is_file() or not class_file.is_file():
+        return False
+    try:
+        marker_text = marker.read_text(encoding="utf-8").strip()
+        with open(class_file, "rb") as handle:
+            magic = handle.read(4)
+    except (OSError, UnicodeDecodeError):
+        return False
+    return marker_text == expected_sha256 and magic == CLASS_FILE_MAGIC
 
 
 def ensure_runner_compiled(
@@ -189,27 +374,25 @@ def ensure_runner_compiled(
         raise WorkerUnavailableError(f"missing runner source: {RUNNER_JAVA}")
 
     cache_root = cache_dir if cache_dir is not None else resolve_compile_cache_dir(env)
+    _ensure_secure_cache_root(cache_root)
+
     source_bytes = RUNNER_JAVA.read_bytes()
-    source_hash = hashlib.sha256(source_bytes).hexdigest()[:16]
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
 
-    javac_exe = _resolve_javac_bin(javac_bin=javac_bin, java_bin=java_bin, env=env)
+    javac_exe = resolve_javac_executable(override=javac_bin, java_bin=java_bin, env=env)
     ver_tag = _javac_fingerprint(javac_exe)
-    key = hashlib.sha256(f"{source_hash}:{ver_tag}".encode("utf-8")).hexdigest()[:16]
+    key = hashlib.sha256(f"{source_sha256}:{ver_tag}".encode("utf-8")).hexdigest()[:16]
     target_dir = cache_root / key
-    marker = target_dir / ".compiled.ok"
-    class_file = target_dir / "FormalBatchRunner.class"
-    if marker.is_file() and class_file.is_file():
-        return target_dir
 
-    try:
-        cache_root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise WorkerUnavailableError(f"unable to create cache dir {cache_root}: {exc}") from exc
+    if _check_compiled_dir(target_dir, source_sha256):
+        return target_dir
 
     build_dir = Path(tempfile.mkdtemp(prefix=".build-", dir=str(cache_root)))
     try:
+        if os.name == "posix":
+            os.chmod(build_dir, 0o700)
         proc = subprocess.run(
-            [javac_exe, "-d", str(build_dir), str(RUNNER_JAVA)],
+            [str(javac_exe), "-d", str(build_dir), str(RUNNER_JAVA)],
             capture_output=True,
             text=True,
             check=False,
@@ -218,15 +401,35 @@ def ensure_runner_compiled(
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
             raise WorkerUnavailableError(f"javac failed ({proc.returncode}): {detail[:400]}")
-        (build_dir / ".compiled.ok").write_text(f"{source_hash}\n", encoding="utf-8")
+        (build_dir / ".compiled.ok").write_text(f"{source_sha256}\n", encoding="utf-8")
+        if os.name == "posix":
+            for built_file in build_dir.iterdir():
+                os.chmod(built_file, 0o600)
+            os.chmod(build_dir, 0o700)
         try:
             os.rename(build_dir, target_dir)
         except OSError:
-            if marker.is_file() and class_file.is_file():
+            if _check_compiled_dir(target_dir, source_sha256):
                 shutil.rmtree(build_dir, ignore_errors=True)
                 return target_dir
-            shutil.rmtree(target_dir, ignore_errors=True)
-            os.rename(build_dir, target_dir)
+            _validate_private_dir(target_dir)
+            stale_dir = Path(tempfile.mkdtemp(prefix=".stale-", dir=str(cache_root)))
+            stale_dir.rmdir()
+            try:
+                os.rename(target_dir, stale_dir)
+            except FileNotFoundError:
+                pass
+            try:
+                os.rename(build_dir, target_dir)
+            except OSError:
+                if _check_compiled_dir(target_dir, source_sha256):
+                    shutil.rmtree(build_dir, ignore_errors=True)
+                    return target_dir
+                raise
+            finally:
+                shutil.rmtree(stale_dir, ignore_errors=True)
+        if not _check_compiled_dir(target_dir, source_sha256):
+            raise WorkerUnavailableError(f"compiled cache verification failed for {target_dir}")
         return target_dir
     except Exception:
         shutil.rmtree(build_dir, ignore_errors=True)
@@ -341,6 +544,22 @@ def _read_pid(path: Path) -> int | None:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        import ctypes
+
+        process_query_limited_information = 0x1000
+        still_active = 259
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return int(exit_code.value) == still_active
+        finally:
+            kernel32.CloseHandle(handle)
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.is_file():
         try:
@@ -361,19 +580,48 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _acquire_file_lock(lock_path: Path) -> BinaryIO:
-    import fcntl
+def _signal_pid(pid: int, sig: int) -> None:
+    if sys.platform == "win32" or pid <= 0:
+        return
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
 
+
+def _acquire_file_lock(lock_path: Path) -> BinaryIO:
     handle = open(lock_path, "a+b")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except Exception:
+        handle.close()
+        raise
     return handle
 
 
 def _release_file_lock(handle: BinaryIO) -> None:
-    import fcntl
-
     try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     finally:
         handle.close()
 
@@ -396,6 +644,48 @@ def _reap_active_procs(target_pids: set[int] | None = None, wait_timeout: float 
     _ACTIVE_PROCS[:] = remaining
 
 
+def _terminate_pids(pids: set[int], *, timeout: float = 3.0, grace: float = 0.0) -> None:
+    tracked_pids = {pid for pid in pids if pid > 0 and pid != os.getpid()}
+    if not tracked_pids:
+        return
+    remaining = set(tracked_pids)
+    if grace > 0.0:
+        grace_deadline = time.monotonic() + grace
+        while remaining and time.monotonic() < grace_deadline:
+            _reap_active_procs(tracked_pids)
+            remaining = {pid for pid in remaining if _pid_alive(pid)}
+            if not remaining:
+                break
+            time.sleep(0.02)
+
+    _reap_active_procs(tracked_pids)
+    remaining = {pid for pid in remaining if _pid_alive(pid)}
+    if remaining:
+        for pid in list(remaining):
+            _signal_pid(pid, signal.SIGTERM)
+        term_deadline = time.monotonic() + max(0.5, timeout - grace)
+        while remaining and time.monotonic() < term_deadline:
+            _reap_active_procs(tracked_pids)
+            remaining = {pid for pid in remaining if _pid_alive(pid)}
+            if not remaining:
+                break
+            time.sleep(0.02)
+
+    if remaining:
+        kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        for pid in list(remaining):
+            _signal_pid(pid, kill_sig)
+        kill_deadline = time.monotonic() + 1.0
+        while remaining and time.monotonic() < kill_deadline:
+            _reap_active_procs(tracked_pids)
+            remaining = {pid for pid in remaining if _pid_alive(pid)}
+            if not remaining:
+                break
+            time.sleep(0.02)
+
+    _reap_active_procs(tracked_pids, wait_timeout=0.5)
+
+
 def start_worker(
     socket_path: Path,
     jar_path: Path,
@@ -412,7 +702,7 @@ def start_worker(
     env: Mapping[str, str] | None = None,
 ) -> int:
     _reap_active_procs()
-    if not is_worker_supported(platform=platform, env=env):
+    if sys.platform == "win32" or not is_worker_supported(platform=platform, env=env):
         raise WorkerUnavailableError("warm TLC worker disabled on this platform or CI environment")
     _check_socket_path(socket_path)
     if not socket_path.parent.is_dir() or socket_path.parent.is_symlink():
@@ -426,7 +716,7 @@ def start_worker(
         java_bin=java_bin,
         env=env,
     )
-    java_exe = java_bin or (os.environ if env is None else env).get("JAVA", "").strip() or "java"
+    java_exe = resolve_java_executable(override=java_bin, env=env)
     max_req = resolve_max_requests(env=env, override=max_requests)
     idle_sec = resolve_idle_seconds(env=env, override=idle_seconds)
     ppid = 0 if parent_pid is None else max(0, int(parent_pid))
@@ -446,6 +736,15 @@ def start_worker(
                 _write_pid_file(pid_file, existing[0])
             return existing[0]
 
+        stale_pids: set[int] = set()
+        for p_path in (ready_path, pid_file):
+            if p_path is not None:
+                found = _read_pid(p_path)
+                if found is not None and found != os.getpid():
+                    stale_pids.add(found)
+        if stale_pids:
+            _terminate_pids(stale_pids, timeout=2.0, grace=0.05)
+
         for stale in (ready_path, socket_path):
             try:
                 stale.unlink()
@@ -455,7 +754,7 @@ def start_worker(
                 raise WorkerUnavailableError(f"cannot remove stale path {stale}: {exc}") from exc
 
         cmd = [
-            java_exe,
+            str(java_exe),
             "-XX:+UseParallelGC",
             "-XX:TieredStopAtLevel=1",
             "-Djava.security.manager=allow",
@@ -518,73 +817,55 @@ def stop_worker(
     pid_file: Path | None = None,
     timeout: float = 5.0,
 ) -> None:
+    if sys.platform == "win32":
+        return
+
     ready_path = Path(f"{socket_path}.ready")
     lock_path = Path(f"{socket_path}.lock")
-    pids: set[int] = set()
-
-    for p_path in (ready_path, pid_file):
-        if p_path is not None:
-            found = _read_pid(p_path)
-            if found is not None:
-                pids.add(found)
+    lock_handle: BinaryIO | None = None
+    if lock_path.parent.is_dir() and not lock_path.parent.is_symlink():
+        try:
+            lock_handle = _acquire_file_lock(lock_path)
+        except FileNotFoundError:
+            lock_handle = None
+        except OSError:
+            lock_handle = None
 
     try:
-        sock = _connect_unix(socket_path, timeout=1.5)
-    except WorkerUnavailableError:
-        sock = None
+        pids: set[int] = set()
+        for p_path in (ready_path, pid_file):
+            if p_path is not None:
+                found = _read_pid(p_path)
+                if found is not None and found != os.getpid():
+                    pids.add(found)
 
-    if sock is not None:
         try:
-            sock.sendall(struct.pack(">i", OP_SHUTDOWN))
-            _exit_code, worker_pid, _flags, _payload = _read_response(sock)
-            if worker_pid > 0:
-                pids.add(worker_pid)
-        except (OSError, EOFError, struct.error, WorkerUnavailableError):
-            pass
-        finally:
-            sock.close()
+            sock = _connect_unix(socket_path, timeout=1.5)
+        except WorkerUnavailableError:
+            sock = None
 
-    tracked_pids = set(pids)
-    grace_deadline = time.monotonic() + min(timeout, 2.0)
-    while pids and time.monotonic() < grace_deadline:
-        _reap_active_procs(tracked_pids)
-        alive = {pid for pid in pids if _pid_alive(pid)}
-        if not alive:
-            pids.clear()
-            break
-        time.sleep(0.02)
+        if sock is not None:
+            try:
+                sock.sendall(struct.pack(">i", OP_SHUTDOWN))
+                _exit_code, worker_pid, _flags, _payload = _read_response(sock)
+                if worker_pid > 0 and worker_pid != os.getpid():
+                    pids.add(worker_pid)
+            except (OSError, EOFError, struct.error, WorkerUnavailableError):
+                pass
+            finally:
+                sock.close()
 
-    if pids:
-        for pid in list(pids):
-            if _pid_alive(pid):
+        _terminate_pids(pids, timeout=timeout, grace=min(timeout, 2.0))
+
+        for path in (ready_path, socket_path, pid_file):
+            if path is not None:
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    path.unlink()
                 except OSError:
                     pass
-        term_deadline = time.monotonic() + max(0.5, timeout - 2.0)
-        while time.monotonic() < term_deadline:
-            _reap_active_procs(tracked_pids)
-            alive = {pid for pid in pids if _pid_alive(pid)}
-            if not alive:
-                pids.clear()
-                break
-            time.sleep(0.02)
-
-    kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-    for pid in list(pids):
-        if _pid_alive(pid):
-            try:
-                os.kill(pid, kill_sig)
-            except OSError:
-                pass
-    _reap_active_procs(tracked_pids, wait_timeout=0.5)
-
-    for path in (ready_path, socket_path, lock_path, pid_file):
-        if path is not None:
-            try:
-                path.unlink()
-            except OSError:
-                pass
+    finally:
+        if lock_handle is not None:
+            _release_file_lock(lock_handle)
 
 
 def _send_tlc_once(
@@ -643,7 +924,7 @@ def run_tlc_via_worker(
     platform: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> TlcRunResult:
-    if not is_worker_supported(platform=platform, env=env):
+    if sys.platform == "win32" or not is_worker_supported(platform=platform, env=env):
         raise WorkerUnavailableError("warm TLC worker disabled on this platform or CI environment")
 
     if not auto_start:
@@ -713,9 +994,9 @@ def run_tlc_cold(
     env: Mapping[str, str] | None = None,
 ) -> TlcRunResult:
     source = os.environ if env is None else env
-    java_exe = java_bin or source.get("JAVA", "").strip() or "java"
+    java_exe = resolve_java_executable(override=java_bin, env=source)
     cmd = [
-        java_exe,
+        str(java_exe),
         "-XX:+UseParallelGC",
         f"-Djava.io.tmpdir={tmpdir}",
     ]
@@ -819,18 +1100,20 @@ def _create_short_socket_dir(env: Mapping[str, str] | None = None) -> Path:
     env_tmp = source.get("TMPDIR", "").strip()
     if env_tmp and len(os.fsencode(env_tmp)) <= 70 and Path(env_tmp).is_dir():
         candidates.append(env_tmp)
-    candidates.append("/tmp")
+    sys_tmp = tempfile.gettempdir()
+    if sys_tmp not in candidates and len(os.fsencode(sys_tmp)) <= 70 and Path(sys_tmp).is_dir():
+        candidates.append(sys_tmp)
+    if os.name == "posix" and "/tmp" not in candidates and Path("/tmp").is_dir():
+        candidates.append("/tmp")
     for base in candidates:
         cand = Path(tempfile.mkdtemp(prefix="agy-tlc-", dir=base))
         if len(os.fsencode(cand / "tlc.sock")) <= MAX_UNIX_SOCKET_BYTES:
             return cand
         shutil.rmtree(cand, ignore_errors=True)
-    return Path(tempfile.mkdtemp(prefix="agy-tlc-", dir="/tmp"))
+    return Path(tempfile.mkdtemp(prefix="agy-tlc-"))
 
 
 class TlcWorkerClient:
-    """Process-scoped warm TLC worker client with automatic recycling and cleanup."""
-
     def __init__(
         self,
         *,
@@ -843,6 +1126,7 @@ class TlcWorkerClient:
         java_bin: str | None = None,
         javac_bin: str | None = None,
         auto_start: bool = True,
+        platform: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> None:
         self.jar_path = jar_path
@@ -853,12 +1137,17 @@ class TlcWorkerClient:
         self.java_bin = java_bin
         self.javac_bin = javac_bin
         self.auto_start = auto_start
+        self.platform = platform
         self.env = env
         self._owned_dir: Path | None = None
         if socket_path is None:
-            self._owned_dir = _create_short_socket_dir(env=env)
-            self.socket_path = self._owned_dir / "tlc.sock"
-            self.pid_file: Path | None = self._owned_dir / "worker.pid"
+            if sys.platform != "win32" and is_worker_supported(platform=platform, env=env):
+                self._owned_dir = _create_short_socket_dir(env=env)
+                self.socket_path: Path | None = self._owned_dir / "tlc.sock"
+                self.pid_file: Path | None = self._owned_dir / "worker.pid"
+            else:
+                self.socket_path = None
+                self.pid_file = None
         else:
             self.socket_path = socket_path
             self.pid_file = None
@@ -888,7 +1177,12 @@ class TlcWorkerClient:
     ) -> TlcRunResult:
         if self._closed:
             raise WorkerUnavailableError("TlcWorkerClient is already closed")
+        effective_platform = self.platform if platform is None else platform
         try:
+            if self.socket_path is None:
+                raise WorkerUnavailableError(
+                    "warm TLC worker disabled on this platform or CI environment"
+                )
             return run_tlc_via_worker(
                 socket_path=self.socket_path,
                 jar_path=self.jar_path,
@@ -905,7 +1199,7 @@ class TlcWorkerClient:
                 java_bin=self.java_bin,
                 javac_bin=self.javac_bin,
                 request_timeout=request_timeout,
-                platform=platform,
+                platform=effective_platform,
                 env=self.env,
             )
         except WorkerUnavailableError:
@@ -926,7 +1220,8 @@ class TlcWorkerClient:
             return
         self._closed = True
         try:
-            stop_worker(self.socket_path, pid_file=self.pid_file)
+            if self.socket_path is not None:
+                stop_worker(self.socket_path, pid_file=self.pid_file)
         finally:
             if self._owned_dir is not None:
                 shutil.rmtree(self._owned_dir, ignore_errors=True)
