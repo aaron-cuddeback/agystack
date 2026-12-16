@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from types import TracebackType
+from typing import Any, BinaryIO, IO, Sequence
 
 _SETUP_RUNTIME_LOAD_SEQ = itertools.count(1)
 
@@ -241,6 +243,16 @@ _HEX_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _GIT_OBJECT_TYPES = frozenset({"blob", "tree", "commit", "tag"})
 
 
+def _display_path(value: str) -> str:
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        return value.encode("utf-8", errors="surrogateescape").decode(
+            "utf-8", errors="backslashreplace"
+        )
+
+
 def _run_git(
     repo: Path, args: Sequence[str], *, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
@@ -249,18 +261,25 @@ def _run_git(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors="surrogateescape",
         check=False,
     )
     if check and proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+        detail = _display_path(
+            proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        )
+        raise RuntimeError(f"git {_display_path(' '.join(args))} failed: {detail}")
     return proc
 
 
 def _git_show_bytes(repo: Path, ref: str, rel_posix: str) -> bytes | None:
+    spec = f"{ref}:{rel_posix}"
+    spec_bytes = spec.encode("utf-8", errors="surrogateescape")
+    if b"\x00" in spec_bytes:
+        return None
+    spec_arg: str | bytes = spec if os.name == "nt" else spec_bytes
     proc = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{ref}:{rel_posix}"],
+        ["git", "-C", str(repo), "show", spec_arg],
         capture_output=True,
         check=False,
     )
@@ -269,7 +288,7 @@ def _git_show_bytes(repo: Path, ref: str, rel_posix: str) -> bytes | None:
     return proc.stdout
 
 
-def _read_exact(stream: Any, size: int) -> bytes:
+def _read_exact(stream: BinaryIO, size: int) -> bytes:
     if size == 0:
         return b""
     chunks: list[bytes] = []
@@ -291,6 +310,7 @@ class _GitBatchObjectReader:
     def __init__(self, repo_root: Path) -> None:
         self._repo_root = repo_root
         self._proc: subprocess.Popen[bytes] | None = None
+        self._stderr_file: IO[bytes] | None = None
         self._closed = False
         self._served_any = False
         self._not_a_git_repo = False
@@ -298,19 +318,30 @@ class _GitBatchObjectReader:
     def __enter__(self) -> _GitBatchObjectReader:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     def _ensure_started(self) -> subprocess.Popen[bytes]:
         if self._closed:
             raise RuntimeError("_GitBatchObjectReader is closed")
         if self._proc is None:
-            self._proc = subprocess.Popen(
-                ["git", "-C", str(self._repo_root), "cat-file", "--batch"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            stderr_file = tempfile.TemporaryFile()
+            try:
+                self._proc = subprocess.Popen(
+                    ["git", "-C", str(self._repo_root), "cat-file", "--batch"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file,
+                )
+            except BaseException:
+                stderr_file.close()
+                raise
+            self._stderr_file = stderr_file
         return self._proc
 
     def _shutdown_proc(
@@ -320,7 +351,9 @@ class _GitBatchObjectReader:
         terminate_first: bool,
         read_stderr: bool,
     ) -> str:
+        stderr_file = self._stderr_file
         self._proc = None
+        self._stderr_file = None
         stderr_bytes = b""
         try:
             if proc.stdin is not None and not proc.stdin.closed:
@@ -341,14 +374,18 @@ class _GitBatchObjectReader:
                 else:
                     proc.kill()
                     proc.wait(timeout=2)
-            if read_stderr and proc.stderr is not None and not proc.stderr.closed:
+            if read_stderr and stderr_file is not None and not stderr_file.closed:
                 with contextlib.suppress(OSError):
-                    stderr_bytes = proc.stderr.read()
+                    stderr_file.seek(0)
+                    stderr_bytes = stderr_file.read()
         finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
+            for stream in (proc.stdin, proc.stdout):
                 if stream is not None and not stream.closed:
                     with contextlib.suppress(OSError):
                         stream.close()
+            if stderr_file is not None and not stderr_file.closed:
+                with contextlib.suppress(OSError):
+                    stderr_file.close()
         return stderr_bytes.decode("utf-8", errors="replace").strip()
 
     def close(self) -> None:
@@ -367,8 +404,9 @@ class _GitBatchObjectReader:
         proc = self._ensure_started()
         assert proc.stdin is not None and proc.stdout is not None
         io_err: OSError | None = None
+        spec_bytes = spec.encode("utf-8", errors="surrogateescape")
         try:
-            proc.stdin.write(spec.encode("utf-8") + b"\n")
+            proc.stdin.write(spec_bytes + b"\n")
             proc.stdin.flush()
             header_bytes = proc.stdout.readline()
         except OSError as exc:
@@ -389,10 +427,15 @@ class _GitBatchObjectReader:
             raise RuntimeError(f"git cat-file --batch failed: {detail}") from io_err
 
         self._served_any = True
-        header = header_bytes.rstrip(b"\r\n").decode("utf-8", errors="replace")
-        if header in (f"{spec} missing", f"{spec} ambiguous", f"{spec} excluded"):
+        header_line = header_bytes.rstrip(b"\r\n")
+        if header_line in (
+            spec_bytes + b" missing",
+            spec_bytes + b" ambiguous",
+            spec_bytes + b" excluded",
+        ):
             return None
 
+        header = header_line.decode("utf-8", errors="backslashreplace")
         parts = header.split(" ")
         if (
             len(parts) != 3
@@ -476,11 +519,13 @@ def _discover_principle_files(repo_root: Path, target_ref: str | None) -> list[s
         skills_dir = repo_root / "skills"
         if not skills_dir.is_dir():
             return []
+        is_windows = os.name == "nt"
         found: list[str] = []
         with os.scandir(skills_dir) as entries:
             for entry in entries:
+                entry_name = entry.name.lower() if is_windows else entry.name
                 if (
-                    entry.name.startswith("principle-")
+                    entry_name.startswith("principle-")
                     and entry.is_dir()
                     and os.path.isfile(os.path.join(entry.path, "SKILL.md"))
                 ):
@@ -488,15 +533,25 @@ def _discover_principle_files(repo_root: Path, target_ref: str | None) -> list[s
         return sorted(found)
     proc = _run_git(
         repo_root,
-        ["ls-tree", "-r", "--name-only", target_ref, "--", "skills"],
+        [
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            target_ref,
+            "--",
+            "skills",
+        ],
         check=False,
     )
     if proc.returncode != 0:
         return []
     return sorted(
-        line.strip()
-        for line in proc.stdout.splitlines()
-        if re.fullmatch(r"skills/principle-[^/]+/SKILL\.md", line.strip())
+        rel_posix
+        for rel_posix in proc.stdout.split("\x00")
+        if rel_posix and re.fullmatch(r"skills/principle-[^/]+/SKILL\.md", rel_posix)
     )
 
 
@@ -552,7 +607,9 @@ def check_pstack_base_parity(
         )
     for rel in principle_files:
         if rel not in recorded:
-            violations.append(f"Principle file missing from base hashes: {rel}")
+            violations.append(
+                f"Principle file missing from base hashes: {_display_path(rel)}"
+            )
 
     if pstack_dir is not None:
         if not pstack_dir.is_dir():
@@ -626,6 +683,10 @@ def _git_commits_by_path(
     target_sha: str,
     target_paths: set[str],
 ) -> dict[str, list[tuple[str, str]]]:
+    nonce = secrets.token_hex(16)
+    rec_sep = f"\x1e{nonce}:REC\x1e"
+    end_sep = f"\x1f{nonce}:END\x1f"
+    log_format = f"%x1e{nonce}:REC%x1e%H%x00%B%x1f{nonce}:END%x1f"
     proc = _run_git(
         repo_root,
         [
@@ -635,7 +696,7 @@ def _git_commits_by_path(
             "--no-merges",
             "--no-renames",
             "-z",
-            "--format=%x1e%H%x1f%B%x1f",
+            f"--format={log_format}",
             "--name-only",
             f"{base_sha}..{target_sha}",
             "--",
@@ -643,16 +704,20 @@ def _git_commits_by_path(
         ],
     )
     commits_by_path: dict[str, list[tuple[str, str]]] = {}
-    for record in proc.stdout.split("\x1e"):
+    for record in proc.stdout.split(rec_sep):
         if not record:
             continue
-        first_sep = record.find("\x1f")
-        last_sep = record.rfind("\x1f")
-        if first_sep < 0 or last_sep <= first_sep:
-            continue
-        commit_sha = record[:first_sep].strip()
-        message = record[first_sep + 1 : last_sep]
-        tail = record[last_sep + 1 :]
+        header, sep, tail = record.partition(end_sep)
+        if not sep:
+            raise RuntimeError(
+                "Malformed git log record while auditing skill commit history"
+            )
+        commit_sha, sha_sep, message = header.partition("\x00")
+        if not sha_sep:
+            raise RuntimeError(
+                "Malformed git log header while auditing skill commit history"
+            )
+        commit_sha = commit_sha.strip()
         if tail.startswith("\x00"):
             tail = tail[1:]
         if tail.startswith("\r\n"):
@@ -720,7 +785,18 @@ def check_fork_pollution(
 
     approved_shas = _extract_approved_pstack_shas(manifest)
     diff_proc = _run_git(
-        repo_root, ["diff", "-z", "--name-only", base_sha, target_sha, "--", "skills"]
+        repo_root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "-z",
+            "--name-only",
+            base_sha,
+            target_sha,
+            "--",
+            "skills",
+        ],
     )
     changed_paths = [p for p in diff_proc.stdout.split("\x00") if p]
     non_exempt_paths = [
@@ -737,13 +813,22 @@ def check_fork_pollution(
         )
         with _use_object_reader(repo_root, object_reader) as active_reader:
             for rel_posix in non_exempt_paths:
+                display_rel = _display_path(rel_posix)
                 commits = commits_by_path.get(rel_posix, [])
                 if not commits:
                     violations.append(
-                        f"{rel_posix}: differs from {base_sha[:12]} with no attributing non-merge commit"
+                        f"{display_rel}: differs from {base_sha[:12]} with no attributing non-merge commit"
                     )
                     continue
-                clean_blob = active_reader.read_blob(base_sha, rel_posix)
+                base_blob = active_reader.read_blob(base_sha, rel_posix)
+                final_blob = active_reader.read_blob(target_sha, rel_posix)
+                if base_blob is None and final_blob is None:
+                    violations.append(
+                        f"{display_rel}: reported changed between {base_sha[:12]} and "
+                        f"{target_sha[:12]} but blob unreadable at both base and target"
+                    )
+                    continue
+                clean_blob = base_blob
                 unapproved: list[str] = []
                 for commit_sha, message in reversed(commits):
                     cur_blob = active_reader.read_blob(commit_sha, rel_posix)
@@ -759,30 +844,59 @@ def check_fork_pollution(
                         unapproved.clear()
                     else:
                         unapproved.append(commit_sha[:12])
-                final_blob = active_reader.read_blob(target_sha, rel_posix)
                 if final_blob == clean_blob:
                     unapproved.clear()
                 elif unapproved:
                     violations.append(
-                        f"{rel_posix}: modified in commit(s) {', '.join(unapproved)} without "
+                        f"{display_rel}: modified in commit(s) {', '.join(unapproved)} without "
                         f"matching Upstream-Pstack-Commit trailer"
                     )
                 else:
                     violations.append(
-                        f"{rel_posix}: blob at {target_sha[:12]} diverges from approved "
+                        f"{display_rel}: blob at {target_sha[:12]} diverges from approved "
                         f"watermark (unattributed merge edit)"
                     )
 
     if target_ref is None:
         wt_diff = _run_git(
-            repo_root, ["diff", "-z", "--name-only", "HEAD", "--", "skills"]
+            repo_root,
+            [
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "-z",
+                "--name-only",
+                "HEAD",
+                "--",
+                "skills",
+            ],
         )
         wt_cached = _run_git(
-            repo_root, ["diff", "-z", "--cached", "--name-only", "HEAD", "--", "skills"]
+            repo_root,
+            [
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "-z",
+                "--cached",
+                "--name-only",
+                "HEAD",
+                "--",
+                "skills",
+            ],
         )
         wt_untracked = _run_git(
             repo_root,
-            ["ls-files", "-z", "--others", "--exclude-standard", "--", "skills"],
+            [
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "skills",
+            ],
         )
         dirty_paths = {
             p
@@ -796,7 +910,7 @@ def check_fork_pollution(
         for rel_posix in sorted(dirty_paths):
             if not is_exempt_skill_path(rel_posix):
                 violations.append(
-                    f"{rel_posix}: uncommitted modification on pstack-origin skill"
+                    f"{_display_path(rel_posix)}: uncommitted modification on pstack-origin skill"
                 )
 
     if violations:
@@ -844,6 +958,7 @@ def _walk_markdown_rel_paths(
     root = repo_root / top_dir
     if not root.is_dir():
         return []
+    is_windows = os.name == "nt"
     rel_paths: list[str] = []
     repo_str = str(repo_root)
     for dirpath, dirnames, filenames in os.walk(root):
@@ -860,7 +975,9 @@ def _walk_markdown_rel_paths(
             and not (is_skills_root and dname not in _LAYER2_SKILL_TOP_DIRS)
         ]
         for fname in filenames:
-            if not fname.endswith(".md"):
+            if not (
+                fname.lower().endswith(".md") if is_windows else fname.endswith(".md")
+            ):
                 continue
             rel_posix = f"{rel_dir}/{fname}" if rel_dir else fname
             if (
@@ -870,7 +987,10 @@ def _walk_markdown_rel_paths(
             ):
                 continue
             rel_paths.append(rel_posix)
-    rel_paths.sort(key=lambda p: p.split("/"))
+    if is_windows:
+        rel_paths.sort(key=lambda p: p.lower().split("/"))
+    else:
+        rel_paths.sort(key=lambda p: p.split("/"))
     return rel_paths
 
 
@@ -891,21 +1011,35 @@ def _iter_markdown_docs(
 
     proc = _run_git(
         repo_root,
-        ["ls-tree", "-r", "--name-only", target_ref, "--", "skills", "rules", "agents"],
+        [
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            target_ref,
+            "--",
+            "skills",
+            "rules",
+            "agents",
+        ],
     )
     rel_paths = [
         rel_posix
-        for raw in sorted(proc.stdout.splitlines())
-        if (rel_posix := raw.strip()).endswith(".md")
-        and not _is_excluded_doc(Path(rel_posix))
+        for rel_posix in sorted(p for p in proc.stdout.split("\x00") if p)
+        if rel_posix.endswith(".md") and not _is_excluded_doc(Path(rel_posix))
     ]
     if not rel_paths:
         return docs
     with _use_object_reader(repo_root, object_reader) as active_reader:
         for rel_posix in rel_paths:
             blob = active_reader.read_blob(target_ref, rel_posix)
-            if blob is not None:
-                docs.append((rel_posix, blob.decode("utf-8")))
+            if blob is None:
+                raise RuntimeError(
+                    f"Unable to read markdown blob {target_ref}:{_display_path(rel_posix)}"
+                )
+            docs.append((rel_posix, blob.decode("utf-8")))
     return docs
 
 
@@ -916,31 +1050,40 @@ def check_cursor_leakage(
     object_reader: _GitBatchObjectReader | None = None,
 ) -> CheckResult:
     """Check 3: Scan skills/, rules/, and agents/ *.md for banned Cursor tokens."""
-    docs = _iter_markdown_docs(repo_root, target_ref, object_reader=object_reader)
+    try:
+        docs = _iter_markdown_docs(repo_root, target_ref, object_reader=object_reader)
+    except RuntimeError as exc:
+        return CheckResult(
+            name="cursor_token_leakage",
+            status=CheckStatus.FAIL,
+            summary=str(exc),
+            violations=[str(exc)],
+        )
     violations: list[str] = []
     for rel_posix, content in docs:
         if not any(tok in content for tok in _CURSOR_LEAKAGE_PREFILTER_TOKENS):
             continue
+        display_rel = _display_path(rel_posix)
         for lineno, line in enumerate(content.splitlines(), 1):
             if not any(tok in line for tok in _CURSOR_LEAKAGE_PREFILTER_TOKENS):
                 continue
             banned_match = BANNED_CURSOR_RE.search(line)
             if banned_match:
                 violations.append(
-                    f"{rel_posix}:{lineno}: banned token {banned_match.group(0)!r}"
+                    f"{display_rel}:{lineno}: banned token {banned_match.group(0)!r}"
                 )
                 continue
             if ".cursor" in line:
                 sanitized = NEGATIVE_CURSOR_GLOB_RE.sub("", line)
                 if DOT_CURSOR_RE.search(sanitized):
                     violations.append(
-                        f"{rel_posix}:{lineno}: unguarded '.cursor' reference"
+                        f"{display_rel}:{lineno}: unguarded '.cursor' reference"
                     )
                     continue
             legacy_match = LEGACY_TOOL_ARG_RE.search(line)
             if legacy_match and not _is_allowed_legacy_mapping_row(rel_posix, line):
                 violations.append(
-                    f"{rel_posix}:{lineno}: banned legacy Cursor token {legacy_match.group(0)!r}"
+                    f"{display_rel}:{lineno}: banned legacy Cursor token {legacy_match.group(0)!r}"
                 )
 
     if violations:
@@ -1164,8 +1307,11 @@ def _iter_layer2_markdown_docs(
     proc = _run_git(
         repo_root,
         [
+            "-c",
+            "core.quotePath=false",
             "ls-tree",
             "-r",
+            "-z",
             "--name-only",
             target_ref,
             "--",
@@ -1179,8 +1325,8 @@ def _iter_layer2_markdown_docs(
     )
     rel_paths = [
         rel_posix
-        for raw in sorted(proc.stdout.splitlines())
-        if (rel_posix := raw.strip()).endswith(".md")
+        for rel_posix in sorted(p for p in proc.stdout.split("\x00") if p)
+        if rel_posix.endswith(".md")
         and not _is_excluded_doc(Path(rel_posix))
         and not (rel_posix.startswith("skills/") and not is_exempt_skill_path(rel_posix))
     ]
@@ -1189,8 +1335,11 @@ def _iter_layer2_markdown_docs(
     with _use_object_reader(repo_root, object_reader) as active_reader:
         for rel_posix in rel_paths:
             blob = active_reader.read_blob(target_ref, rel_posix)
-            if blob is not None:
-                docs.append((rel_posix, blob.decode("utf-8")))
+            if blob is None:
+                raise RuntimeError(
+                    f"Unable to read markdown blob {target_ref}:{_display_path(rel_posix)}"
+                )
+            docs.append((rel_posix, blob.decode("utf-8")))
     return docs
 
 
@@ -1215,17 +1364,18 @@ def check_antigravity_tool_allowlist(
     violations: list[str] = []
 
     for rel_posix, content in docs:
+        display_rel = _display_path(rel_posix)
         tools_line_numbers: set[int] = set()
         if rel_posix.startswith("agents/"):
             tools_with_lines, tools_line_numbers, parse_err = _extract_agent_tools(
                 content
             )
             if parse_err is not None:
-                violations.append(f"{rel_posix}:{parse_err}")
+                violations.append(f"{display_rel}:{parse_err}")
             for lineno, tool_name in tools_with_lines:
                 if tool_name not in ANTIGRAVITY_TOOL_ALLOWLIST:
                     violations.append(
-                        f"{rel_posix}:{lineno}: agent frontmatter tool {tool_name!r} "
+                        f"{display_rel}:{lineno}: agent frontmatter tool {tool_name!r} "
                         f"is not in ANTIGRAVITY_TOOL_ALLOWLIST"
                     )
 
@@ -1246,7 +1396,7 @@ def check_antigravity_tool_allowlist(
                 ):
                     continue
                 violations.append(
-                    f"{rel_posix}:{lineno}: disallowed {pattern_name} ({match.group(0)!r})"
+                    f"{display_rel}:{lineno}: disallowed {pattern_name} ({match.group(0)!r})"
                 )
                 break
 
@@ -1469,10 +1619,10 @@ def check_model_and_overlay_purity(
             check=False,
         )
         if probe.returncode != 0:
-            detail = (
+            detail = _display_path(
                 probe.stderr.strip() or probe.stdout.strip() or f"exit {probe.returncode}"
             )
-            msg = f"Invalid --target-ref {target_ref!r}: {detail}"
+            msg = f"Invalid --target-ref {_display_path(target_ref)!r}: {detail}"
             return CheckResult(
                 name="model_and_overlay_purity",
                 status=CheckStatus.FAIL,
@@ -1563,26 +1713,27 @@ def check_model_and_overlay_purity(
     for rel_posix, content in docs:
         if not any(tok in content for tok in _MODEL_OVERLAY_PREFILTER_TOKENS):
             continue
+        display_rel = _display_path(rel_posix)
         for lineno, line in enumerate(content.splitlines(), 1):
             if not any(tok in line for tok in _MODEL_OVERLAY_PREFILTER_TOKENS):
                 continue
             leak_match = _LAYER3_OVERLAY_LEAK_RE.search(line)
             if leak_match:
                 violations.append(
-                    f"{rel_posix}:{lineno}: personal Layer-3 overlay leakage ({leak_match.group(0)!r}); "
+                    f"{display_rel}:{lineno}: personal Layer-3 overlay leakage ({leak_match.group(0)!r}); "
                     "keep personal operator overlays in Layer-3 ~/.gemini/skills/<handle>-mode/SKILL.md "
                     "or agystack-models.md and use N-1 / partial-result dropout rules in Layer 2"
                 )
             omit_match = _STALE_MODEL_FIELD_OMIT_RE.search(line)
             if omit_match:
                 violations.append(
-                    f"{rel_posix}:{lineno}: stale model-field omission claim ({omit_match.group(0)!r}); "
+                    f"{display_rel}:{lineno}: stale model-field omission claim ({omit_match.group(0)!r}); "
                     'document Model: "inherit" via setup_runtime.normalize_model_for_surface'
                 )
             panel_match = _STALE_GEMINI4_PANEL_TRANS_RE.search(line)
             if panel_match:
                 violations.append(
-                    f"{rel_posix}:{lineno}: stale Gemini-4 panel translation claim ({panel_match.group(0)!r}); "
+                    f"{display_rel}:{lineno}: stale Gemini-4 panel translation claim ({panel_match.group(0)!r}); "
                     'delegate to setup_runtime.py --resolve-models (["pro", "pro", "flash"])'
                 )
 

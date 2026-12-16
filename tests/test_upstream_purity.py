@@ -1384,6 +1384,9 @@ def test_pstack_base_parity_and_markdown_scanners_preserve_crlf_under_target_ref
     _git(repo, "commit", "-m", "test: mutate crlf to lf and inject line-2 violations")
     bad_sha = _git(repo, "rev-parse", "HEAD")
 
+    expected_sha = hashlib.sha256(crlf_principle).hexdigest()
+    actual_sha = hashlib.sha256(lf_principle).hexdigest()
+
     base_res = check_pstack_base_parity(
         repo_root=repo,
         manifest=manifest,
@@ -1391,18 +1394,259 @@ def test_pstack_base_parity_and_markdown_scanners_preserve_crlf_under_target_ref
         target_ref=bad_sha,
     )
     assert base_res.status == CheckStatus.FAIL
-    assert any(principle_rel in v for v in base_res.violations)
+    assert base_res.violations == [
+        f"Hash mismatch for {principle_rel}: "
+        f"actual={actual_sha[:12]} expected={expected_sha[:12]}"
+    ]
 
     cursor_res = check_cursor_leakage(repo_root=repo, target_ref=bad_sha)
     assert cursor_res.status == CheckStatus.FAIL
-    assert any("rules/AGENTS.md:2" in v for v in cursor_res.violations)
+    assert cursor_res.violations == [
+        "rules/AGENTS.md:2: banned token 'StrReplace'"
+    ]
 
     tool_res = check_antigravity_tool_allowlist(repo_root=repo, target_ref=bad_sha)
     assert tool_res.status == CheckStatus.FAIL
-    assert any("rules/AGENTS.md:2" in v for v in tool_res.violations)
+    assert tool_res.violations == [
+        "rules/AGENTS.md:2: disallowed phantom_schedule_backtick ('`schedule`')"
+    ]
 
     overlay_res = check_model_and_overlay_purity(repo_root=repo, target_ref=bad_sha)
     assert overlay_res.status == CheckStatus.FAIL
-    assert any("rules/AGENTS.md:2" in v for v in overlay_res.violations)
+    assert overlay_res.violations == [
+        "rules/AGENTS.md:2: personal Layer-3 overlay leakage ('GEMINI.md'); "
+        "keep personal operator overlays in Layer-3 ~/.gemini/skills/<handle>-mode/SKILL.md "
+        "or agystack-models.md and use N-1 / partial-result dropout rules in Layer 2"
+    ]
 
 
+def test_non_utf8_git_path_fails_closed_across_fork_and_markdown_checks(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    manifest = json.loads(
+        (repo / ".agystack-sync" / "manifest.json").read_text(encoding="utf-8")
+    )
+    expected_display_path = "skills/poteto-mode/bad_\\xff_file.md"
+    expected_rule_display_path = "rules/bad_\\xff_rule.md"
+    payload = b"Use StrReplace\nSee .cursor/rules\n"
+    rule_payload = b"Use `schedule` and GEMINI.md\n"
+    raw_file = os.fsencode(repo / "skills" / "poteto-mode") + b"/bad_\xff_file.md"
+    raw_rule_file = os.fsencode(repo / "rules") + b"/bad_\xff_rule.md"
+
+    try:
+        with open(raw_file, "wb") as fh:
+            fh.write(payload)
+        with open(raw_rule_file, "wb") as fh:
+            fh.write(rule_payload)
+        on_disk = True
+    except OSError:
+        on_disk = False
+
+    if on_disk:
+        wt_fork = check_fork_pollution(repo_root=repo, manifest=manifest)
+        assert wt_fork.status == CheckStatus.FAIL
+        assert wt_fork.violations == [
+            f"{expected_display_path}: uncommitted modification on pstack-origin skill"
+        ]
+        wt_cursor = check_cursor_leakage(repo_root=repo)
+        assert wt_cursor.status == CheckStatus.FAIL
+        assert wt_cursor.violations == [
+            f"{expected_display_path}:1: banned token 'StrReplace'",
+            f"{expected_display_path}:2: banned token '.cursor/rules'",
+        ]
+
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "test: add unapproved non-utf8 skill and rule files")
+        bad_sha = _git(repo, "rev-parse", "HEAD")
+
+        wt_cli = _run_purity("--repo", str(repo), "--fail-on-skip", "--json")
+        assert wt_cli.returncode == 1
+        wt_payload = json.loads(wt_cli.stdout)
+        assert wt_payload["ok"] is False
+    else:
+        blob_sha = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+            input=payload,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        rule_blob_sha = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+            input=rule_payload,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        subprocess.run(
+            ["git", "-C", str(repo), "update-index", "--index-info"],
+            input=(
+                f"100644 blob {blob_sha}\t".encode("ascii")
+                + b"skills/poteto-mode/bad_\xff_file.md\n"
+                + f"100644 blob {rule_blob_sha}\t".encode("ascii")
+                + b"rules/bad_\xff_rule.md\n"
+            ),
+            capture_output=True,
+            check=True,
+        )
+        tree_sha = _git(repo, "write-tree")
+        parent_sha = _git(repo, "rev-parse", "HEAD")
+        bad_sha = _git(
+            repo,
+            "commit-tree",
+            tree_sha,
+            "-p",
+            parent_sha,
+            "-m",
+            "test: add unapproved non-utf8 skill and rule files",
+        )
+
+    ref_fork = check_fork_pollution(
+        repo_root=repo, manifest=manifest, target_ref=bad_sha
+    )
+    assert ref_fork.status == CheckStatus.FAIL
+    assert ref_fork.violations == [
+        f"{expected_display_path}: modified in commit(s) {bad_sha[:12]} "
+        "without matching Upstream-Pstack-Commit trailer"
+    ]
+
+    ref_cursor = check_cursor_leakage(repo_root=repo, target_ref=bad_sha)
+    assert ref_cursor.status == CheckStatus.FAIL
+    assert ref_cursor.violations == [
+        f"{expected_display_path}:1: banned token 'StrReplace'",
+        f"{expected_display_path}:2: banned token '.cursor/rules'",
+    ]
+
+    ref_tool = check_antigravity_tool_allowlist(repo_root=repo, target_ref=bad_sha)
+    assert ref_tool.status == CheckStatus.FAIL
+    assert ref_tool.violations == [
+        f"{expected_rule_display_path}:1: disallowed phantom_schedule_backtick ('`schedule`')"
+    ]
+
+    ref_overlay = check_model_and_overlay_purity(repo_root=repo, target_ref=bad_sha)
+    assert ref_overlay.status == CheckStatus.FAIL
+    assert ref_overlay.violations == [
+        f"{expected_rule_display_path}:1: personal Layer-3 overlay leakage ('GEMINI.md'); "
+        "keep personal operator overlays in Layer-3 ~/.gemini/skills/<handle>-mode/SKILL.md "
+        "or agystack-models.md and use N-1 / partial-result dropout rules in Layer 2"
+    ]
+
+    ref_cli = _run_purity(
+        "--repo", str(repo), "--target-ref", bad_sha, "--fail-on-skip", "--json"
+    )
+    assert ref_cli.returncode == 1
+    ref_payload = json.loads(ref_cli.stdout)
+    assert ref_payload["ok"] is False
+    checks_by_name = {c["name"]: c for c in ref_payload["checks"]}
+    assert checks_by_name["fork_pollution_guard"]["status"] == "fail"
+    assert checks_by_name["cursor_token_leakage"]["status"] == "fail"
+    assert checks_by_name["antigravity_tool_allowlist"]["status"] == "fail"
+    assert checks_by_name["model_and_overlay_purity"]["status"] == "fail"
+
+
+def test_unreadable_blobs_fail_closed_in_fork_and_target_ref_scans(
+    tmp_path: Path,
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    manifest = json.loads(
+        (repo / ".agystack-sync" / "manifest.json").read_text(encoding="utf-8")
+    )
+    base_sha = manifest["agystack_sha"]
+    skill_rel = "skills/poteto-mode/SKILL.md"
+    (repo / skill_rel).write_text("unapproved change\n", encoding="utf-8")
+    _git(repo, "add", skill_rel)
+    _git(repo, "commit", "-m", "test: unapproved edit for unreadable blob guard")
+    changed_sha = _git(repo, "rev-parse", "HEAD")
+
+    class _NullMarkdownReader(_GitBatchObjectReader):
+        def read_blob(self, ref: str, rel_posix: str) -> bytes | None:
+            if rel_posix.endswith(".md"):
+                return None
+            return super().read_blob(ref, rel_posix)
+
+    with _NullMarkdownReader(repo) as reader:
+        fork_res = check_fork_pollution(
+            repo_root=repo,
+            manifest=manifest,
+            target_ref=changed_sha,
+            object_reader=reader,
+        )
+        assert fork_res.status == CheckStatus.FAIL
+        assert fork_res.violations == [
+            f"{skill_rel}: reported changed between {base_sha[:12]} and "
+            f"{changed_sha[:12]} but blob unreadable at both base and target",
+            f"skills/statechart/SKILL.md: reported changed between {base_sha[:12]} and "
+            f"{changed_sha[:12]} but blob unreadable at both base and target",
+        ]
+
+        cursor_res = check_cursor_leakage(
+            repo_root=repo, target_ref=changed_sha, object_reader=reader
+        )
+        assert cursor_res.status == CheckStatus.FAIL
+        assert len(cursor_res.violations) == 1
+        assert cursor_res.violations[0].startswith(
+            f"Unable to read markdown blob {changed_sha}:"
+        )
+
+        tool_res = check_antigravity_tool_allowlist(
+            repo_root=repo, target_ref=changed_sha, object_reader=reader
+        )
+        assert tool_res.status == CheckStatus.FAIL
+        assert len(tool_res.violations) == 1
+        assert tool_res.violations[0].startswith(
+            f"Unable to read markdown blob {changed_sha}:"
+        )
+
+        overlay_res = check_model_and_overlay_purity(
+            repo_root=repo, target_ref=changed_sha, object_reader=reader
+        )
+        assert overlay_res.status == CheckStatus.FAIL
+        assert len(overlay_res.violations) == 1
+        assert overlay_res.violations[0].startswith(
+            f"Unable to read markdown blob {changed_sha}:"
+        )
+
+
+def test_commit_control_chars_and_git_trace_do_not_bypass_or_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _, _ = _build_synthetic_repo(tmp_path)
+    manifest = json.loads(
+        (repo / ".agystack-sync" / "manifest.json").read_text(encoding="utf-8")
+    )
+    ported_sha = manifest["ported_pstack_commits"][0]["sha"]
+    skill_rel = "skills/poteto-mode/SKILL.md"
+
+    (repo / skill_rel).write_text("unapproved body with ctrl msg\n", encoding="utf-8")
+    _git(repo, "add", skill_rel)
+    _git(
+        repo,
+        "commit",
+        "-m",
+        "test: unapproved\x1efake-record\x1fpayload\x1f",
+    )
+    unapproved_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / skill_rel).write_text("later approved-looking edit\n", encoding="utf-8")
+    _git(repo, "add", skill_rel)
+    _git(
+        repo,
+        "commit",
+        "-m",
+        f"test: approved after unapproved\n\nUpstream-Pstack-Commit: {ported_sha}\n",
+    )
+    final_sha = _git(repo, "rev-parse", "HEAD")
+
+    fork_res = check_fork_pollution(
+        repo_root=repo, manifest=manifest, target_ref=final_sha
+    )
+    assert fork_res.status == CheckStatus.FAIL
+    assert fork_res.violations == [
+        f"{skill_rel}: modified in commit(s) {unapproved_sha[:12]}, {final_sha[:12]} "
+        "without matching Upstream-Pstack-Commit trailer"
+    ]
+
+    monkeypatch.setenv("GIT_TRACE", "1")
+    with _GitBatchObjectReader(repo) as reader:
+        for _ in range(100):
+            blob = reader.read_blob(final_sha, skill_rel)
+            assert blob == b"later approved-looking edit\n"
