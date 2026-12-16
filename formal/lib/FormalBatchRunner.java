@@ -480,28 +480,31 @@ public final class FormalBatchRunner {
         }
         final Object sockFileKey = readFileKey(sockPath);
 
+        final Object cleanupLock = new Object();
         final AtomicBoolean pathsUnlinked = new AtomicBoolean(false);
         final Runnable cleanupSocketFiles = () -> {
-            if (pathsUnlinked.compareAndSet(false, true)) {
-                try {
-                    server.close();
-                } catch (IOException ignored) {
-                }
-                boolean ownsReady = readyMarkerMatchesPid(readyPath, selfPid);
-                boolean readyAbsent = !Files.exists(readyPath, LinkOption.NOFOLLOW_LINKS);
-                Object curSockKey = readFileKey(sockPath);
-                boolean ownsSock = sockFileKey != null
-                    ? sockFileKey.equals(curSockKey)
-                    : ownsReady;
-                if (ownsReady) {
-                    try {
-                        Files.deleteIfExists(readyPath);
-                    } catch (IOException ignored) {
+            synchronized (cleanupLock) {
+                if (pathsUnlinked.compareAndSet(false, true)) {
+                    boolean ownsReady = readyMarkerMatchesPid(readyPath, selfPid);
+                    boolean readyAbsent = !Files.exists(readyPath, LinkOption.NOFOLLOW_LINKS);
+                    Object curSockKey = readFileKey(sockPath);
+                    boolean ownsSock = sockFileKey != null
+                        ? sockFileKey.equals(curSockKey)
+                        : ownsReady;
+                    if (ownsReady) {
+                        try {
+                            Files.deleteIfExists(readyPath);
+                        } catch (IOException ignored) {
+                        }
                     }
-                }
-                if (ownsSock && (ownsReady || readyAbsent)) {
+                    if (ownsSock && (ownsReady || readyAbsent)) {
+                        try {
+                            Files.deleteIfExists(sockPath);
+                        } catch (IOException ignored) {
+                        }
+                    }
                     try {
-                        Files.deleteIfExists(sockPath);
+                        server.close();
                     } catch (IOException ignored) {
                     }
                 }

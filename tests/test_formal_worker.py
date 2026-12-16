@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -157,6 +158,10 @@ public class EC {
 
     (src_dir / "tlc2" / "TLC.java").write_text(
         """package tlc2;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import util.ToolIO;
 public class TLC {
@@ -192,8 +197,38 @@ public class TLC {
             if ("--throw-stackoverflow".equals(a)) {
                 throw new StackOverflowError("simulated SOE");
             }
+            if ("--throw-wrapped-oom".equals(a)) {
+                RuntimeException ex = new RuntimeException("wrapped");
+                ex.initCause(new OutOfMemoryError("simulated wrapped OOM"));
+                throw ex;
+            }
+            if ("--throw-suppressed-soe".equals(a)) {
+                RuntimeException ex = new RuntimeException("suppressed");
+                ex.addSuppressed(new StackOverflowError("simulated suppressed SOE"));
+                throw ex;
+            }
+            if ("--throw-cycle-oom".equals(a)) {
+                RuntimeException first = new RuntimeException("cycle-a");
+                RuntimeException second = new RuntimeException("cycle-b", first);
+                first.initCause(second);
+                second.addSuppressed(new OutOfMemoryError("simulated cyclic OOM"));
+                throw first;
+            }
+            if ("--throw-cycle-nonfatal".equals(a)) {
+                RuntimeException first = new RuntimeException("cycle-nonfatal-a");
+                RuntimeException second = new RuntimeException("cycle-nonfatal-b", first);
+                first.initCause(second);
+                throw first;
+            }
+            if ("--touch-file".equals(a) && i + 1 < captured.length) {
+                try {
+                    Files.writeString(Path.of(captured[++i]), "ready\\n", StandardCharsets.UTF_8);
+                } catch (IOException exc) {
+                    throw new RuntimeException(exc);
+                }
+            }
             if ("--sleep-ms".equals(a) && i + 1 < captured.length) {
-                long ms = Long.parseLong(captured[i + 1]);
+                long ms = Long.parseLong(captured[++i]);
                 try {
                     Thread.sleep(ms);
                 } catch (InterruptedException ignored) {
@@ -390,11 +425,58 @@ def test_parse_formal_check_proof_validates_types() -> None:
         )
 
 
-def test_compile_cache_uses_private_dir_and_keeps_repo_clean(tmp_path: Path) -> None:
-    default_dir = tlc_worker_client.resolve_compile_cache_dir(env={})
-    assert default_dir == Path.home() / ".cache" / "agystack-tlc-worker"
-    home_dir = tlc_worker_client.resolve_compile_cache_dir(env={"HOME": str(tmp_path)})
-    assert home_dir == tmp_path / ".cache" / "agystack-tlc-worker"
+def test_resolve_executable_ignores_cwd_binary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_java = tmp_path / "java"
+    fake_javac = tmp_path / "javac"
+    for fake in (fake_java, fake_javac):
+        fake.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        if os.name == "posix":
+            os.chmod(fake, 0o755)
+
+    monkeypatch.chdir(tmp_path)
+    resolved_java = tlc_worker_client.resolve_java_executable()
+    resolved_javac = tlc_worker_client.resolve_javac_executable()
+    assert resolved_java.resolve() != fake_java.resolve()
+    assert resolved_javac.resolve() != fake_javac.resolve()
+
+    if os.name == "posix":
+        assert tlc_worker_client.resolve_java_executable(override=str(fake_java)) == fake_java
+        with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+            tlc_worker_client.resolve_java_executable(override=str(tmp_path / "missing-java"))
+
+
+def test_compile_cache_uses_private_dir_and_keeps_repo_clean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "home"
+    monkeypatch.setattr(tlc_worker_client.Path, "home", classmethod(lambda cls: fake_home))
+
+    if sys.platform != "win32":
+        default_dir = tlc_worker_client.resolve_compile_cache_dir(env={})
+        assert default_dir == fake_home / ".cache" / "agystack-tlc-worker"
+
+    local_app_data = tmp_path / "LocalAppData"
+    roaming_app_data = tmp_path / "RoamingAppData"
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert (
+        tlc_worker_client.resolve_compile_cache_dir(
+            env={"LOCALAPPDATA": str(local_app_data), "APPDATA": str(roaming_app_data)}
+        )
+        == local_app_data / "agystack-tlc-worker"
+    )
+    assert (
+        tlc_worker_client.resolve_compile_cache_dir(env={"APPDATA": str(roaming_app_data)})
+        == roaming_app_data / "agystack-tlc-worker"
+    )
+    assert (
+        tlc_worker_client.resolve_compile_cache_dir(env={"HOME": "/c/msys-ignored"})
+        == fake_home / ".cache" / "agystack-tlc-worker"
+    )
+    monkeypatch.undo()
 
     xdg = tmp_path / "xdg-cache"
     first_dir = tlc_worker_client.ensure_runner_compiled(env={"XDG_CACHE_HOME": str(xdg)})
@@ -432,8 +514,33 @@ def test_compile_cache_rejects_symlink_world_writable_non_owner_and_spoofed_mark
     symlink_root.symlink_to(attacker_dir)
     with pytest.raises(tlc_worker_client.WorkerUnavailableError):
         tlc_worker_client.ensure_runner_compiled(cache_dir=symlink_root)
+
+    xdg_with_symlink_child = tmp_path / "xdg-symlink-child"
+    xdg_with_symlink_child.mkdir(mode=0o700)
+    (xdg_with_symlink_child / "agystack-tlc-worker").symlink_to(attacker_dir)
     with pytest.raises(tlc_worker_client.WorkerUnavailableError):
-        tlc_worker_client.ensure_runner_compiled(env={"XDG_CACHE_HOME": str(symlink_root)})
+        tlc_worker_client.ensure_runner_compiled(
+            env={"XDG_CACHE_HOME": str(xdg_with_symlink_child)}
+        )
+
+    world_writable_target = tmp_path / "world-writable-target"
+    world_writable_target.mkdir(mode=0o700)
+    os.chmod(world_writable_target, 0o777)
+    untrusted_parent_symlink = tmp_path / "untrusted-xdg-link"
+    untrusted_parent_symlink.symlink_to(world_writable_target)
+    with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+        tlc_worker_client.ensure_runner_compiled(
+            env={"XDG_CACHE_HOME": str(untrusted_parent_symlink)}
+        )
+
+    trusted_parent_target = tmp_path / "trusted-xdg-target"
+    trusted_parent_target.mkdir(mode=0o700)
+    trusted_parent_symlink = tmp_path / "trusted-xdg-link"
+    trusted_parent_symlink.symlink_to(trusted_parent_target)
+    trusted_compiled = tlc_worker_client.ensure_runner_compiled(
+        env={"XDG_CACHE_HOME": str(trusted_parent_symlink)}
+    )
+    assert (trusted_compiled / "FormalBatchRunner.class").is_file()
 
     foreign_cache = tmp_path / "foreign-cache"
     foreign_cache.mkdir(mode=0o700)
@@ -471,37 +578,100 @@ def test_compile_cache_rejects_symlink_world_writable_non_owner_and_spoofed_mark
 
 @WIN32_SKIP
 def test_stop_worker_respects_exclusive_lock_and_preserves_lock_file(tmp_path: Path) -> None:
-    sock_path = tmp_path / "tlc.sock"
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+
+    sock_path = real_dir / "tlc.sock"
     lock_path = Path(f"{sock_path}.lock")
     ready_path = Path(f"{sock_path}.ready")
-    pid_file = tmp_path / "worker.pid"
-    ready_path.write_text("99999999\n", encoding="utf-8")
-    pid_file.write_text("99999999\n", encoding="utf-8")
+    pid_file = real_dir / "worker.pid"
 
-    lock_handle = tlc_worker_client._acquire_file_lock(lock_path)
-    orig_ino = os.stat(lock_path).st_ino
-    finished = threading.Event()
+    for target_sock in (sock_path, link_dir / "tlc.sock"):
+        ready_path.write_text("99999999\n", encoding="utf-8")
+        pid_file.write_text("99999999\n", encoding="utf-8")
 
-    def _run_stop() -> None:
-        tlc_worker_client.stop_worker(sock_path, pid_file=pid_file, timeout=1.0)
-        finished.set()
+        lock_handle = tlc_worker_client._acquire_file_lock(lock_path)
+        orig_ino = os.stat(lock_path).st_ino
+        finished = threading.Event()
 
-    stopper = threading.Thread(target=_run_stop, daemon=True)
-    stopper.start()
-    try:
-        assert not finished.wait(timeout=0.25)
-        assert ready_path.exists()
-        assert pid_file.exists()
+        def _run_stop(sock_arg: Path = target_sock, done: threading.Event = finished) -> None:
+            tlc_worker_client.stop_worker(sock_arg, pid_file=pid_file, timeout=1.0)
+            done.set()
+
+        stopper = threading.Thread(target=_run_stop, daemon=True)
+        stopper.start()
+        try:
+            assert not finished.wait(timeout=0.25)
+            assert ready_path.exists()
+            assert pid_file.exists()
+            assert lock_path.exists()
+        finally:
+            tlc_worker_client._release_file_lock(lock_handle)
+
+        stopper.join(timeout=5.0)
+        assert finished.is_set()
+        assert not ready_path.exists()
+        assert not pid_file.exists()
         assert lock_path.exists()
-    finally:
-        tlc_worker_client._release_file_lock(lock_handle)
+        assert os.stat(lock_path).st_ino == orig_ino
 
-    stopper.join(timeout=5.0)
-    assert finished.is_set()
-    assert not ready_path.exists()
-    assert not pid_file.exists()
-    assert lock_path.exists()
-    assert os.stat(lock_path).st_ino == orig_ino
+    err_dir = tmp_path / "lock-open-error"
+    err_dir.mkdir()
+    err_sock = err_dir / "tlc.sock"
+    err_ready = Path(f"{err_sock}.ready")
+    err_pid = err_dir / "worker.pid"
+    err_ready.write_text("99999999\n", encoding="utf-8")
+    err_pid.write_text("99999999\n", encoding="utf-8")
+    Path(f"{err_sock}.lock").mkdir()
+    tlc_worker_client.stop_worker(err_sock, pid_file=err_pid, timeout=1.0)
+    assert err_ready.exists()
+    assert err_pid.exists()
+
+
+@WIN32_SKIP
+def test_stale_non_worker_pid_is_not_killed(
+    tmp_path: Path,
+    stub_tla_jar: Path,
+) -> None:
+    cache_dir = tmp_path / "runner-cache"
+    clean_env = {k: v for k, v in os.environ.items() if k != "CI"}
+    sock_dir, created_dir = _short_sock_dir(tmp_path, f"agy-pid-{os.getpid()}-")
+    sock_path = sock_dir / "tlc.sock"
+    ready_path = Path(f"{sock_path}.ready")
+    pid_file = sock_dir / "worker.pid"
+    decoy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        ready_path.write_text(f"{decoy.pid}\n", encoding="utf-8")
+        pid_file.write_text(f"{decoy.pid}\n", encoding="utf-8")
+        tlc_worker_client.stop_worker(sock_path, pid_file=pid_file, timeout=1.0)
+        assert decoy.poll() is None
+
+        ready_path.write_text(f"{decoy.pid}\n", encoding="utf-8")
+        pid_file.write_text(f"{decoy.pid}\n", encoding="utf-8")
+        worker_pid = tlc_worker_client.start_worker(
+            sock_path,
+            stub_tla_jar,
+            pid_file=pid_file,
+            parent_pid=os.getpid(),
+            cache_dir=cache_dir,
+            env=clean_env,
+        )
+        assert worker_pid != decoy.pid
+        assert decoy.poll() is None
+    finally:
+        tlc_worker_client.stop_worker(sock_path, pid_file=pid_file)
+        decoy.terminate()
+        decoy.wait(timeout=5.0)
+        if created_dir and sock_dir.exists():
+            for child in sock_dir.iterdir():
+                child.unlink(missing_ok=True)
+            sock_dir.rmdir()
 
 
 @WIN32_SKIP
@@ -595,61 +765,61 @@ def test_wrapped_virtual_machine_error_recycles_worker(
             fallback_to_cold=False,
         )
         assert r_ok.used_worker and r_ok.exit_code == 0 and not r_ok.recycled
-        pid_1 = r_ok.worker_pid
-        assert pid_1 is not None
+        current_pid = r_ok.worker_pid
+        assert current_pid is not None
 
-        r_oom = client.run_tlc(
+        r_nonfatal_cycle = client.run_tlc(
             cwd=tmp_path,
             tmpdir=tmp_path,
-            tlc_args=["--throw-oom", "Spec.tla"],
+            tlc_args=["--throw-cycle-nonfatal", "Spec.tla"],
             fallback_to_cold=False,
         )
-        assert r_oom.used_worker
-        assert r_oom.exit_code == 1
-        assert r_oom.worker_pid == pid_1
-        assert r_oom.recycled
-        assert "OutOfMemoryError" in r_oom.output
+        assert r_nonfatal_cycle.used_worker
+        assert r_nonfatal_cycle.exit_code == 1
+        assert r_nonfatal_cycle.worker_pid == current_pid
+        assert not r_nonfatal_cycle.recycled
 
-        r_after_oom = client.run_tlc(
-            cwd=tmp_path,
-            tmpdir=tmp_path,
-            tlc_args=["Spec.tla"],
-            fallback_to_cold=False,
-        )
-        assert r_after_oom.used_worker and r_after_oom.exit_code == 0
-        pid_2 = r_after_oom.worker_pid
-        assert pid_2 is not None and pid_2 != pid_1
+        retired_pids: list[int] = []
+        seen_pids: set[int] = {current_pid}
+        for flag, expected_err in (
+            ("--throw-oom", "OutOfMemoryError"),
+            ("--throw-wrapped-oom", "OutOfMemoryError"),
+            ("--throw-suppressed-soe", "StackOverflowError"),
+            ("--throw-cycle-oom", "OutOfMemoryError"),
+        ):
+            r_fatal = client.run_tlc(
+                cwd=tmp_path,
+                tmpdir=tmp_path,
+                tlc_args=[flag, "Spec.tla"],
+                fallback_to_cold=False,
+            )
+            assert r_fatal.used_worker
+            assert r_fatal.exit_code == 1
+            assert r_fatal.worker_pid == current_pid
+            assert r_fatal.recycled
+            assert expected_err in r_fatal.output
+            retired_pids.append(current_pid)
 
-        r_soe = client.run_tlc(
-            cwd=tmp_path,
-            tmpdir=tmp_path,
-            tlc_args=["--throw-stackoverflow", "Spec.tla"],
-            fallback_to_cold=False,
-        )
-        assert r_soe.used_worker
-        assert r_soe.exit_code == 1
-        assert r_soe.worker_pid == pid_2
-        assert r_soe.recycled
-        assert "StackOverflowError" in r_soe.output
-
-        r_after_soe = client.run_tlc(
-            cwd=tmp_path,
-            tmpdir=tmp_path,
-            tlc_args=["Spec.tla"],
-            fallback_to_cold=False,
-        )
-        assert r_after_soe.used_worker and r_after_soe.exit_code == 0
-        pid_3 = r_after_soe.worker_pid
-        assert pid_3 is not None and pid_3 not in {pid_1, pid_2}
+            r_next = client.run_tlc(
+                cwd=tmp_path,
+                tmpdir=tmp_path,
+                tlc_args=["Spec.tla"],
+                fallback_to_cold=False,
+            )
+            assert r_next.used_worker and r_next.exit_code == 0 and not r_next.recycled
+            assert r_next.worker_pid is not None
+            assert r_next.worker_pid not in seen_pids
+            current_pid = r_next.worker_pid
+            seen_pids.add(current_pid)
 
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             tlc_worker_client._reap_active_procs()
-            if not tlc_worker_client._pid_alive(pid_1) and not tlc_worker_client._pid_alive(pid_2):
+            if all(not tlc_worker_client._pid_alive(pid) for pid in retired_pids):
                 break
             time.sleep(0.05)
-        assert not tlc_worker_client._pid_alive(pid_1)
-        assert not tlc_worker_client._pid_alive(pid_2)
+        for pid in retired_pids:
+            assert not tlc_worker_client._pid_alive(pid)
 
     assert _proc_matches_arg(sock_marker) == []
 
@@ -664,6 +834,7 @@ def test_start_worker_stops_busy_worker_and_java_cleanup_preserves_replacement_s
     sock_dir, created_dir = _short_sock_dir(tmp_path, f"agy-busy-{os.getpid()}-")
     sock_path = sock_dir / "tlc.sock"
     pid_file = sock_dir / "worker.pid"
+    busy_marker = tmp_path / "busy.marker"
     sock2 = sock_dir / "tlc2.sock"
     ready2 = Path(f"{sock2}.ready")
     try:
@@ -676,26 +847,33 @@ def test_start_worker_stops_busy_worker_and_java_cleanup_preserves_replacement_s
             env=clean_env,
         )
 
-        busy_started = threading.Event()
+        busy_errors: list[Exception] = []
 
         def _busy_req() -> None:
-            busy_started.set()
             try:
                 tlc_worker_client._send_tlc_once(
                     socket_path=sock_path,
                     cwd=tmp_path,
                     tmpdir=tmp_path,
-                    tlc_args=["--sleep-ms", "2500", "Spec.tla"],
+                    tlc_args=[
+                        "--touch-file",
+                        str(busy_marker),
+                        "--sleep-ms",
+                        "2500",
+                        "Spec.tla",
+                    ],
                     tla_lib=None,
                     request_timeout=5.0,
                 )
-            except tlc_worker_client.WorkerUnavailableError:
-                pass
+            except tlc_worker_client.WorkerUnavailableError as exc:
+                busy_errors.append(exc)
 
         worker_thread = threading.Thread(target=_busy_req, daemon=True)
         worker_thread.start()
-        assert busy_started.wait(timeout=2.0)
-        time.sleep(0.25)
+        marker_deadline = time.monotonic() + 5.0
+        while time.monotonic() < marker_deadline and not busy_marker.exists():
+            time.sleep(0.01)
+        assert busy_marker.exists()
 
         pid_b = tlc_worker_client.start_worker(
             sock_path,
@@ -706,6 +884,8 @@ def test_start_worker_stops_busy_worker_and_java_cleanup_preserves_replacement_s
             env=clean_env,
         )
         worker_thread.join(timeout=5.0)
+        assert len(busy_errors) == 1
+        assert type(busy_errors[0]) is tlc_worker_client.WorkerUnavailableError
         assert pid_b != pid_a
         assert not tlc_worker_client._pid_alive(pid_a)
         pong = tlc_worker_client.ping_worker(sock_path)
@@ -1146,3 +1326,116 @@ def test_check_sh_warm_proof_contract_and_sigterm_cleanup(tmp_path: Path) -> Non
             break
         time.sleep(0.05)
     assert _proc_matches_arg(str(child.pid)) == []
+
+
+@WIN32_SKIP
+@pytest.mark.skipif(CACHED_TLA_JAR is None, reason="tla2tools-1.7.4.jar not cached locally")
+def test_shell_scripts_gate_non_linux_and_long_tmpdir(tmp_path: Path) -> None:
+    assert CACHED_TLA_JAR is not None
+    real_mktemp = shutil.which("mktemp")
+    real_python3 = shutil.which("python3")
+    assert real_mktemp is not None and real_python3 is not None
+
+    darwin_bin = tmp_path / "darwin-bin"
+    darwin_bin.mkdir()
+    py_log = tmp_path / "darwin-py.log"
+    mktemp_log = tmp_path / "darwin-mktemp.log"
+    (darwin_bin / "uname").write_text("#!/bin/sh\necho Darwin\n", encoding="utf-8")
+    (darwin_bin / "python3").write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{py_log}"\nexec "{real_python3}" "$@"\n',
+        encoding="utf-8",
+    )
+    (darwin_bin / "mktemp").write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{mktemp_log}"\nexec "{real_mktemp}" "$@"\n',
+        encoding="utf-8",
+    )
+    for tool in ("uname", "python3", "mktemp"):
+        os.chmod(darwin_bin / tool, 0o755)
+
+    darwin_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"CI", "AGYSTACK_TLC_WORKER_SOCKET"}
+    }
+    darwin_env["PATH"] = f"{darwin_bin}:{darwin_env.get('PATH', '')}"
+    darwin_env["AGYSTACK_TLC_WORKER"] = "1"
+    darwin_env["TLA2TOOLS_JAR"] = str(CACHED_TLA_JAR)
+
+    tlc_env = dict(darwin_env)
+    tlc_env["AGYSTACK_TLC_WORKER_SOCKET"] = str(tmp_path / "dead.sock")
+    tlc_proc = subprocess.run(
+        [
+            "sh",
+            str(FORMAL_LIB / "tlc.sh"),
+            str(FORMAL_MAILBOX),
+            "MailboxProtocol",
+            "MailboxProtocol-mut-no-cas.cfg",
+            "breaks:SteerSeqUnique",
+        ],
+        cwd=str(REPO_ROOT),
+        env=tlc_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tlc_proc.returncode == 0, tlc_proc.stdout + tlc_proc.stderr
+    assert not py_log.exists()
+
+    darwin_tmp = tmp_path / "darwin-tmp"
+    darwin_tmp.mkdir()
+    check_darwin_env = dict(darwin_env)
+    check_darwin_env["TMPDIR"] = str(darwin_tmp)
+    check_darwin = subprocess.run(
+        ["sh", str(FORMAL_MAILBOX / "check.sh"), "--allow-open-bugs"],
+        cwd=str(REPO_ROOT),
+        env=check_darwin_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert check_darwin.returncode == 0, check_darwin.stdout + check_darwin.stderr
+    assert "RESULT: PASS" in check_darwin.stdout
+    assert list(darwin_tmp.glob("agy-tlc.*")) == []
+    if py_log.exists():
+        assert "tlc_worker_client.py" not in py_log.read_text(encoding="utf-8")
+
+    long_bin = tmp_path / "long-bin"
+    long_bin.mkdir()
+    long_mktemp_log = tmp_path / "long-mktemp.log"
+    (long_bin / "mktemp").write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{long_mktemp_log}"\nexec "{real_mktemp}" "$@"\n',
+        encoding="utf-8",
+    )
+    os.chmod(long_bin / "mktemp", 0o755)
+
+    long_tmp = tmp_path / ("long_tmpdir_segment_" * 4)
+    long_tmp.mkdir(parents=True)
+    assert len(str(long_tmp)) >= 76
+    xdg_cache = tmp_path / "long-xdg"
+    long_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"CI", "AGYSTACK_TLC_WORKER_SOCKET"}
+    }
+    long_env["PATH"] = f"{long_bin}:{long_env.get('PATH', '')}"
+    long_env["AGYSTACK_TLC_WORKER"] = "1"
+    long_env["TLA2TOOLS_JAR"] = str(CACHED_TLA_JAR)
+    long_env["TMPDIR"] = str(long_tmp)
+    long_env["XDG_CACHE_HOME"] = str(xdg_cache)
+
+    before_pids = set(_proc_matches_arg("FormalBatchRunner"))
+    long_proc = subprocess.run(
+        ["sh", str(FORMAL_MAILBOX / "check.sh"), "--allow-open-bugs"],
+        cwd=str(REPO_ROOT),
+        env=long_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert long_proc.returncode == 0, long_proc.stdout + long_proc.stderr
+    assert "RESULT: PASS" in long_proc.stdout
+    logged_calls = long_mktemp_log.read_text(encoding="utf-8").splitlines()
+    assert "-d" in logged_calls
+    assert not any("agy-tlc.XXXXXX" in line for line in logged_calls)
+    assert set(_proc_matches_arg("FormalBatchRunner")) <= before_pids
+

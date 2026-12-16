@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import os
 import shutil
@@ -18,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 DEFAULT_MAX_REQUESTS = 25
@@ -47,6 +48,40 @@ _SYSTEM_PREFIXES = frozenset(
 
 class WorkerUnavailableError(RuntimeError):
     pass
+
+
+class Kernel32(Protocol):
+    def OpenProcess(self, desired_access: int, inherit_handle: bool, process_id: int) -> int: ...
+    def GetExitCodeProcess(self, process: int, exit_code: ctypes._CArgObject) -> int: ...
+    def CloseHandle(self, handle: int) -> int: ...
+
+
+class _Kernel32:
+    def __init__(self, dll: ctypes.CDLL) -> None:
+        open_proc = getattr(dll, "OpenProcess", None)
+        get_exit = getattr(dll, "GetExitCodeProcess", None)
+        close_handle = getattr(dll, "CloseHandle", None)
+        if not (callable(open_proc) and callable(get_exit) and callable(close_handle)):
+            raise WorkerUnavailableError("kernel32 missing required process inspection symbols")
+        self._open_process = open_proc
+        self._get_exit_code_process = get_exit
+        self._close_handle = close_handle
+
+    def OpenProcess(self, desired_access: int, inherit_handle: bool, process_id: int) -> int:
+        return int(self._open_process(desired_access, inherit_handle, process_id))
+
+    def GetExitCodeProcess(self, process: int, exit_code: ctypes._CArgObject) -> int:
+        return int(self._get_exit_code_process(process, exit_code))
+
+    def CloseHandle(self, handle: int) -> int:
+        return int(self._close_handle(handle))
+
+
+def load_kernel32() -> Kernel32:
+    loader = getattr(ctypes, "WinDLL", None)
+    if not (isinstance(loader, type) and issubclass(loader, ctypes.CDLL)):
+        raise WorkerUnavailableError("ctypes.WinDLL unavailable on this platform")
+    return _Kernel32(loader("kernel32", use_last_error=True))
 
 
 @dataclass(frozen=True)
@@ -133,9 +168,14 @@ def resolve_compile_cache_dir(env: Mapping[str, str] | None = None) -> Path:
     xdg_cache = source.get("XDG_CACHE_HOME", "").strip()
     if xdg_cache:
         return Path(xdg_cache) / "agystack-tlc-worker"
-    home_override = source.get("HOME", "").strip()
-    home_dir = Path(home_override) if home_override else Path.home()
-    return home_dir / ".cache" / "agystack-tlc-worker"
+    if sys.platform == "win32":
+        local_app_data = source.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "agystack-tlc-worker"
+        app_data = source.get("APPDATA", "").strip()
+        if app_data:
+            return Path(app_data) / "agystack-tlc-worker"
+    return Path.home() / ".cache" / "agystack-tlc-worker"
 
 
 def resolve_tla_jar(env: Mapping[str, str] | None = None) -> Path:
@@ -160,9 +200,12 @@ def resolve_tla_jar(env: Mapping[str, str] | None = None) -> Path:
 
 
 def _resolve_executable(raw: str, *, search_path: str | None, label: str) -> Path:
-    candidate = Path(raw)
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return candidate
+    has_sep = os.sep in raw or (os.altsep is not None and os.altsep in raw)
+    if has_sep:
+        candidate = Path(raw)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        raise WorkerUnavailableError(f"{label} executable not found: {raw}")
     found = shutil.which(raw, path=search_path)
     if found:
         return Path(found)
@@ -232,20 +275,46 @@ def _is_lstat_symlink(path: Path) -> bool:
     return stat.S_ISLNK(st.st_mode)
 
 
+def _is_trusted_ancestor_symlink(path: Path) -> bool:
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISLNK(lst.st_mode):
+        return True
+    if sys.platform == "win32" or os.name != "posix":
+        return True
+    trusted_uids = {0, os.getuid()}
+    if lst.st_uid not in trusted_uids:
+        return False
+    try:
+        target_st = os.stat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(target_st.st_mode):
+        return False
+    if target_st.st_uid not in trusted_uids:
+        return False
+    target_mode = stat.S_IMODE(target_st.st_mode)
+    if (target_mode & 0o022 != 0) and not (target_mode & stat.S_ISVTX):
+        return False
+    return True
+
+
 def _has_symlink_component(path: Path) -> bool:
     if _is_lstat_symlink(path):
         return True
     for parent in path.parents:
         if parent in _SYSTEM_PREFIXES:
             break
-        if _is_lstat_symlink(parent):
+        if _is_lstat_symlink(parent) and not _is_trusted_ancestor_symlink(parent):
             return True
     if not path.is_absolute():
         cur_cwd = Path.cwd()
         for parent in (cur_cwd, *cur_cwd.parents):
             if parent in _SYSTEM_PREFIXES:
                 break
-            if _is_lstat_symlink(parent):
+            if _is_lstat_symlink(parent) and not _is_trusted_ancestor_symlink(parent):
                 return True
     return False
 
@@ -259,7 +328,7 @@ def _validate_private_dir(path: Path) -> os.stat_result:
         raise WorkerUnavailableError(f"cannot lstat cache dir {path}: {exc}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise WorkerUnavailableError(f"cache path is not a regular directory: {path}")
-    if os.name == "posix":
+    if sys.platform != "win32" and os.name == "posix":
         if st.st_uid != os.getuid():
             raise WorkerUnavailableError(f"cache dir not owned by current user: {path}")
         mode = stat.S_IMODE(st.st_mode)
@@ -277,7 +346,7 @@ def _validate_private_file(path: Path) -> os.stat_result:
         raise WorkerUnavailableError(f"cannot lstat cache file {path}: {exc}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise WorkerUnavailableError(f"cache entry is not a regular file: {path}")
-    if os.name == "posix":
+    if sys.platform != "win32" and os.name == "posix":
         if st.st_uid != os.getuid():
             raise WorkerUnavailableError(f"cache file not owned by current user: {path}")
         mode = stat.S_IMODE(st.st_mode)
@@ -303,7 +372,7 @@ def _ensure_secure_cache_root(cache_root: Path) -> None:
         parent = cache_root.parent
         if os.name == "posix":
             try:
-                pst = os.lstat(parent)
+                pst = os.stat(parent)
                 pmode = stat.S_IMODE(pst.st_mode)
                 if (pmode & 0o002 != 0) and not (pmode & stat.S_ISVTX):
                     raise WorkerUnavailableError(
@@ -545,11 +614,9 @@ def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        import ctypes
-
         process_query_limited_information = 0x1000
         still_active = 259
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32 = load_kernel32()
         handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
         if not handle:
             return False
@@ -578,6 +645,31 @@ def _pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def _is_worker_process(pid: int, socket_path: Path | None = None) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError:
+            return False
+        if not raw:
+            return False
+        args = raw.split(b"\x00")
+        if b"FormalBatchRunner" not in args:
+            return False
+        if socket_path is not None:
+            sock_bytes = os.fsencode(socket_path)
+            resolved_bytes = os.fsencode(socket_path.resolve(strict=False))
+            if sock_bytes not in args and resolved_bytes not in args:
+                return False
+        return True
+    if Path("/proc").is_dir():
+        return False
+    return any(proc.pid == pid and proc.poll() is None for proc in _ACTIVE_PROCS)
 
 
 def _signal_pid(pid: int, sig: int) -> None:
@@ -644,8 +736,14 @@ def _reap_active_procs(target_pids: set[int] | None = None, wait_timeout: float 
     _ACTIVE_PROCS[:] = remaining
 
 
-def _terminate_pids(pids: set[int], *, timeout: float = 3.0, grace: float = 0.0) -> None:
-    tracked_pids = {pid for pid in pids if pid > 0 and pid != os.getpid()}
+def _terminate_pids(
+    pids: set[int],
+    *,
+    socket_path: Path | None = None,
+    timeout: float = 3.0,
+    grace: float = 0.0,
+) -> None:
+    tracked_pids = {pid for pid in pids if _is_worker_process(pid, socket_path)}
     if not tracked_pids:
         return
     remaining = set(tracked_pids)
@@ -653,20 +751,31 @@ def _terminate_pids(pids: set[int], *, timeout: float = 3.0, grace: float = 0.0)
         grace_deadline = time.monotonic() + grace
         while remaining and time.monotonic() < grace_deadline:
             _reap_active_procs(tracked_pids)
-            remaining = {pid for pid in remaining if _pid_alive(pid)}
+            remaining = {
+                pid
+                for pid in remaining
+                if _pid_alive(pid) and _is_worker_process(pid, socket_path)
+            }
             if not remaining:
                 break
             time.sleep(0.02)
 
     _reap_active_procs(tracked_pids)
-    remaining = {pid for pid in remaining if _pid_alive(pid)}
+    remaining = {
+        pid for pid in remaining if _pid_alive(pid) and _is_worker_process(pid, socket_path)
+    }
     if remaining:
         for pid in list(remaining):
-            _signal_pid(pid, signal.SIGTERM)
+            if _is_worker_process(pid, socket_path):
+                _signal_pid(pid, signal.SIGTERM)
         term_deadline = time.monotonic() + max(0.5, timeout - grace)
         while remaining and time.monotonic() < term_deadline:
             _reap_active_procs(tracked_pids)
-            remaining = {pid for pid in remaining if _pid_alive(pid)}
+            remaining = {
+                pid
+                for pid in remaining
+                if _pid_alive(pid) and _is_worker_process(pid, socket_path)
+            }
             if not remaining:
                 break
             time.sleep(0.02)
@@ -674,11 +783,16 @@ def _terminate_pids(pids: set[int], *, timeout: float = 3.0, grace: float = 0.0)
     if remaining:
         kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
         for pid in list(remaining):
-            _signal_pid(pid, kill_sig)
+            if _is_worker_process(pid, socket_path):
+                _signal_pid(pid, kill_sig)
         kill_deadline = time.monotonic() + 1.0
         while remaining and time.monotonic() < kill_deadline:
             _reap_active_procs(tracked_pids)
-            remaining = {pid for pid in remaining if _pid_alive(pid)}
+            remaining = {
+                pid
+                for pid in remaining
+                if _pid_alive(pid) and _is_worker_process(pid, socket_path)
+            }
             if not remaining:
                 break
             time.sleep(0.02)
@@ -743,7 +857,7 @@ def start_worker(
                 if found is not None and found != os.getpid():
                     stale_pids.add(found)
         if stale_pids:
-            _terminate_pids(stale_pids, timeout=2.0, grace=0.05)
+            _terminate_pids(stale_pids, socket_path=socket_path, timeout=2.0, grace=0.05)
 
         for stale in (ready_path, socket_path):
             try:
@@ -820,16 +934,20 @@ def stop_worker(
     if sys.platform == "win32":
         return
 
-    ready_path = Path(f"{socket_path}.ready")
-    lock_path = Path(f"{socket_path}.lock")
-    lock_handle: BinaryIO | None = None
-    if lock_path.parent.is_dir() and not lock_path.parent.is_symlink():
-        try:
-            lock_handle = _acquire_file_lock(lock_path)
-        except FileNotFoundError:
-            lock_handle = None
-        except OSError:
-            lock_handle = None
+    try:
+        resolved_parent = socket_path.parent.resolve(strict=True)
+    except OSError:
+        return
+    if not resolved_parent.is_dir():
+        return
+
+    resolved_socket = resolved_parent / socket_path.name
+    ready_path = Path(f"{resolved_socket}.ready")
+    lock_path = Path(f"{resolved_socket}.lock")
+    try:
+        lock_handle = _acquire_file_lock(lock_path)
+    except OSError:
+        return
 
     try:
         pids: set[int] = set()
@@ -840,7 +958,7 @@ def stop_worker(
                     pids.add(found)
 
         try:
-            sock = _connect_unix(socket_path, timeout=1.5)
+            sock = _connect_unix(resolved_socket, timeout=1.5)
         except WorkerUnavailableError:
             sock = None
 
@@ -855,17 +973,21 @@ def stop_worker(
             finally:
                 sock.close()
 
-        _terminate_pids(pids, timeout=timeout, grace=min(timeout, 2.0))
+        _terminate_pids(
+            pids,
+            socket_path=resolved_socket,
+            timeout=timeout,
+            grace=min(timeout, 2.0),
+        )
 
-        for path in (ready_path, socket_path, pid_file):
+        for path in (ready_path, resolved_socket, pid_file):
             if path is not None:
                 try:
                     path.unlink()
                 except OSError:
                     pass
     finally:
-        if lock_handle is not None:
-            _release_file_lock(lock_handle)
+        _release_file_lock(lock_handle)
 
 
 def _send_tlc_once(
