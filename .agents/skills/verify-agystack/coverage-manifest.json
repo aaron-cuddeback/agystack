@@ -113,7 +113,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/storage_messenger.py": {
-      "sha256": "c0a7aabc418669aa324768942ee03a187f4bab5bcf4db21f61cab88a71ec6282",
+      "sha256": "63769a50fa82247841a7de5e15b88d44f12ab7cf5fc73f00d5a045e7d478e357",
       "features": [
         "cloud-swarm-simulation"
       ],
