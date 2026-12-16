@@ -427,6 +427,9 @@ class StorageMessenger:
         if max_retries < 0:
             raise ValueError(f"max_retries must be >= 0, got {max_retries}")
         delay = retry_delay
+        sender = f"worker-{self.task_index}"
+        question_ts = time.time()
+        payload = {"question": question, "context": context}
 
         for attempt in range(max_retries + 1):
             max_seq = 0
@@ -452,10 +455,10 @@ class StorageMessenger:
                 task_index=self.task_index,
                 seq=seq,
                 msg_type=MessageType.QUESTION,
-                sender=f"worker-{self.task_index}",
+                sender=sender,
                 recipient="orchestrator",
-                timestamp=time.time(),
-                payload={"question": question, "context": context},
+                timestamp=question_ts,
+                payload=dict(payload),
                 status=MessageStatus.PENDING,
             )
 
@@ -479,6 +482,24 @@ class StorageMessenger:
                 return envelope
             except Exception as exc:
                 if _is_precondition_or_collision_error(exc):
+                    try:
+                        existing_text = retry_gcs_operation(
+                            blob.download_as_text,
+                            max_retries=max_retries,
+                            initial_delay=retry_delay,
+                        )
+                        existing = MailboxEnvelope.from_json(existing_text)
+                    except Exception:
+                        existing = None
+                    if (
+                        existing is not None
+                        and existing.msg_type == MessageType.QUESTION
+                        and existing.sender == sender
+                        and existing.timestamp == question_ts
+                        and existing.payload == payload
+                    ):
+                        self._current_question_seq = seq
+                        return existing
                     self._current_question_seq = max(self._current_question_seq, seq)
                     if attempt >= max_retries:
                         raise
@@ -612,7 +633,7 @@ class StorageMessenger:
     def list_pending_questions(self) -> List[MailboxEnvelope]:
         prefix = f"{self._session_prefix()}/tasks/"
         try:
-            blobs = self.bucket.list_blobs(prefix=prefix)
+            blobs = retry_gcs_operation(lambda: self.bucket.list_blobs(prefix=prefix))
         except Exception:
             return []
 
@@ -621,11 +642,11 @@ class StorageMessenger:
 
         for qb in question_blobs:
             try:
-                content = qb.download_as_text()
+                content = retry_gcs_operation(qb.download_as_text)
                 envelope = MailboxEnvelope.from_json(content)
                 reply_path = self._inbox_reply_path(envelope.task_index, envelope.seq)
                 reply_blob = self.bucket.blob(reply_path)
-                if not reply_blob.exists() and envelope.status != MessageStatus.TIMED_OUT:
+                if not retry_gcs_operation(reply_blob.exists) and envelope.status != MessageStatus.TIMED_OUT:
                     pending_questions.append(envelope)
             except Exception:
                 continue
@@ -662,6 +683,9 @@ class StorageMessenger:
         if max_retries < 0:
             raise ValueError(f"max_retries must be >= 0, got {max_retries}")
         delay = retry_delay
+        sender = "orchestrator"
+        steer_ts = time.time()
+        payload = {"instruction": instruction, "text": instruction}
 
         for attempt in range(max_retries + 1):
             max_seq = 0
@@ -681,10 +705,10 @@ class StorageMessenger:
                 task_index=task_index,
                 seq=steer_seq,
                 msg_type=MessageType.STEER,
-                sender="orchestrator",
+                sender=sender,
                 recipient=f"worker-{task_index}",
-                timestamp=time.time(),
-                payload={"instruction": instruction, "text": instruction},
+                timestamp=steer_ts,
+                payload=dict(payload),
                 status=MessageStatus.PENDING,
             )
 
@@ -707,6 +731,23 @@ class StorageMessenger:
                 return envelope
             except Exception as exc:
                 if _is_precondition_or_collision_error(exc):
+                    try:
+                        existing_text = retry_gcs_operation(
+                            blob.download_as_text,
+                            max_retries=max_retries,
+                            initial_delay=retry_delay,
+                        )
+                        existing = MailboxEnvelope.from_json(existing_text)
+                    except Exception:
+                        existing = None
+                    if (
+                        existing is not None
+                        and existing.msg_type == MessageType.STEER
+                        and existing.sender == sender
+                        and existing.timestamp == steer_ts
+                        and existing.payload == payload
+                    ):
+                        return existing
                     if attempt >= max_retries:
                         raise
                     time.sleep(delay)

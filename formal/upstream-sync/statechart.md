@@ -3,7 +3,7 @@
 - **Spec:** `formal/upstream-sync/UpstreamSync.tla`
 - **Config:** `formal/upstream-sync/UpstreamSync.cfg`
 - **View:** `formal/upstream-sync/view.mjs`
-- **Regenerate:** `skills/statechart/scripts/statechart formal/upstream-sync/UpstreamSync.tla --config formal/upstream-sync/UpstreamSync.cfg --view formal/upstream-sync/view.mjs --out /tmp/upstream-sync-chart`
+- **Regenerate:** `skills/statechart/scripts/statechart formal/upstream-sync/UpstreamSync.tla --config formal/upstream-sync/UpstreamSync.cfg --view formal/upstream-sync/view.mjs --out <out-dir>` (or `python3 -s formal/lib/check_statecharts.py --write`)
 
 ```mermaid
 ---

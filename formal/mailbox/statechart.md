@@ -2,8 +2,9 @@
 
 - **Spec:** `formal/mailbox/MailboxProtocol.tla`
 - **Config:** `formal/mailbox/MailboxProtocol-chart.cfg`
+- **Full Verification Config:** `formal/mailbox/MailboxProtocol.cfg` (full bounds verified by `check.sh`)
 - **View:** `formal/mailbox/view.mjs`
-- **Regenerate:** `skills/statechart/scripts/statechart formal/mailbox/MailboxProtocol.tla --config formal/mailbox/MailboxProtocol-chart.cfg --view formal/mailbox/view.mjs --out /tmp/mailbox-chart`
+- **Regenerate:** `skills/statechart/scripts/statechart formal/mailbox/MailboxProtocol.tla --config formal/mailbox/MailboxProtocol-chart.cfg --view formal/mailbox/view.mjs --out <out-dir>` (or `python3 -s formal/lib/check_statecharts.py --write`)
 
 ```mermaid
 ---

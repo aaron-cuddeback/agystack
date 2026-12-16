@@ -694,6 +694,273 @@ class TestStorageMessenger(unittest.TestCase):
         self.assertEqual(q2.seq, 2)
         self.assertEqual(list_calls["count"], 4)
 
+    def test_send_question_retry_after_commit_is_idempotent_and_real_collision_advances(self):
+        from storage_messenger import PreconditionFailed
+
+        objects: dict[str, str] = {}
+        state = {"drop_after_commit": True, "inject_concurrent": False}
+
+        class CommitFailBlob:
+            def __init__(self, name: str):
+                self.name = name
+
+            def exists(self) -> bool:
+                return self.name in objects
+
+            def upload_from_string(
+                self,
+                data: str,
+                content_type: str = "application/json",
+                if_generation_match=None,
+            ) -> None:
+                if state["inject_concurrent"] and self.name.endswith("0001_question.json"):
+                    state["inject_concurrent"] = False
+                    objects[self.name] = json.dumps(
+                        {
+                            "session_id": "idemp-q-sess-2",
+                            "task_index": 0,
+                            "seq": 1,
+                            "msg_type": "question",
+                            "sender": "worker-other",
+                            "recipient": "orchestrator",
+                            "timestamp": 100.0,
+                            "payload": {"question": "Concurrent question", "context": ""},
+                            "status": "pending",
+                        }
+                    )
+                if if_generation_match == 0 and self.name in objects:
+                    raise PreconditionFailed(f"412 exists: {self.name}")
+                objects[self.name] = data
+                if state["drop_after_commit"] and self.name.endswith("0001_question.json"):
+                    state["drop_after_commit"] = False
+                    raise TimeoutError("transport drop after server commit")
+
+            def download_as_text(self) -> str:
+                return objects[self.name]
+
+        class CommitFailBucket:
+            def blob(self, name: str) -> CommitFailBlob:
+                return CommitFailBlob(name)
+
+            def list_blobs(self, prefix: str = ""):
+                return [CommitFailBlob(k) for k in sorted(objects) if k.startswith(prefix)]
+
+        client = MagicMock()
+        client.bucket.return_value = CommitFailBucket()
+        worker = StorageMessenger(
+            bucket_name="idemp-bkt",
+            session_id="idemp-q-sess",
+            task_index=0,
+            is_worker=True,
+            storage_client=client,
+        )
+
+        q1 = worker.send_question("Proceed with deploy?", context="prod", max_retries=3, retry_delay=0.001)
+        self.assertEqual(q1.seq, 1)
+        self.assertEqual(q1.payload, {"question": "Proceed with deploy?", "context": "prod"})
+        self.assertEqual(worker._current_question_seq, 1)
+        self.assertEqual(
+            sorted(objects),
+            ["swarms/idemp-q-sess/tasks/task-0/outbox/0001_question.json"],
+        )
+
+        q2 = worker.send_question("Follow-up question", max_retries=3, retry_delay=0.001)
+        self.assertEqual(q2.seq, 2)
+
+        objects.clear()
+        state["drop_after_commit"] = False
+        state["inject_concurrent"] = True
+        worker_race = StorageMessenger(
+            bucket_name="idemp-bkt",
+            session_id="idemp-q-sess-2",
+            task_index=0,
+            is_worker=True,
+            storage_client=client,
+        )
+        raced = worker_race.send_question("Caller question", max_retries=3, retry_delay=0.001)
+        self.assertEqual(raced.seq, 2)
+        self.assertEqual(
+            json.loads(objects["swarms/idemp-q-sess-2/tasks/task-0/outbox/0001_question.json"])["payload"][
+                "question"
+            ],
+            "Concurrent question",
+        )
+        self.assertEqual(
+            json.loads(objects["swarms/idemp-q-sess-2/tasks/task-0/outbox/0002_question.json"])["payload"][
+                "question"
+            ],
+            "Caller question",
+        )
+
+    def test_send_steer_retry_after_commit_is_idempotent_and_real_collision_advances(self):
+        from storage_messenger import PreconditionFailed
+
+        objects: dict[str, str] = {}
+        state = {"drop_after_commit": True, "inject_concurrent": False}
+
+        class SteerCommitFailBlob:
+            def __init__(self, name: str):
+                self.name = name
+
+            def exists(self) -> bool:
+                return self.name in objects
+
+            def upload_from_string(
+                self,
+                data: str,
+                content_type: str = "application/json",
+                if_generation_match=None,
+            ) -> None:
+                if state["inject_concurrent"] and self.name.endswith("0001_steer.json"):
+                    state["inject_concurrent"] = False
+                    objects[self.name] = json.dumps(
+                        {
+                            "session_id": "idemp-s-sess-2",
+                            "task_index": 0,
+                            "seq": 1,
+                            "msg_type": "steer",
+                            "sender": "orchestrator-other",
+                            "recipient": "worker-0",
+                            "timestamp": 100.0,
+                            "payload": {"instruction": "Concurrent steer", "text": "Concurrent steer"},
+                            "status": "pending",
+                        }
+                    )
+                if if_generation_match == 0 and self.name in objects:
+                    raise PreconditionFailed(f"412 exists: {self.name}")
+                objects[self.name] = data
+                if state["drop_after_commit"] and self.name.endswith("0001_steer.json"):
+                    state["drop_after_commit"] = False
+                    raise TimeoutError("transport drop after steer commit")
+
+            def download_as_text(self) -> str:
+                return objects[self.name]
+
+        class SteerCommitFailBucket:
+            def blob(self, name: str) -> SteerCommitFailBlob:
+                return SteerCommitFailBlob(name)
+
+            def list_blobs(self, prefix: str = ""):
+                return [SteerCommitFailBlob(k) for k in sorted(objects) if k.startswith(prefix)]
+
+        client = MagicMock()
+        client.bucket.return_value = SteerCommitFailBucket()
+        orch = StorageMessenger(
+            bucket_name="idemp-s-bkt",
+            session_id="idemp-s-sess",
+            task_index=0,
+            is_worker=False,
+            storage_client=client,
+        )
+
+        s1 = orch.send_steer(0, "Hold deploy", max_retries=3, retry_delay=0.001)
+        self.assertEqual(s1.seq, 1)
+        self.assertEqual(s1.payload, {"instruction": "Hold deploy", "text": "Hold deploy"})
+        self.assertEqual(
+            sorted(objects),
+            ["swarms/idemp-s-sess/tasks/task-0/inbox/0001_steer.json"],
+        )
+
+        objects.clear()
+        state["drop_after_commit"] = False
+        state["inject_concurrent"] = True
+        orch_race = StorageMessenger(
+            bucket_name="idemp-s-bkt",
+            session_id="idemp-s-sess-2",
+            task_index=0,
+            is_worker=False,
+            storage_client=client,
+        )
+        raced = orch_race.send_steer(0, "Caller steer", max_retries=3, retry_delay=0.001)
+        self.assertEqual(raced.seq, 2)
+        self.assertEqual(
+            json.loads(objects["swarms/idemp-s-sess-2/tasks/task-0/inbox/0001_steer.json"])["payload"][
+                "instruction"
+            ],
+            "Concurrent steer",
+        )
+        self.assertEqual(
+            json.loads(objects["swarms/idemp-s-sess-2/tasks/task-0/inbox/0002_steer.json"])["payload"][
+                "instruction"
+            ],
+            "Caller steer",
+        )
+
+    def test_list_pending_questions_retries_transient_exists_and_download_errors(self):
+        import urllib.error
+        from storage_messenger import _GcsRestBlob
+
+        worker = StorageMessenger(
+            bucket_name=self.bucket_name,
+            session_id=self.session_id,
+            task_index=0,
+            is_worker=True,
+            local_dir=self.storage_root,
+        )
+        orch = StorageMessenger(
+            bucket_name=self.bucket_name,
+            session_id=self.session_id,
+            is_worker=False,
+            local_dir=self.storage_root,
+        )
+        q1 = worker.send_question("Need retry resilience")
+
+        q_path = worker._outbox_question_path(0, q1.seq)
+        reply_path = worker._inbox_reply_path(0, q1.seq)
+        real_q_blob = orch.bucket.blob(q_path)
+        real_reply_blob = orch.bucket.blob(reply_path)
+
+        attempts = {"q_download": 0, "reply_exists": 0}
+        orig_q_download = real_q_blob.download_as_text
+        orig_reply_exists = real_reply_blob.exists
+
+        def flaky_q_download() -> str:
+            attempts["q_download"] += 1
+            if attempts["q_download"] == 1:
+                raise TimeoutError("transient question download timeout")
+            return orig_q_download()
+
+        def flaky_reply_exists() -> bool:
+            attempts["reply_exists"] += 1
+            if attempts["reply_exists"] == 1:
+                raise TimeoutError("transient reply exists timeout")
+            return orig_reply_exists()
+
+        real_q_blob.download_as_text = flaky_q_download
+        real_reply_blob.exists = flaky_reply_exists
+
+        with (
+            patch.object(orch.bucket, "list_blobs", return_value=[real_q_blob]),
+            patch.object(orch.bucket, "blob", return_value=real_reply_blob),
+        ):
+            pending = orch.list_pending_questions()
+
+        self.assertEqual([q.seq for q in pending], [1])
+        self.assertEqual(pending[0].payload["question"], "Need retry resilience")
+        self.assertEqual(attempts, {"q_download": 2, "reply_exists": 2})
+
+        rest_reply_blob = _GcsRestBlob(self.bucket_name, reply_path, "tok")
+        http_calls = {"count": 0}
+
+        def flaky_rest_exists(*_args, **_kwargs):
+            http_calls["count"] += 1
+            if http_calls["count"] <= 2:
+                raise urllib.error.HTTPError(
+                    "https://example.test", 503, "Service Unavailable", {}, io.BytesIO(b"")
+                )
+            raise urllib.error.HTTPError(
+                "https://example.test", 404, "Not Found", {}, io.BytesIO(b"")
+            )
+
+        with (
+            patch("urllib.request.urlopen", side_effect=flaky_rest_exists),
+            patch.object(orch.bucket, "blob", return_value=rest_reply_blob),
+        ):
+            pending_rest = orch.list_pending_questions()
+
+        self.assertEqual([q.seq for q in pending_rest], [1])
+        self.assertEqual(http_calls["count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
