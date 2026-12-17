@@ -962,8 +962,111 @@ class TestWave3ExecutionRedactionAndDockerfile(unittest.TestCase):
         self.assertIn("FROM python:3.12-slim", df)
         self.assertIn("https://deb.nodesource.com/setup_22.x", df)
         self.assertIn("requirements.txt", df)
-        self.assertIn("sh.rustup.rs", df)
+        self.assertIn("https://bun.sh/install", df)
+        self.assertIn("tla2tools-1.7.4.jar", df)
+        self.assertIn("zip", df)
+        self.assertIn("ruff pytest", df)
+        self.assertNotIn("sh.rustup.rs", df)
         self.assertIn("USER worker", df)
+
+    def test_download_gcs_bytes_aggregates_backend_errors(self):
+        fake_storage = MagicMock()
+        fake_storage.Client.side_effect = RuntimeError("client-403-forbidden")
+        fake_cloud = MagicMock()
+        fake_cloud.storage = fake_storage
+        with (
+            patch.dict(os.environ, {"GOOGLE_CLOUD_QUOTA_PROJECT": "agystack-swarm-3af5d9"}, clear=False),
+            patch.dict(sys.modules, {"google.cloud": fake_cloud, "google.cloud.storage": fake_storage}),
+            patch.object(cloud_worker, "StorageMessenger", None),
+            patch.object(storage_uploader, "get_oauth_token", return_value=None),
+            patch("subprocess.run", return_value=MagicMock(returncode=1, stderr=b"gcloud-403-denied", stdout=b"")),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                cloud_worker._download_gcs_bytes(
+                    "gs://sample-bucket/path/obj.json",
+                    allow_text_messenger=False,
+                )
+            msg = str(ctx.exception)
+            self.assertIn("gcs-client(RuntimeError)", msg)
+            self.assertIn("gcloud-cp(rc=1)", msg)
+            self.assertIn("gcloud-403-denied", msg)
+        self.assertIsInstance(cloud_worker._read_peak_rss_mib(), float)
+
+    def test_ensure_gcs_bucket_binds_owner_object_admin_when_existing_ubla(self):
+        describe_res = MagicMock(
+            returncode=0,
+            stdout="uniform_bucket_level_access: True\nlocation: US-CENTRAL1\n",
+            stderr="",
+        )
+        bind_res = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.object(setup_runtime, "run_cmd", side_effect=[describe_res, bind_res]) as mock_cmd:
+            name = setup_runtime.ensure_gcs_bucket("gs://ubla-bucket", "proj-ubla", "us-central1")
+        self.assertEqual(name, "ubla-bucket")
+        self.assertEqual(mock_cmd.call_count, 2)
+        self.assertEqual(
+            mock_cmd.call_args_list[1][0][0],
+            [
+                "gcloud", "storage", "buckets", "add-iam-policy-binding", "gs://ubla-bucket",
+                "--member=projectOwner:proj-ubla", "--role=roles/storage.objectAdmin", "--project=proj-ubla",
+            ],
+        )
+
+    def test_partner_engine_passes_user_project_header_and_tracks_usage(self):
+        from worker import partner_engine
+
+        with tempfile.TemporaryDirectory() as td:
+            tlog = Path(td) / "telemetry.json"
+            fake_part = MagicMock()
+            fake_part.text = "Done\n[STATUS: PASS]"
+            fake_part.thought = False
+            fake_part.function_call = None
+            fake_resp = MagicMock()
+            fake_resp.candidates = [MagicMock(content=MagicMock(parts=[fake_part]))]
+            fake_resp.function_calls = []
+            fake_resp.text = "Done\n[STATUS: PASS]"
+            fake_resp.usage_metadata = MagicMock(
+                prompt_token_count=120,
+                candidates_token_count=45,
+                thoughts_token_count=10,
+                cached_content_token_count=5,
+            )
+
+            captured_http = {}
+            fake_client = MagicMock()
+            fake_client.models.generate_content.return_value = fake_resp
+
+            class FakeHttpOptions:
+                def __init__(self, **kwargs):
+                    captured_http.update(kwargs)
+
+            fake_types = MagicMock()
+            fake_types.HttpOptions = FakeHttpOptions
+            fake_genai = MagicMock()
+            fake_genai.types = fake_types
+            fake_genai.Client.return_value = fake_client
+            fake_google = MagicMock()
+            fake_google.genai = fake_genai
+
+            with (
+                patch.dict(os.environ, {"AGYSTACK_TELEMETRY_LOG": str(tlog), "VERTEXAI_PROJECT": "proj-quota"}, clear=False),
+                patch.dict(sys.modules, {"google": fake_google, "google.genai": fake_genai}),
+            ):
+                status, summary = partner_engine.execute_deepseek_model_agent(
+                    model="deepseek-v4.1-flash",
+                    task_brief="Verify telemetry",
+                    repo_dir=Path(td),
+                    task_index=0,
+                    project="proj-quota",
+                )
+            self.assertEqual(status, "PASS")
+            self.assertIn("[STATUS: PASS]", summary)
+            self.assertEqual(captured_http.get("headers"), {"X-Goog-User-Project": "proj-quota"})
+            recorded = json.loads(tlog.read_text(encoding="utf-8"))
+            self.assertEqual(recorded["input_tokens"], 120)
+            self.assertEqual(recorded["output_tokens"], 45)
+            self.assertEqual(recorded["thinking_tokens"], 10)
+            self.assertEqual(recorded["cached_tokens"], 5)
+            self.assertEqual(recorded["vertex_turns"], 1)
 
 
 if __name__ == "__main__":

@@ -2215,6 +2215,15 @@ def enable_apis(project_id):
         f"--project={project_id}"
     ])
 
+def _grant_ubla_owner_object_admin(bucket_uri, project_id):
+    run_cmd([
+        "gcloud", "storage", "buckets", "add-iam-policy-binding", bucket_uri,
+        f"--member=projectOwner:{project_id}",
+        "--role=roles/storage.objectAdmin",
+        f"--project={project_id}",
+    ], check=False)
+
+
 def ensure_gcs_bucket(bucket_name, project_id, region="us-central1"):
     clean_name = bucket_name[5:] if bucket_name.startswith("gs://") else bucket_name
     clean_name = clean_name.strip("/")
@@ -2226,10 +2235,15 @@ def ensure_gcs_bucket(bucket_name, project_id, region="us-central1"):
         run_cmd([
             "gcloud", "storage", "buckets", "create", bucket_uri,
             f"--project={project_id}",
-            f"--location={region}"
+            f"--location={region}",
+            "--uniform-bucket-level-access",
         ])
+        _grant_ubla_owner_object_admin(bucket_uri, project_id)
     else:
         print(f"Bucket {bucket_uri} already exists.")
+        out_lower = str(getattr(res, "stdout", "") or "").lower()
+        if "uniform_bucket_level_access: true" in out_lower or "uniformbucketlevelaccess:\n  enabled: true" in out_lower:
+            _grant_ubla_owner_object_admin(bucket_uri, project_id)
     return clean_name
 
 def get_project_number(project_id):
@@ -2253,7 +2267,12 @@ def configure_iam_permissions(project_id, service_account=None):
             service_account = f"{project_id}-compute@developer.gserviceaccount.com"
 
     member = service_account if service_account.startswith("serviceAccount:") else f"serviceAccount:{service_account}"
-    roles = ["roles/aiplatform.user", "roles/storage.objectAdmin", "roles/secretmanager.secretAccessor"]
+    roles = [
+        "roles/aiplatform.user",
+        "roles/storage.objectAdmin",
+        "roles/secretmanager.secretAccessor",
+        "roles/serviceusage.serviceUsageConsumer",
+    ]
     for role in roles:
         print(f"Binding IAM role {role} to {member} in project {project_id}...")
         run_cmd([

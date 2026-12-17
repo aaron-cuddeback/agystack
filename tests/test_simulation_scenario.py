@@ -98,19 +98,39 @@ class TestCloudDispatchGemini25Preflight(unittest.TestCase):
         )
 
     def test_cli_argument_handler_vertex_location_resolution(self):
-        cmd = [
-            sys.executable,
-            str(SCRIPTS_DIR / "cloud_dispatch.py"),
-            "--dry-run",
-            "--repo", "https://github.com/test/repo.git",
-            "--model", "gemini-2.5-flash",
-            "--vertex",
-            "--project", "test-project",
-            "--tasks", "1",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True, env=dict(os.environ, GH_TOKEN="test_token"))
-        payload = json.loads(res.stdout)
-        self.assertEqual(payload["env_vars"].get("VERTEXAI_LOCATION"), "global")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".agystack-cloud-policy.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "cloud_swarm_allowed": True,
+                        "privacy_tier": "zero-pii",
+                        "max_tasks": 4,
+                        "allowed_repos": ["test/repo"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cmd = [
+                sys.executable,
+                str(SCRIPTS_DIR / "cloud_dispatch.py"),
+                "--dry-run",
+                "--repo", "https://github.com/test/repo.git",
+                "--model", "gemini-2.5-flash",
+                "--vertex",
+                "--project", "test-project",
+                "--tasks", "1",
+            ]
+            res = subprocess.run(
+                cmd,
+                cwd=td,
+                capture_output=True,
+                text=True,
+                check=True,
+                env=dict(os.environ, GH_TOKEN="test_token"),
+            )
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["env_vars"].get("VERTEXAI_LOCATION"), "global")
 
 
 class TestSimulationScenarioWorkflow(unittest.TestCase):

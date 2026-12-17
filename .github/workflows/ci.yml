@@ -7,8 +7,7 @@ on:
     branches: [main, master]
   workflow_call:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,6 +17,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
@@ -276,6 +277,10 @@ jobs:
               or name == ".agents"
               or name.startswith("formal/")
               or name == "formal"
+              or name.startswith("tools/")
+              or name == "tools"
+              or name.startswith("policy/")
+              or name == "policy"
               or name.endswith(".test.ts")
               or name.endswith(".test-helper.ts")
               or "__pycache__" in Path(name).parts
@@ -285,3 +290,52 @@ jobs:
           if forbidden:
               raise SystemExit(f"Forbidden entries in archive: {forbidden[:10]}")
           PY
+
+  windows-test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --python 3.12 --frozen --extra test
+
+      - name: Run Windows portability AST and policy checks
+        run: |
+          uv run python -s tools/guardrails/windows_portability_ast.py --repo-root . --roots tools scripts skills .agents
+          uv run python -s tools/guardrails/policy_exceptions.py --file policy/exceptions.json
+
+      - name: Run Windows-compatible Python tests
+        run: |
+          uv run pytest -v --timeout=60 tests/test_antigravity_invariants.py tests/test_hooks.py tests/test_setup_runtime.py tests/test_container_spec.py tests/test_cloud_preflight_and_worker.py tests/test_wave3_cloud_and_setup.py tests/test_guardrails_tools.py -k "not test_package_plugin_sh"
+
+  guardrails:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/reusable-guardrails.yml
+    with:
+      guardrails_ref: ""
+      run_portability: true
+      portability_roots: "tools scripts skills .agents"
+      check_formal_sync: true
+      exceptions_file: "policy/exceptions.json"
+      wif_provider: ${{ vars.GUARDRAILS_WIF_PROVIDER }}
+      service_account: ${{ vars.GUARDRAILS_SERVICE_ACCOUNT }}
+      key_version: ${{ vars.GUARDRAILS_KMS_KEY_VERSION }}

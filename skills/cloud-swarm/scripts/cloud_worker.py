@@ -320,6 +320,7 @@ def _download_gcs_bytes(uri_str: str, *, allow_text_messenger: bool = False) -> 
             return local_file.read_bytes()
 
     user_project = _resolve_worker_billing_project()
+    errors: List[str] = []
 
     try:
         from google.cloud import storage
@@ -328,8 +329,8 @@ def _download_gcs_bytes(uri_str: str, *, allow_text_messenger: bool = False) -> 
         bucket = client.bucket(bucket_name)
         blob = bucket.blob(object_name)
         return blob.download_as_bytes()
-    except Exception:
-        pass
+    except Exception as exc:
+        errors.append(f"gcs-client({type(exc).__name__}): {scrub_credentials(str(exc))[:180]}")
 
     if allow_text_messenger and StorageMessenger is not None:
         try:
@@ -342,16 +343,17 @@ def _download_gcs_bytes(uri_str: str, *, allow_text_messenger: bool = False) -> 
             blob = messenger.bucket.blob(object_name)
             if blob.exists():
                 return blob.download_as_text().encode("utf-8")
-        except Exception:
-            pass
+            errors.append("storage-messenger: object missing")
+        except Exception as exc:
+            errors.append(f"storage-messenger({type(exc).__name__}): {scrub_credentials(str(exc))[:180]}")
 
     token = None
     try:
         import storage_uploader
 
         token = storage_uploader.get_oauth_token()
-    except Exception:
-        pass
+    except Exception as exc:
+        errors.append(f"oauth-token({type(exc).__name__}): {scrub_credentials(str(exc))[:140]}")
 
     if token:
         encoded_bucket = urllib.parse.quote(bucket_name, safe="")
@@ -365,14 +367,16 @@ def _download_gcs_bytes(uri_str: str, *, allow_text_messenger: bool = False) -> 
             with urllib.request.urlopen(req, timeout=30) as resp:
                 if 200 <= resp.status < 300:
                     return resp.read()
-        except Exception:
-            pass
+                errors.append(f"rest-http: status={resp.status}")
+        except Exception as exc:
+            errors.append(f"rest-http({type(exc).__name__}): {scrub_credentials(str(exc))[:180]}")
 
     try:
         with tempfile.NamedTemporaryFile(delete=False) as tf:
             tmp_target = Path(tf.name)
         try:
-            cp_cmd = ["gcloud", "storage", "cp", uri, str(tmp_target)]
+            gcloud_bin = shutil.which("gcloud") or "gcloud"
+            cp_cmd = [gcloud_bin, "storage", "cp", uri, str(tmp_target)]
             if (
                 user_project
                 and (
@@ -389,12 +393,41 @@ def _download_gcs_bytes(uri_str: str, *, allow_text_messenger: bool = False) -> 
             )
             if res.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
                 return tmp_target.read_bytes()
+            raw_err = res.stderr if isinstance(res.stderr, str) else (res.stderr or b"").decode("utf-8", errors="replace")
+            err_tail = scrub_credentials(raw_err.strip())[:180]
+            errors.append(f"gcloud-cp(rc={res.returncode}): {err_tail or 'empty output'}")
         finally:
             tmp_target.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        errors.append(f"gcloud-cp({type(exc).__name__}): {scrub_credentials(str(exc))[:180]}")
 
-    raise RuntimeError(f"Failed to download GCS object from {uri_str}")
+    raise RuntimeError(
+        f"Failed to download GCS object from {uri_str}: {'; '.join(errors) or 'no download backend succeeded'}"
+    )
+
+
+def _read_peak_rss_mib() -> float:
+    for cgroup_file in (
+        Path("/sys/fs/cgroup/memory.peak"),
+        Path("/sys/fs/cgroup/memory/memory.max_usage_in_bytes"),
+    ):
+        try:
+            if cgroup_file.is_file():
+                raw = cgroup_file.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    return round(int(raw) / (1024.0 * 1024.0), 2)
+        except OSError:
+            pass
+    try:
+        proc_status = Path("/proc/self/status")
+        if proc_status.is_file():
+            for line in proc_status.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmHWM:"):
+                    kb = int(line.split()[1])
+                    return round(kb / 1024.0, 2)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
 
 
 def download_manifest(manifest_uri: str) -> str:
@@ -1214,6 +1247,9 @@ def main() -> None:
         except TypeError:
             shutil.rmtree(repo_dir, onerror=_handle_rm_readonly)
     repo_dir.mkdir(parents=True, exist_ok=True)
+    telemetry_log_path = Path(tempfile.gettempdir()) / f"agystack_telemetry_{task_index}_{os.getpid()}.json"
+    os.environ.setdefault("AGYSTACK_TELEMETRY_LOG", str(telemetry_log_path))
+    t_worker_start = time.monotonic()
 
     emit_milestone(task_index, "CLONING_REPO")
     try:
@@ -1245,6 +1281,7 @@ def main() -> None:
         sys.exit(1)
 
     os.chdir(repo_dir)
+    t_repo_ready = time.monotonic()
     emit_milestone(task_index, "REPO_READY")
 
     # Scrub credentials from environment before running bootstrap hooks or agent commands
@@ -1439,6 +1476,30 @@ def main() -> None:
         print("Notice: No candidate modifications outside bootstrap files; skipping git commit.", file=sys.stderr)
 
     final_status = agent_status
+    now_mono = time.monotonic()
+    tok_metrics: Dict[str, Any] = {}
+    tlog_env = (os.environ.get("AGYSTACK_TELEMETRY_LOG") or os.environ.get("ARENA_TELEMETRY_LOG") or "").strip()
+    if tlog_env:
+        tlog_file = Path(tlog_env)
+        if tlog_file.is_file():
+            try:
+                loaded_metrics = json.loads(tlog_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_metrics, dict):
+                    tok_metrics = loaded_metrics
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    tlog_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    telemetry_metrics: Dict[str, Any] = {
+        "clone_or_stage_s": round(t_repo_ready - t_worker_start, 4),
+        "exec_s": round(now_mono - t_repo_ready, 4),
+        "total_worker_s": round(now_mono - t_worker_start, 4),
+        "peak_rss_mib": _read_peak_rss_mib(),
+        **tok_metrics,
+    }
     status_payload = {
         "task_index": task_index,
         "status": final_status,
@@ -1446,6 +1507,7 @@ def main() -> None:
         "score": score,
         "candidate_files": candidate_files,
         "session_id": session_id,
+        "telemetry_metrics": telemetry_metrics,
     }
     status_file = repo_dir / "status.json"
     status_file.write_text(json.dumps(status_payload, indent=2), encoding="utf-8")

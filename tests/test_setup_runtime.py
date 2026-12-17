@@ -750,17 +750,29 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
     def test_ensure_gcs_bucket_creates_if_not_exists(self, mock_run_cmd):
         describe_res = MagicMock(returncode=1, stdout="", stderr="Bucket not found")
         create_res = MagicMock(returncode=0, stdout="", stderr="")
-        mock_run_cmd.side_effect = [describe_res, create_res]
+        bind_res = MagicMock(returncode=0, stdout="", stderr="")
+        mock_run_cmd.side_effect = [describe_res, create_res, bind_res]
 
         bucket_name = setup_runtime.ensure_gcs_bucket("my-new-bucket", "my-project-123", "us-central1")
         self.assertEqual(bucket_name, "my-new-bucket")
-        self.assertEqual(mock_run_cmd.call_count, 2)
+        self.assertEqual(mock_run_cmd.call_count, 3)
         describe_cmd = mock_run_cmd.call_args_list[0][0][0]
         self.assertEqual(describe_cmd, ["gcloud", "storage", "buckets", "describe", "gs://my-new-bucket"])
         create_cmd = mock_run_cmd.call_args_list[1][0][0]
         self.assertEqual(
             create_cmd,
-            ["gcloud", "storage", "buckets", "create", "gs://my-new-bucket", "--project=my-project-123", "--location=us-central1"]
+            [
+                "gcloud", "storage", "buckets", "create", "gs://my-new-bucket",
+                "--project=my-project-123", "--location=us-central1", "--uniform-bucket-level-access",
+            ],
+        )
+        bind_cmd = mock_run_cmd.call_args_list[2][0][0]
+        self.assertEqual(
+            bind_cmd,
+            [
+                "gcloud", "storage", "buckets", "add-iam-policy-binding", "gs://my-new-bucket",
+                "--member=projectOwner:my-project-123", "--role=roles/storage.objectAdmin", "--project=my-project-123",
+            ],
         )
 
     @patch("setup_runtime.run_cmd")
@@ -780,11 +792,18 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
         bind_aiplatform_res = MagicMock(returncode=0, stdout="", stderr="")
         bind_storage_res = MagicMock(returncode=0, stdout="", stderr="")
         bind_secret_res = MagicMock(returncode=0, stdout="", stderr="")
-        mock_run_cmd.side_effect = [project_desc_res, bind_aiplatform_res, bind_storage_res, bind_secret_res]
+        bind_usage_res = MagicMock(returncode=0, stdout="", stderr="")
+        mock_run_cmd.side_effect = [
+            project_desc_res,
+            bind_aiplatform_res,
+            bind_storage_res,
+            bind_secret_res,
+            bind_usage_res,
+        ]
 
         sa = setup_runtime.configure_iam_permissions("my-project-123")
         self.assertEqual(sa, "9876543210-compute@developer.gserviceaccount.com")
-        self.assertEqual(mock_run_cmd.call_count, 4)
+        self.assertEqual(mock_run_cmd.call_count, 5)
 
         desc_cmd = mock_run_cmd.call_args_list[0][0][0]
         self.assertEqual(desc_cmd, ["gcloud", "projects", "describe", "my-project-123", "--format=value(projectNumber)"])
@@ -795,8 +814,8 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             [
                 "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
                 "--member=serviceAccount:9876543210-compute@developer.gserviceaccount.com",
-                "--role=roles/aiplatform.user"
-            ]
+                "--role=roles/aiplatform.user",
+            ],
         )
 
         bind2 = mock_run_cmd.call_args_list[2][0][0]
@@ -805,8 +824,8 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             [
                 "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
                 "--member=serviceAccount:9876543210-compute@developer.gserviceaccount.com",
-                "--role=roles/storage.objectAdmin"
-            ]
+                "--role=roles/storage.objectAdmin",
+            ],
         )
 
         bind3 = mock_run_cmd.call_args_list[3][0][0]
@@ -815,8 +834,18 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             [
                 "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
                 "--member=serviceAccount:9876543210-compute@developer.gserviceaccount.com",
-                "--role=roles/secretmanager.secretAccessor"
-            ]
+                "--role=roles/secretmanager.secretAccessor",
+            ],
+        )
+
+        bind4 = mock_run_cmd.call_args_list[4][0][0]
+        self.assertEqual(
+            bind4,
+            [
+                "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
+                "--member=serviceAccount:9876543210-compute@developer.gserviceaccount.com",
+                "--role=roles/serviceusage.serviceUsageConsumer",
+            ],
         )
 
     @patch("setup_runtime.run_cmd")
@@ -824,11 +853,12 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
         bind_aiplatform_res = MagicMock(returncode=0, stdout="", stderr="")
         bind_storage_res = MagicMock(returncode=0, stdout="", stderr="")
         bind_secret_res = MagicMock(returncode=0, stdout="", stderr="")
-        mock_run_cmd.side_effect = [bind_aiplatform_res, bind_storage_res, bind_secret_res]
+        bind_usage_res = MagicMock(returncode=0, stdout="", stderr="")
+        mock_run_cmd.side_effect = [bind_aiplatform_res, bind_storage_res, bind_secret_res, bind_usage_res]
 
         sa = setup_runtime.configure_iam_permissions("my-project-123", "custom-runner@my-project-123.iam.gserviceaccount.com")
         self.assertEqual(sa, "custom-runner@my-project-123.iam.gserviceaccount.com")
-        self.assertEqual(mock_run_cmd.call_count, 3)
+        self.assertEqual(mock_run_cmd.call_count, 4)
 
         bind1 = mock_run_cmd.call_args_list[0][0][0]
         self.assertEqual(
@@ -836,8 +866,8 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             [
                 "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
                 "--member=serviceAccount:custom-runner@my-project-123.iam.gserviceaccount.com",
-                "--role=roles/aiplatform.user"
-            ]
+                "--role=roles/aiplatform.user",
+            ],
         )
 
         bind2 = mock_run_cmd.call_args_list[1][0][0]
@@ -846,8 +876,8 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             [
                 "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
                 "--member=serviceAccount:custom-runner@my-project-123.iam.gserviceaccount.com",
-                "--role=roles/storage.objectAdmin"
-            ]
+                "--role=roles/storage.objectAdmin",
+            ],
         )
 
         bind3 = mock_run_cmd.call_args_list[2][0][0]
@@ -856,8 +886,18 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             [
                 "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
                 "--member=serviceAccount:custom-runner@my-project-123.iam.gserviceaccount.com",
-                "--role=roles/secretmanager.secretAccessor"
-            ]
+                "--role=roles/secretmanager.secretAccessor",
+            ],
+        )
+
+        bind4 = mock_run_cmd.call_args_list[3][0][0]
+        self.assertEqual(
+            bind4,
+            [
+                "gcloud", "projects", "add-iam-policy-binding", "my-project-123",
+                "--member=serviceAccount:custom-runner@my-project-123.iam.gserviceaccount.com",
+                "--role=roles/serviceusage.serviceUsageConsumer",
+            ],
         )
 
     @patch("setup_runtime.run_cmd")
@@ -942,9 +982,11 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             MagicMock(returncode=0, stdout="", stderr=""),  # enable_apis
             MagicMock(returncode=1, stdout="", stderr=""),  # bucket describe
             MagicMock(returncode=0, stdout="", stderr=""),  # bucket create
+            MagicMock(returncode=0, stdout="", stderr=""),  # bucket ubla owner objectAdmin
             MagicMock(returncode=0, stdout="", stderr=""),  # role binding aiplatform
             MagicMock(returncode=0, stdout="", stderr=""),  # role binding storage
             MagicMock(returncode=0, stdout="", stderr=""),  # role binding secretmanager
+            MagicMock(returncode=0, stdout="", stderr=""),  # role binding serviceusage
             MagicMock(returncode=0, stdout="", stderr=""),  # repo describe
             MagicMock(returncode=0, stdout="", stderr=""),  # builds submit
             MagicMock(returncode=1, stdout="", stderr=""),  # job describe (1 => create)
@@ -967,11 +1009,20 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
         bucket_create_cmd = next(cmd for cmd in all_cmds if len(cmd) > 3 and cmd[0:4] == ["gcloud", "storage", "buckets", "create"])
         self.assertIn("gs://custom-bucket", bucket_create_cmd)
         self.assertIn("--project=test-proj-full", bucket_create_cmd)
+        self.assertIn("--uniform-bucket-level-access", bucket_create_cmd)
 
         iam_cmds = [cmd for cmd in all_cmds if len(cmd) > 3 and cmd[0:3] == ["gcloud", "projects", "add-iam-policy-binding"]]
-        self.assertEqual(len(iam_cmds), 3)
+        self.assertEqual(len(iam_cmds), 4)
         roles_bound = {next(arg.split("=")[1] for arg in cmd if arg.startswith("--role=")) for cmd in iam_cmds}
-        self.assertEqual(roles_bound, {"roles/aiplatform.user", "roles/storage.objectAdmin", "roles/secretmanager.secretAccessor"})
+        self.assertEqual(
+            roles_bound,
+            {
+                "roles/aiplatform.user",
+                "roles/storage.objectAdmin",
+                "roles/secretmanager.secretAccessor",
+                "roles/serviceusage.serviceUsageConsumer",
+            },
+        )
 
         job_create_cmd = next(cmd for cmd in all_cmds if len(cmd) > 3 and cmd[0:4] == ["gcloud", "run", "jobs", "create"])
         self.assertIn("--memory=2Gi", job_create_cmd)

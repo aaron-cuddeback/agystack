@@ -1,0 +1,184 @@
+name: Reusable Guardrails and KMS Attestation
+
+on:
+  workflow_call:
+    inputs:
+      guardrails_ref:
+        description: Optional git ref or SHA of aaron-cuddeback/agystack containing tools/guardrails
+        type: string
+        required: false
+        default: ""
+      run_portability:
+        description: Whether to run Windows portability AST verification
+        type: boolean
+        required: false
+        default: true
+      portability_roots:
+        description: Space-separated repository directories to scan for portability
+        type: string
+        required: false
+        default: "tools scripts skills .agents"
+      check_formal_sync:
+        description: Whether to verify canonical formal runner SHA-256 parity
+        type: boolean
+        required: false
+        default: true
+      exceptions_file:
+        description: Path to policy exceptions ledger JSON
+        type: string
+        required: false
+        default: "policy/exceptions.json"
+      wif_provider:
+        description: GCP Workload Identity Federation provider resource name
+        type: string
+        required: false
+        default: ""
+      service_account:
+        description: GCP CI signer service account email
+        type: string
+        required: false
+        default: ""
+      key_version:
+        description: GCP Cloud KMS asymmetric signing cryptoKeyVersion resource name
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Check out calling repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch shared guardrails core when guardrails_ref is set
+        if: inputs.guardrails_ref != ''
+        env:
+          GUARDRAILS_REF: ${{ inputs.guardrails_ref }}
+        run: |
+          set -euo pipefail
+          rm -rf _agystack_guardrails
+          git init -q _agystack_guardrails
+          git -C _agystack_guardrails remote add origin https://github.com/aaron-cuddeback/agystack.git
+          git -C _agystack_guardrails fetch -q --depth=1 origin "$GUARDRAILS_REF"
+          git -C _agystack_guardrails sparse-checkout init --no-cone
+          git -C _agystack_guardrails sparse-checkout set /tools/guardrails/
+          git -C _agystack_guardrails checkout -q FETCH_HEAD
+
+      - name: Run shared guardrails checks and build proof summary
+        env:
+          GUARDRAILS_REF: ${{ inputs.guardrails_ref }}
+          RUN_PORTABILITY: ${{ inputs.run_portability }}
+          PORTABILITY_ROOTS: ${{ inputs.portability_roots }}
+          CHECK_FORMAL_SYNC: ${{ inputs.check_formal_sync }}
+          EXC_FILE: ${{ inputs.exceptions_file }}
+        run: |
+          set -euo pipefail
+          if [ -n "$GUARDRAILS_REF" ]; then
+            GUARDRAILS_ROOT="$PWD/_agystack_guardrails"
+          else
+            GUARDRAILS_ROOT="$PWD"
+          fi
+          OUT_DIR="${RUNNER_TEMP}/guardrails-out"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          python3 -s "$GUARDRAILS_ROOT/tools/guardrails/policy_exceptions.py" \
+            --file "$EXC_FILE" --repo-root "$PWD" --json > "$OUT_DIR/policy_exceptions.json"
+
+          if [ "$RUN_PORTABILITY" = "true" ]; then
+            read -r -a roots_arr <<< "$PORTABILITY_ROOTS"
+            python3 -s "$GUARDRAILS_ROOT/tools/guardrails/windows_portability_ast.py" \
+              --repo-root "$PWD" --roots "${roots_arr[@]}" --json > "$OUT_DIR/windows_portability.json"
+          else
+            printf '{"ok": true, "skipped_by_config": true, "reason": "run_portability=false"}\n' > "$OUT_DIR/windows_portability.json"
+          fi
+
+          if [ "$CHECK_FORMAL_SYNC" = "true" ] && { [ -d "formal/lib" ] || [ -d "h2f/formal/lib" ]; }; then
+            python3 -s "$GUARDRAILS_ROOT/tools/guardrails/formal_runner/sync_runners.py" \
+              --target-root "$PWD" --check --json > "$OUT_DIR/formal_sync.json"
+          else
+            printf '{"ok": true, "skipped_by_config": true, "reason": "check_formal_sync=false_or_no_formal_lib"}\n' > "$OUT_DIR/formal_sync.json"
+          fi
+
+          python3 -s - "$OUT_DIR" "$(git rev-parse HEAD)" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          head_sha = sys.argv[2]
+          combined = {
+              "schema": "agystack.guardrails.checks.v1",
+              "head_sha": head_sha,
+              "policy_exceptions": json.loads((out_dir / "policy_exceptions.json").read_text(encoding="utf-8")),
+              "windows_portability": json.loads((out_dir / "windows_portability.json").read_text(encoding="utf-8")),
+              "formal_sync": json.loads((out_dir / "formal_sync.json").read_text(encoding="utf-8")),
+          }
+          (out_dir / "guardrails-checks.json").write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
+          PY
+          echo "GUARDRAILS_ROOT=$GUARDRAILS_ROOT" >> "$GITHUB_ENV"
+
+      - name: Sign and verify Cloud KMS attestation via GitHub OIDC WIF
+        if: >-
+          inputs.wif_provider != '' &&
+          inputs.service_account != '' &&
+          inputs.key_version != '' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          WIF_PROVIDER: ${{ inputs.wif_provider }}
+          SERVICE_ACCOUNT: ${{ inputs.service_account }}
+          KEY_VERSION: ${{ inputs.key_version }}
+          REPO_NAME: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/guardrails-out"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          python3 -s "$GUARDRAILS_ROOT/tools/guardrails/kms_sign_ci.py" \
+            --out-dir "$OUT_DIR" \
+            --repo "$REPO_NAME" \
+            --head-sha "$HEAD_SHA" \
+            --run-id "$RUN_ID" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --proof-path "$OUT_DIR/guardrails-checks.json" \
+            --wif-provider "$WIF_PROVIDER" \
+            --service-account "$SERVICE_ACCOUNT" \
+            --key-version "$KEY_VERSION" \
+            --public-key "$GUARDRAILS_ROOT/tools/guardrails/ci-signer-pub.pem"
+
+          python3 -s "$GUARDRAILS_ROOT/tools/guardrails/kms_verify.py" \
+            --artifact "$OUT_DIR/guardrails-attestation.json" \
+            --signature "$OUT_DIR/guardrails-attestation.sig.b64" \
+            --public-key "$GUARDRAILS_ROOT/tools/guardrails/ci-signer-pub.pem" \
+            --base64 \
+            --json
+
+      - name: Clean up fetched guardrails directory
+        if: always() && inputs.guardrails_ref != ''
+        run: rm -rf _agystack_guardrails
+
+      - name: Upload guardrails checks and KMS attestation artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guardrails-kms-attestation
+          path: ${{ runner.temp }}/guardrails-out
+          retention-days: 14
