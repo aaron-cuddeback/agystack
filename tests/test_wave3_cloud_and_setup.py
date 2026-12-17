@@ -50,9 +50,15 @@ def _clean_remote_env(**overrides):
             "STORAGE_MESSENGER_LOCAL_DIR",
             "K_SERVICE",
             "CLOUD_RUN_TASK_INDEX",
+            "HOMEDRIVE",
+            "HOMEPATH",
         )
     }
     base.update(overrides)
+    if "HOME" in overrides and "USERPROFILE" not in overrides:
+        home_val = overrides["HOME"]
+        base["USERPROFILE"] = home_val
+        base.setdefault("APPDATA", str(Path(home_val) / ".config"))
     return base
 
 
@@ -745,7 +751,7 @@ class TestWave3ModelPolicyAndSetupRuntime(unittest.TestCase):
         with patch.dict(os.environ, _clean_remote_env(HOME=str(self.tmp)), clear=True):
             parsed = setup_runtime.parse_model_config(cwd=empty_ws)
             self.assertTrue(parsed["ok"], parsed)
-            self.assertIn(".gemini/skills/agystack-models.md", parsed["path"])
+            self.assertIn(".gemini/skills/agystack-models.md", Path(parsed["path"]).as_posix())
 
         # 3. hooks.json registration check + hook_scripts check in --doctor
         hooks_file = self.tmp / ".gemini" / "hooks.json"

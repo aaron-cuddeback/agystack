@@ -253,6 +253,7 @@ def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_rec
         "ts\tphase\tdecision\twhy\tevidence\tresult\n"
         "2026-12-17T00:00:00Z\tinit\tUse ledger\tAudit trail\treceipts/run1.json\tok\n",
         encoding="utf-8",
+        newline="\n",
     )
     assert trail_validator.validate_trail(base_tsv, check_receipts=True).ok
 
@@ -261,6 +262,7 @@ def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_rec
         base_tsv.read_text(encoding="utf-8")
         + "2026-12-17T00:05:00Z\tverify\tEscaped formula\tSafety\t'=SUM(1,2)\t'ok\n",
         encoding="utf-8",
+        newline="\n",
     )
     assert trail_validator.validate_trail(cur_tsv, base_path=base_tsv, check_receipts=True).ok
 
@@ -269,6 +271,7 @@ def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_rec
         base_tsv.read_text(encoding="utf-8")
         + "2026-12-16T23:59:59Z\tverify\tBackwards\tBad\treceipts/run2.json\tok\n",
         encoding="utf-8",
+        newline="\n",
     )
     assert any("regresses" in v for v in trail_validator.validate_trail(bad_ts).violations)
 
@@ -277,6 +280,7 @@ def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_rec
         "ts\tphase\tdecision\twhy\tevidence\tresult\n"
         "2026-12-17T00:00:00Z\tinit\t[link](https://example.test)\t=CMD()\treceipts/r.json\tok\n",
         encoding="utf-8",
+        newline="\n",
     )
     fmt_errs = trail_validator.validate_trail(bad_fmt).violations
     assert any("markdown links" in v for v in fmt_errs)
@@ -287,6 +291,7 @@ def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_rec
         "ts\tphase\tdecision\twhy\tevidence\tresult\n"
         "2026-12-17T00:00:00Z\tinit\tEdited history\tAudit trail\treceipts/run1.json\tok\n",
         encoding="utf-8",
+        newline="\n",
     )
     assert any(
         "append-only" in v
@@ -299,6 +304,7 @@ def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_rec
         "2026-12-17T00:00:00Z\tplan\tPick design\tReview\tdocs/arch_proposal.md\tok\n"
         "2026-12-17T00:01:00Z\tplan\tPick design\tReview\tdraft-notes.txt\tok\n",
         encoding="utf-8",
+        newline="\n",
     )
     draft_errs = trail_validator.validate_trail(draft_tsv, check_receipts=True).violations
     assert len(draft_errs) == 2

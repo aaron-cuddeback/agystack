@@ -396,7 +396,10 @@ class TestTaskExecutionAndValidation(unittest.TestCase):
         self.assertIn("command test output", output)
 
     def test_command_runner_failure(self):
-        task_item = {"type": "command", "command": "echo 'failing command' >&2; exit 1"}
+        task_item = {
+            "type": "command",
+            "command": f'"{sys.executable}" -c "import sys; print(\'failing command\', file=sys.stderr); sys.exit(1)"',
+        }
         status, output = execute_task(
             task_item=task_item,
             task_brief="",
@@ -987,7 +990,17 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
             old_cwd = Path.cwd()
             try:
                 os.chdir(ws)
-                with patch.dict(os.environ, {"HOME": str(ws)}, clear=False), patch(
+                with patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(ws),
+                        "USERPROFILE": str(ws),
+                        "APPDATA": str(ws / ".config"),
+                        "HOMEDRIVE": "",
+                        "HOMEPATH": "",
+                    },
+                    clear=False,
+                ), patch(
                     "sys.argv", ["cloud_dispatch.py", "--dry-run"]
                 ), patch("sys.stderr", stderr_buf):
                     with self.assertRaises(SystemExit) as cm:
@@ -1938,7 +1951,10 @@ class TestStagnancyTrackerAndHooks(unittest.TestCase):
             repo_dir = Path(tmp_dir)
             with patch.dict(os.environ, {"COMMAND_TIMEOUT": "1"}):
                 status, output = execute_task(
-                    task_item={"type": "command", "command": "echo started; sleep 2"},
+                    task_item={
+                        "type": "command",
+                        "command": f'"{sys.executable}" -c "import time; print(\'started\', flush=True); time.sleep(2)"',
+                    },
                     task_brief="Run long command",
                     repo_dir=repo_dir,
                     model_override="flash",
@@ -3542,7 +3558,17 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
             old_cwd = Path.cwd()
             try:
                 os.chdir(ws)
-                with patch.dict(os.environ, {"HOME": str(home_path)}, clear=False):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(home_path),
+                        "USERPROFILE": str(home_path),
+                        "APPDATA": str(home_path / ".config"),
+                        "HOMEDRIVE": "",
+                        "HOMEPATH": "",
+                    },
+                    clear=False,
+                ):
                     self.assertEqual(resolve_swarm_model(), "gemini-4-neon")
                     ws_cfg.unlink()
                     self.assertEqual(resolve_swarm_model(), "gemini-4-hydrogen")
@@ -3572,7 +3598,14 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
                 os.chdir(ws)
                 with patch.dict(
                     os.environ,
-                    {"HOME": str(root), "STORAGE_MESSENGER_LOCAL_DIR": str(storage_dir)},
+                    {
+                        "HOME": str(root),
+                        "USERPROFILE": str(root),
+                        "APPDATA": str(root / ".config"),
+                        "HOMEDRIVE": "",
+                        "HOMEPATH": "",
+                        "STORAGE_MESSENGER_LOCAL_DIR": str(storage_dir),
+                    },
                     clear=False,
                 ), patch(
                     "sys.argv",
@@ -3626,7 +3659,14 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
                         out = io.StringIO()
                         with patch.dict(
                             os.environ,
-                            {"HOME": str(ws), "GH_TOKEN": "test_tok"},
+                            {
+                                "HOME": str(ws),
+                                "USERPROFILE": str(ws),
+                                "APPDATA": str(ws / ".config"),
+                                "HOMEDRIVE": "",
+                                "HOMEPATH": "",
+                                "GH_TOKEN": "test_tok",
+                            },
                             clear=False,
                         ), patch(
                             "sys.argv",

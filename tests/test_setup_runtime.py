@@ -18,6 +18,10 @@ def isolated_home():
     with tempfile.TemporaryDirectory() as tmp_home:
         clean_env = os.environ.copy()
         clean_env["HOME"] = tmp_home
+        clean_env["USERPROFILE"] = tmp_home
+        clean_env["APPDATA"] = str(Path(tmp_home) / ".config")
+        clean_env.pop("HOMEDRIVE", None)
+        clean_env.pop("HOMEPATH", None)
         clean_env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
         clean_env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         clean_env.pop("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", None)
@@ -1284,6 +1288,10 @@ class TestSetupRuntimeCheckAndFlatDiscovery(unittest.TestCase):
 class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
     def _make_exec_script(self, directory: Path, name: str) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            exe = directory / f"{name}.cmd"
+            exe.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+            return exe
         exe = directory / name
         exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         exe.chmod(0o755)
