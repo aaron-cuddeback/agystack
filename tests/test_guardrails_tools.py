@@ -807,3 +807,401 @@ def test_kms_sign_ci_round_trip_and_tamper_detection(tmp_path: Path, monkeypatch
     tampered = kms_verify.verify_files(att_file, sig_file, pub_file, force_base64=True)
     assert tampered.ok is False
 
+
+def test_windows_portability_ast_flags_unguarded_fcntl_with_msvcrt_and_allows_guarded_imports() -> None:
+    bad_snippets = [
+        "import fcntl\nimport msvcrt\n",
+        "from fcntl import flock\nimport msvcrt\n",
+        "def lock_now() -> None:\n    import fcntl\n    import msvcrt\n",
+        "import os\nif os.name == 'nt':\n    import msvcrt\nimport fcntl\n",
+    ]
+    for code in bad_snippets:
+        violations = windows_portability_ast.scan_source(code, filename="bad_fcntl.py")
+        assert any(v.rule == "unguarded_posix_only" and "fcntl" in v.symbol for v in violations), (
+            f"Expected unguarded_posix_only for:\n{code}\nGot: {violations}"
+        )
+
+    good_snippets = [
+        "import sys\nif sys.platform != 'win32':\n    import fcntl\n",
+        "import os\nif os.name != 'nt':\n    import fcntl\n",
+        "try:\n    import fcntl\nexcept ImportError:\n    fcntl = None\n",
+        "try:\n    import fcntl\nexcept ModuleNotFoundError:\n    import msvcrt\n",
+        "try:\n    from fcntl import flock\nexcept ImportError:\n    flock = None\n",
+    ]
+    for code in good_snippets:
+        violations = windows_portability_ast.scan_source(code, filename="good_fcntl.py")
+        assert violations == [], f"Unexpected violations for:\n{code}\nGot: {violations}"
+
+
+def test_policy_exceptions_malformed_base_repair_and_allow_initial_ledger(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-repair"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.test"], check=True, capture_output=True)
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init without ledger"], check=True, capture_output=True)
+    no_ledger_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    now = datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc)
+    ledger_path = repo / "policy" / "exceptions.json"
+    ledger_path.parent.mkdir(parents=True)
+
+    valid_waiver = {
+        "id": "EXC-INIT-1",
+        "scope": "scripts/package-plugin.sh",
+        "check": "package-plugin-agy-cli",
+        "reason": "Initial waiver on new ledger.",
+        "owner_notified": True,
+        "created_at": "2026-12-01T00:00:00Z",
+        "expires_at": "2026-12-14T00:00:00Z",
+        "rectification_plan": "Remove once installed.",
+        "status": "open",
+    }
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [valid_waiver]}, indent=2),
+        encoding="utf-8",
+    )
+
+    eval_no_flag = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, base_ref=no_ledger_sha, repo_root=repo, approved=False
+    )
+    assert not eval_no_flag.ok
+    assert any("--approved" in v for v in eval_no_flag.violations)
+
+    eval_initial = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=no_ledger_sha,
+        repo_root=repo,
+        approved=False,
+        allow_initial_ledger=True,
+    )
+    assert eval_initial.ok, eval_initial.violations
+    assert eval_initial.diff is not None
+    assert [e.id for e in eval_initial.diff.added_open] == ["EXC-INIT-1"]
+    assert any("NEW OPEN WAIVER" in n for n in eval_initial.operator_notices)
+
+    assert (
+        policy_exceptions.main(
+            [
+                "--file",
+                str(ledger_path),
+                "--repo-root",
+                str(repo),
+                "--base-ref",
+                no_ledger_sha,
+                "--allow-initial-ledger",
+                "--now",
+                "2026-12-10T00:00:00Z",
+            ]
+        )
+        == 0
+    )
+
+    bad_duration_waiver = dict(valid_waiver, expires_at="2026-12-20T00:00:00Z")
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [bad_duration_waiver]}, indent=2),
+        encoding="utf-8",
+    )
+    eval_bad_initial = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=no_ledger_sha,
+        repo_root=repo,
+        approved=False,
+        allow_initial_ledger=True,
+    )
+    assert not eval_bad_initial.ok
+    assert any("14-day" in v for v in eval_bad_initial.violations)
+
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [valid_waiver]}, indent=2),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "policy/exceptions.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "commit initial ledger"], check=True, capture_output=True)
+    existing_base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    second_waiver = dict(valid_waiver, id="EXC-SECOND-2")
+    ledger_path.write_text(
+        json.dumps(
+            {"schema_version": 1, "max_concurrent_open": 2, "exceptions": [valid_waiver, second_waiver]},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    eval_existing_unapproved = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=existing_base_sha,
+        repo_root=repo,
+        approved=False,
+        allow_initial_ledger=True,
+    )
+    assert not eval_existing_unapproved.ok
+    assert any("--approved" in v for v in eval_existing_unapproved.violations)
+
+    ledger_path.write_text(
+        json.dumps({"schema_version": 99, "exceptions": "corrupt"}, indent=2),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "policy/exceptions.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "malformed base ledger"], check=True, capture_output=True)
+    malformed_base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": []}, indent=2),
+        encoding="utf-8",
+    )
+    eval_repair = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=malformed_base_sha,
+        repo_root=repo,
+        approved=False,
+        allow_initial_ledger=True,
+    )
+    assert eval_repair.ok, eval_repair.violations
+    assert any(n.startswith(f"[BASE LEDGER CORRUPT] base({malformed_base_sha}):") for n in eval_repair.operator_notices)
+
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [valid_waiver]}, indent=2),
+        encoding="utf-8",
+    )
+    eval_repair_with_open = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=malformed_base_sha,
+        repo_root=repo,
+        approved=False,
+        allow_initial_ledger=True,
+    )
+    assert not eval_repair_with_open.ok
+    assert any("--approved" in v for v in eval_repair_with_open.violations)
+
+
+def test_kms_sign_ci_fail_closed_proof_path_and_skipped_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
+
+    from tools.guardrails import kms_sign_ci
+
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    pub_file = tmp_path / "test-pub.pem"
+    pub_file.write_bytes(pub_pem)
+
+    default_payload = json.loads(
+        kms_sign_ci.build_attestation_payload(
+            repo="example/repo",
+            head_sha="a" * 40,
+            run_id="100",
+            key_version="projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+        ).decode("utf-8")
+    )
+    assert default_payload["skipped_checks"] == []
+
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://oidc.example.test/tok")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "oidc-bearer-req")
+
+    def fake_http_json(url, *, method="GET", headers=None, json_body=None, form_body=None, timeout=20.0):
+        if url.startswith("https://oidc.example.test/tok"):
+            return {"value": "jwt-oidc-123"}
+        if url == "https://sts.googleapis.com/v1/token":
+            return {"access_token": "sts-fed-tok"}
+        if ":generateAccessToken" in url:
+            return {"accessToken": "sa-kms-tok"}
+        if ":asymmetricSign" in url:
+            digest_raw = base64.b64decode(json_body["digest"]["sha256"])
+            sig_der = priv.sign(digest_raw, ec.ECDSA(Prehashed(hashes.SHA256())))
+            return {"signature": base64.b64encode(sig_der).decode("ascii")}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr(kms_sign_ci, "_http_json", fake_http_json)
+
+    missing_proof = tmp_path / "missing-proof.json"
+    with pytest.raises(ValueError, match="Proof path"):
+        kms_sign_ci.sign_ci_attestation(
+            out_dir=tmp_path / "out-missing",
+            repo="example/repo",
+            head_sha="a" * 40,
+            run_id="101",
+            wif_provider="projects/123/locations/global/workloadIdentityPools/p/providers/g",
+            service_account="signer@example.test",
+            key_version="projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+            proof_path=missing_proof,
+            pubkey_path=pub_file,
+        )
+
+    real_proof = tmp_path / "real-proof.json"
+    real_proof.write_text('{"status":"PASS"}\n', encoding="utf-8")
+    link_proof = tmp_path / "link-proof.json"
+    can_symlink = True
+    try:
+        link_proof.symlink_to(real_proof)
+    except OSError:
+        can_symlink = False
+    if can_symlink:
+        with pytest.raises(ValueError, match="Proof path"):
+            kms_sign_ci.sign_ci_attestation(
+                out_dir=tmp_path / "out-link",
+                repo="example/repo",
+                head_sha="a" * 40,
+                run_id="102",
+                wif_provider="projects/123/locations/global/workloadIdentityPools/p/providers/g",
+                service_account="signer@example.test",
+                key_version="projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+                proof_path=link_proof,
+                pubkey_path=pub_file,
+            )
+
+    cli_out = tmp_path / "out-cli"
+    rc = kms_sign_ci.main(
+        [
+            "--out-dir",
+            str(cli_out),
+            "--repo",
+            "example/repo",
+            "--head-sha",
+            "b" * 40,
+            "--run-id",
+            "103",
+            "--proof-path",
+            str(real_proof),
+            "--skipped-checks",
+            " formal_sync , windows_portability ",
+            "--skipped-checks",
+            "windows_portability",
+            "--wif-provider",
+            "projects/123/locations/global/workloadIdentityPools/p/providers/g",
+            "--service-account",
+            "signer@example.test",
+            "--key-version",
+            "projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+            "--public-key",
+            str(pub_file),
+        ]
+    )
+    assert rc == 0
+    att_doc = json.loads((cli_out / "guardrails-attestation.json").read_text(encoding="utf-8"))
+    assert att_doc["skipped_checks"] == ["formal_sync", "windows_portability"]
+    assert att_doc["proof_digest_sha256"] != ""
+
+
+def test_win_compat_current_umask_and_windows_lockfileex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools.guardrails.formal_runner import check_statecharts
+
+    if os.name != "nt":
+        real_umask = os.umask(0o022)
+        os.umask(real_umask)
+        assert win_compat._current_umask() == real_umask
+        assert check_statecharts._current_umask() == real_umask
+
+        monkeypatch.setattr(win_compat.sys, "platform", "darwin")
+        monkeypatch.setattr(win_compat, "_CACHED_UMASK", None)
+        assert win_compat._current_umask() == real_umask
+        assert win_compat._CACHED_UMASK == real_umask
+        monkeypatch.undo()
+
+    lock_target = tmp_path / "real_lock.txt"
+    lock_target.write_text("0123456789", encoding="utf-8")
+    with lock_target.open("r+b") as h1, lock_target.open("r+b") as h2:
+        h1.seek(4)
+        with win_compat.shared_file_lock(h1, exclusive=False, blocking=True):
+            assert h1.tell() == 4
+            with win_compat.shared_file_lock(h2, exclusive=False, blocking=True):
+                assert h2.tell() == 0
+            with pytest.raises(OSError):
+                with win_compat.shared_file_lock(h2, exclusive=True, blocking=False):
+                    pass
+        assert h1.tell() == 4
+
+    import ctypes
+    import types
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+    fail_lock = {"value": False}
+
+    class FakeKernel32:
+        def __init__(self) -> None:
+            def _lock_file_ex(handle, flags, reserved, low, high, overlapped_ref):
+                ov = overlapped_ref._obj
+                calls.append(
+                    (
+                        "LockFileEx",
+                        (handle.value, flags, reserved, low, high, ov.Offset, ov.OffsetHigh),
+                    )
+                )
+                return 0 if fail_lock["value"] else 1
+
+            def _unlock_file_ex(handle, reserved, low, high, overlapped_ref):
+                ov = overlapped_ref._obj
+                calls.append(
+                    (
+                        "UnlockFileEx",
+                        (handle.value, reserved, low, high, ov.Offset, ov.OffsetHigh),
+                    )
+                )
+                return 1
+
+            self.LockFileEx = _lock_file_ex
+            self.UnlockFileEx = _unlock_file_ex
+
+    fake_msvcrt = types.ModuleType("msvcrt")
+    fake_msvcrt.get_osfhandle = lambda fd: 4321 + fd  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(win_compat.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: FakeKernel32(), raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 33, raising=False)
+    monkeypatch.setattr(
+        ctypes,
+        "WinError",
+        lambda code=0: PermissionError(13, f"lock error {code}"),
+        raising=False,
+    )
+
+    win_file = tmp_path / "win_lock.txt"
+    win_file.write_text("abcdef", encoding="utf-8")
+    with win_file.open("r+b") as handle:
+        handle.seek(3)
+        expected_handle = 4321 + handle.fileno()
+
+        for exclusive, blocking, expected_flags in (
+            (False, True, 0),
+            (False, False, 1),
+            (True, True, 2),
+            (True, False, 3),
+        ):
+            calls.clear()
+            with win_compat.shared_file_lock(handle, exclusive=exclusive, blocking=blocking):
+                assert handle.tell() == 3
+            assert handle.tell() == 3
+            assert calls == [
+                ("LockFileEx", (expected_handle, expected_flags, 0, 1, 0, 0, 0)),
+                ("UnlockFileEx", (expected_handle, 0, 1, 0, 0, 0)),
+            ]
+
+        calls.clear()
+        fail_lock["value"] = True
+        with pytest.raises(PermissionError, match="lock error 33"):
+            with win_compat.shared_file_lock(handle, exclusive=True, blocking=False):
+                pass
+        assert calls == [("LockFileEx", (expected_handle, 3, 0, 1, 0, 0, 0))]
+
+

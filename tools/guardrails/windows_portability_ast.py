@@ -643,6 +643,20 @@ def _catches_permission_error(handler: ast.ExceptHandler) -> bool:
     return False
 
 
+def _catches_import_error(handler: ast.ExceptHandler) -> bool:
+    exc_type = handler.type
+    if exc_type is None:
+        return False
+    if isinstance(exc_type, ast.Name):
+        return exc_type.id in {"ImportError", "ModuleNotFoundError"}
+    if isinstance(exc_type, ast.Tuple):
+        return any(
+            isinstance(elt, ast.Name) and elt.id in {"ImportError", "ModuleNotFoundError"}
+            for elt in exc_type.elts
+        )
+    return False
+
+
 def _classify_replace_call(call: ast.Call, aliases: _ImportAliases, path_vars: set[str]) -> str | None:
     func = call.func
     if isinstance(func, ast.Name) and func.id in aliases.os_replaces:
@@ -1046,6 +1060,7 @@ def _scan_scope(
         in_loop: bool,
         in_perm_try: bool,
         posix_guarded: bool,
+        in_import_try: bool = False,
         trailing_junction_targets: frozenset[str] = frozenset(),
     ) -> None:
         cur_posix = posix_guarded
@@ -1065,6 +1080,7 @@ def _scan_scope(
                 in_loop=in_loop,
                 in_perm_try=in_perm_try,
                 posix_guarded=cur_posix,
+                in_import_try=in_import_try,
                 paired_junction_targets=paired_junc,
             )
             if isinstance(stmt, ast.If) and _is_win32_check_expr(stmt.test, aliases) == "nt":
@@ -1077,6 +1093,7 @@ def _scan_scope(
         in_loop: bool,
         in_perm_try: bool,
         posix_guarded: bool,
+        in_import_try: bool = False,
         paired_junction_targets: frozenset[str] = frozenset(),
     ) -> None:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1131,11 +1148,9 @@ def _scan_scope(
             )
             return
 
-        if isinstance(stmt, ast.Import) and not posix_guarded:
+        if isinstance(stmt, ast.Import) and not posix_guarded and not in_import_try:
             for alias in stmt.names:
                 if alias.name in _POSIX_ONLY_MODULES:
-                    if alias.name == "fcntl" and has_msvcrt:
-                        continue
                     violations.append(
                         PortabilityViolation(
                             rule="unguarded_posix_only",
@@ -1150,20 +1165,25 @@ def _scan_scope(
                     )
             return
 
-        if isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module in _POSIX_ONLY_MODULES and not posix_guarded:
-            if not (stmt.module == "fcntl" and has_msvcrt):
-                violations.append(
-                    PortabilityViolation(
-                        rule="unguarded_posix_only",
-                        file=rel_path,
-                        line=stmt.lineno,
-                        symbol=stmt.module,
-                        message=(
-                            f"Guard POSIX-only import from {stmt.module} under os.name != 'nt' "
-                            "(or use win_compat.current_uid_or_none / win_compat.shared_file_lock)"
-                        ),
-                    )
+        if (
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.level == 0
+            and stmt.module in _POSIX_ONLY_MODULES
+            and not posix_guarded
+            and not in_import_try
+        ):
+            violations.append(
+                PortabilityViolation(
+                    rule="unguarded_posix_only",
+                    file=rel_path,
+                    line=stmt.lineno,
+                    symbol=stmt.module,
+                    message=(
+                        f"Guard POSIX-only import from {stmt.module} under os.name != 'nt' "
+                        "(or use win_compat.current_uid_or_none / win_compat.shared_file_lock)"
+                    ),
                 )
+            )
             return
 
         if isinstance(stmt, ast.If):
@@ -1177,8 +1197,20 @@ def _scan_scope(
             guard_kind = _is_win32_check_expr(stmt.test, aliases)
             body_posix = posix_guarded or guard_kind == "posix"
             else_posix = posix_guarded or guard_kind == "nt"
-            visit_block(stmt.body, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=body_posix)
-            visit_block(stmt.orelse, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=else_posix)
+            visit_block(
+                stmt.body,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=body_posix,
+                in_import_try=in_import_try,
+            )
+            visit_block(
+                stmt.orelse,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=else_posix,
+                in_import_try=in_import_try,
+            )
             return
 
         if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
@@ -1188,8 +1220,20 @@ def _scan_scope(
             else:
                 visit_expr(stmt.test, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
             body_in_loop = in_loop or _is_valid_retry_loop(stmt)
-            visit_block(stmt.body, in_loop=body_in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
-            visit_block(stmt.orelse, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
+            visit_block(
+                stmt.body,
+                in_loop=body_in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                in_import_try=in_import_try,
+            )
+            visit_block(
+                stmt.orelse,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                in_import_try=in_import_try,
+            )
             return
 
         if isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -1197,25 +1241,51 @@ def _scan_scope(
                 visit_expr(item.context_expr, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
                 if item.optional_vars is not None:
                     visit_expr(item.optional_vars, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
-            visit_block(stmt.body, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
+            visit_block(
+                stmt.body,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                in_import_try=in_import_try,
+            )
             return
 
         if isinstance(stmt, (ast.Try, ast.TryStar)):
             catches_perm = any(_catches_permission_error(h) for h in stmt.handlers)
+            catches_import = any(_catches_import_error(h) for h in stmt.handlers)
             body_in_perm = in_perm_try or (in_loop and catches_perm)
             visit_block(
                 stmt.body,
                 in_loop=in_loop,
                 in_perm_try=body_in_perm,
                 posix_guarded=posix_guarded,
+                in_import_try=in_import_try or catches_import,
                 trailing_junction_targets=paired_junction_targets,
             )
             for handler in stmt.handlers:
                 if handler.type is not None:
                     visit_expr(handler.type, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
-                visit_block(handler.body, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
-            visit_block(stmt.orelse, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
-            visit_block(stmt.finalbody, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
+                visit_block(
+                    handler.body,
+                    in_loop=in_loop,
+                    in_perm_try=in_perm_try,
+                    posix_guarded=posix_guarded,
+                    in_import_try=in_import_try,
+                )
+            visit_block(
+                stmt.orelse,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                in_import_try=in_import_try,
+            )
+            visit_block(
+                stmt.finalbody,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                in_import_try=in_import_try,
+            )
             return
 
         if isinstance(stmt, ast.Match):
@@ -1223,7 +1293,13 @@ def _scan_scope(
             for case in stmt.cases:
                 if case.guard is not None:
                     visit_expr(case.guard, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
-                visit_block(case.body, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
+                visit_block(
+                    case.body,
+                    in_loop=in_loop,
+                    in_perm_try=in_perm_try,
+                    posix_guarded=posix_guarded,
+                    in_import_try=in_import_try,
+                )
             return
 
         for child in ast.iter_child_nodes(stmt):

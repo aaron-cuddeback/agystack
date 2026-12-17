@@ -1476,6 +1476,82 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
         branch_idx = clone_cmd.index("--branch")
         self.assertEqual(clone_cmd[branch_idx + 1], "feature/custom-base")
 
+    def test_clone_from_source_bundle_requires_exact_ref_match(self):
+        src_wip = self.temp_dir / "src_wip"
+        src_wip.mkdir()
+        subprocess.run(["git", "init", "-b", "main-wip", str(src_wip)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src_wip), "config", "user.name", "Test User"], check=True)
+        subprocess.run(["git", "-C", str(src_wip), "config", "user.email", "test@example.test"], check=True)
+        (src_wip / "app.py").write_text("print('wip')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_wip), "add", "app.py"], check=True)
+        subprocess.run(["git", "-C", str(src_wip), "commit", "-m", "wip init"], check=True, capture_output=True)
+
+        wip_bundle = self.temp_dir / "wip.bundle"
+        subprocess.run(
+            ["git", "-C", str(src_wip), "bundle", "create", str(wip_bundle), "HEAD", "main-wip"],
+            check=True,
+            capture_output=True,
+        )
+        wip_bytes = wip_bundle.read_bytes()
+
+        dest_wip = self.temp_dir / "dest_wip"
+        with patch("cloud_worker._download_gcs_bytes", return_value=wip_bytes), patch(
+            "cloud_worker.run_command", wraps=cloud_worker.run_command
+        ) as spy_run:
+            cloud_worker.clone_from_source_bundle(
+                source_bundle_uri="gs://test-bucket/wip.bundle",
+                branch_name="worker-wip",
+                repo_dir=dest_wip,
+                base_branch="main",
+            )
+
+        clone_cmds = [
+            call.args[0]
+            for call in spy_run.call_args_list
+            if len(call.args[0]) > 1 and call.args[0][0] == "git" and call.args[0][1] == "clone"
+        ]
+        self.assertEqual(len(clone_cmds), 1)
+        self.assertNotIn("--branch", clone_cmds[0])
+        self.assertTrue((dest_wip / "app.py").is_file())
+
+        src_main = self.temp_dir / "src_main"
+        src_main.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(src_main)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src_main), "config", "user.name", "Test User"], check=True)
+        subprocess.run(["git", "-C", str(src_main), "config", "user.email", "test@example.test"], check=True)
+        (src_main / "main.py").write_text("print('main')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_main), "add", "main.py"], check=True)
+        subprocess.run(["git", "-C", str(src_main), "commit", "-m", "main init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src_main), "checkout", "-b", "main-wip"], check=True, capture_output=True)
+        (src_main / "wip.py").write_text("print('wip')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_main), "add", "wip.py"], check=True)
+        subprocess.run(["git", "-C", str(src_main), "commit", "-m", "wip branch"], check=True, capture_output=True)
+
+        exact_bundle = self.temp_dir / "exact.bundle"
+        subprocess.run(
+            ["git", "-C", str(src_main), "bundle", "create", str(exact_bundle), "HEAD", "main", "main-wip"],
+            check=True,
+            capture_output=True,
+        )
+        dest_main = self.temp_dir / "dest_main"
+        with patch("cloud_worker._download_gcs_bytes", return_value=exact_bundle.read_bytes()), patch(
+            "cloud_worker.run_command", wraps=cloud_worker.run_command
+        ) as spy_run_exact:
+            cloud_worker.clone_from_source_bundle(
+                source_bundle_uri="gs://test-bucket/exact.bundle",
+                branch_name="worker-main",
+                repo_dir=dest_main,
+                base_branch="main",
+            )
+        exact_clone_cmds = [
+            call.args[0]
+            for call in spy_run_exact.call_args_list
+            if len(call.args[0]) > 1 and call.args[0][0] == "git" and call.args[0][1] == "clone"
+        ]
+        self.assertEqual(len(exact_clone_cmds), 1)
+        self.assertIn("--branch", exact_clone_cmds[0])
+        self.assertEqual(exact_clone_cmds[0][exact_clone_cmds[0].index("--branch") + 1], "main")
+
     @patch("urllib.request.urlopen")
     @patch("subprocess.run")
     def test_run_preflight_with_base_branch_probe_and_missing_rejection(self, mock_subproc, mock_urlopen):

@@ -149,9 +149,11 @@ def build_attestation_payload(
     key_version: str,
     workflow_ref: str = "",
     proof_digest_sha256: str = "",
+    skipped_checks: Sequence[str] = (),
     timestamp_utc: str | None = None,
 ) -> bytes:
     ts = timestamp_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    normalized_skipped = sorted({c.strip() for c in skipped_checks if c.strip()})
     doc = {
         "schema": "agystack.guardrails.kms_attestation.v1",
         "repo": repo,
@@ -159,6 +161,7 @@ def build_attestation_payload(
         "run_id": run_id,
         "workflow_ref": workflow_ref,
         "proof_digest_sha256": proof_digest_sha256,
+        "skipped_checks": normalized_skipped,
         "key_version": key_version,
         "timestamp_utc": ts,
     }
@@ -176,6 +179,7 @@ def sign_ci_attestation(
     key_version: str,
     workflow_ref: str = "",
     proof_path: Path | None = None,
+    skipped_checks: Sequence[str] = (),
     pubkey_path: Path = DEFAULT_PUBKEY_PATH,
 ) -> dict[str, Any]:
     if not wif_provider or not service_account or not key_version:
@@ -184,7 +188,11 @@ def sign_ci_attestation(
         raise ValueError(f"Output directory must not be a symlink or junction: {out_dir}")
 
     proof_sha = ""
-    if proof_path is not None and proof_path.is_file() and not is_link_or_junction(proof_path):
+    if proof_path is not None:
+        if is_link_or_junction(proof_path) or not proof_path.is_file():
+            raise ValueError(
+                f"Proof path must be an existing regular non-symlink file: {proof_path}"
+            )
         proof_sha = hashlib.sha256(proof_path.read_bytes()).hexdigest()
 
     att_bytes = build_attestation_payload(
@@ -193,6 +201,7 @@ def sign_ci_attestation(
         run_id=run_id,
         workflow_ref=workflow_ref,
         proof_digest_sha256=proof_sha,
+        skipped_checks=skipped_checks,
         key_version=key_version,
     )
     audience = f"https://iam.googleapis.com/{wif_provider.lstrip('/')}"
@@ -241,6 +250,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", "local"))
     p.add_argument("--workflow-ref", default=os.environ.get("GITHUB_WORKFLOW_REF", ""))
     p.add_argument("--proof-path", type=Path, default=None)
+    p.add_argument(
+        "--skipped-checks",
+        action="append",
+        default=[],
+        help="Check names intentionally skipped by workflow config (repeatable or comma-separated).",
+    )
     p.add_argument("--wif-provider", default=os.environ.get("GUARDRAILS_WIF_PROVIDER", ""))
     p.add_argument("--service-account", default=os.environ.get("GUARDRAILS_SERVICE_ACCOUNT", ""))
     p.add_argument("--key-version", default=os.environ.get("GUARDRAILS_KMS_KEY_VERSION", ""))
@@ -255,6 +270,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "kms_sign_ci error: --repo, --head-sha, --wif-provider, --service-account, and --key-version are required\n"
         )
         return 2
+    parsed_skipped: list[str] = []
+    for raw_entry in args.skipped_checks:
+        parsed_skipped.extend(part.strip() for part in raw_entry.split(",") if part.strip())
     res = sign_ci_attestation(
         out_dir=args.out_dir,
         repo=args.repo,
@@ -262,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_id=args.run_id,
         workflow_ref=args.workflow_ref,
         proof_path=args.proof_path,
+        skipped_checks=parsed_skipped,
         wif_provider=args.wif_provider,
         service_account=args.service_account,
         key_version=args.key_version,

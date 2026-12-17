@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -378,6 +379,27 @@ def _replace_atomic(src: str | Path, dst: Path) -> None:
             time.sleep(0.005 * (attempt + 1))
 
 
+_UMASK_LOCK = threading.Lock()
+_CACHED_UMASK: int | None = None
+
+
+def _current_umask() -> int:
+    global _CACHED_UMASK
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+        except (OSError, ValueError):
+            pass
+    with _UMASK_LOCK:
+        if _CACHED_UMASK is None:
+            umask = os.umask(0o022)
+            os.umask(umask)
+            _CACHED_UMASK = umask
+        return _CACHED_UMASK
+
+
 def _atomic_write_text(target: Path, text: str) -> None:
     payload = _normalize_lf(text).encode("utf-8")
     tmp_path: Path | None = None
@@ -394,8 +416,7 @@ def _atomic_write_text(target: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         if os.name != "nt":
-            umask = os.umask(0o022)
-            os.umask(umask)
+            umask = _current_umask()
             os.chmod(tmp_path, 0o666 & ~umask)
         _replace_atomic(tmp_path, target)
         tmp_path = None

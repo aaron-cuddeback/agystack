@@ -368,6 +368,7 @@ def evaluate_ledger(
     base_ref: str | None = None,
     repo_root: Path | None = None,
     approved: bool = False,
+    allow_initial_ledger: bool = False,
     verify_id: str | None = None,
     expected_check: str | None = None,
     expected_scope: str | None = None,
@@ -408,6 +409,7 @@ def evaluate_ledger(
             except ValueError as exc:
                 violations.append(str(exc))
             else:
+                is_initial_ledger = base_raw is None
                 if base_raw is None:
                     base_items: tuple[PolicyException, ...] = ()
                 else:
@@ -417,7 +419,10 @@ def evaluate_ledger(
                         enforce_expiry=False,
                     )
                     if base_errs:
-                        violations.extend(f"base({base_ref}): {err}" for err in base_errs)
+                        notices.extend(
+                            f"[BASE LEDGER CORRUPT] base({base_ref}): {err}" for err in base_errs
+                        )
+                        base_items = ()
                 diff_result = diff_exceptions(base_items, items)
                 if diff_result.requires_human_approval:
                     for item in diff_result.added_open:
@@ -434,7 +439,7 @@ def evaluate_ledger(
                         )
                     for item in diff_result.broadened:
                         notices.append(format_operator_notice(item, kind="BROADENED WAIVER"))
-                    if not approved:
+                    if not approved and not (allow_initial_ledger and is_initial_ledger):
                         changed_ids = sorted(
                             {
                                 *(e.id for e in diff_result.added_open),
@@ -527,6 +532,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Acknowledge human approval for new/extended waivers detected by --base-ref.",
     )
     parser.add_argument(
+        "--allow-initial-ledger",
+        action="store_true",
+        help="Allow new open waivers without --approved when the ledger did not exist on --base-ref.",
+    )
+    parser.add_argument(
         "--verify-id",
         default=None,
         help="Verify that an active unexpired open waiver with this ID exists.",
@@ -563,6 +573,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_ref=args.base_ref,
         repo_root=args.repo_root,
         approved=bool(args.approved),
+        allow_initial_ledger=bool(args.allow_initial_ledger),
         verify_id=args.verify_id,
         expected_check=args.expected_check,
         expected_scope=args.expected_scope,

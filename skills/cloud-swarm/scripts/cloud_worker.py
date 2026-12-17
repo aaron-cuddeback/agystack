@@ -627,7 +627,14 @@ def clone_from_source_bundle(
         if base_branch:
             heads_res = run_command(["git", "bundle", "list-heads", str(bundle_path)], check=False)
             target_ref = f"refs/heads/{base_branch}"
-            if heads_res.returncode == 0 and target_ref in (heads_res.stdout or ""):
+            has_target_ref = False
+            if heads_res.returncode == 0:
+                for line in (heads_res.stdout or "").splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and parts[1] == target_ref:
+                        has_target_ref = True
+                        break
+            if has_target_ref:
                 clone_cmd.extend(["--branch", base_branch])
         clone_cmd.extend([str(bundle_path), str(repo_path)])
         run_command(clone_cmd, check=True)

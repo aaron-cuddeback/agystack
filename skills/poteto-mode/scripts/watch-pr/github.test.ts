@@ -3357,6 +3357,217 @@ describe("interrogate hardening fixes", () => {
     expect(reader.anyUnobservableExternalChecks()).toBe(false);
   });
 
+  it("clears unobservable external checks when gh pr checks recovers after a transient 403", async () => {
+    let fastPathRecovered = false;
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "pr" && argv[2] === "checks",
+        reply: () =>
+          fastPathRecovered
+            ? {
+                stdout: [
+                  {
+                    name: "unit-tests",
+                    state: "SUCCESS",
+                    bucket: "pass",
+                    description: "",
+                    link: "https://github.com/owner/repo/actions/runs/900/job/1",
+                    workflow: "CI",
+                  },
+                ],
+              }
+            : { code: 1, stderr: "Resource not accessible by integration" },
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCheckRollup"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-fast-recover" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-fast-recover/check-runs?per_page=100&page=1",
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-fast-recover&per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            workflow_runs: [
+              {
+                id: 900,
+                workflow_id: 12,
+                name: "CI",
+                run_number: 1,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/900",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs/900/jobs?per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            jobs: [
+              {
+                id: 1,
+                name: "unit-tests",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/900/job/1",
+                workflow_name: "CI",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-fast-recover/status?per_page=100",
+        reply: () => ({ stdout: { state: "success", statuses: [] } }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    await resolveChecks(reader, context);
+    expect(reader.hasUnobservableExternalChecks(context.number)).toBe(true);
+    expect(reader.anyUnobservableExternalChecks()).toBe(true);
+
+    fastPathRecovered = true;
+    const recovered = await resolveChecks(reader, context);
+    expect(recovered.source).toBe("gh-pr-checks");
+    expect(reader.hasUnobservableExternalChecks(context.number)).toBe(false);
+    expect(reader.anyUnobservableExternalChecks()).toBe(false);
+  });
+
+  it("clears unobservable external checks when GraphQL statusCheckRollup recovers after a transient 403", async () => {
+    let graphqlRecovered = false;
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "pr" && argv[2] === "checks",
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCheckRollup"),
+        reply: () =>
+          graphqlRecovered
+            ? {
+                stdout: {
+                  data: {
+                    repository: {
+                      pullRequest: {
+                        commits: {
+                          nodes: [
+                            {
+                              commit: {
+                                statusCheckRollup: {
+                                  contexts: {
+                                    pageInfo: { hasNextPage: false, endCursor: null },
+                                    nodes: [
+                                      {
+                                        __typename: "CheckRun",
+                                        name: "unit-tests",
+                                        status: "COMPLETED",
+                                        conclusion: "SUCCESS",
+                                        detailsUrl:
+                                          "https://github.com/owner/repo/actions/runs/901/job/1",
+                                      },
+                                    ],
+                                  },
+                                },
+                              },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  },
+                },
+              }
+            : { code: 1, stderr: "FORBIDDEN" },
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-gql-recover" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-gql-recover/check-runs?per_page=100&page=1",
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-gql-recover&per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            workflow_runs: [
+              {
+                id: 901,
+                workflow_id: 12,
+                name: "CI",
+                run_number: 1,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/901",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs/901/jobs?per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            jobs: [
+              {
+                id: 1,
+                name: "unit-tests",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/901/job/1",
+                workflow_name: "CI",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-gql-recover/status?per_page=100",
+        reply: () => ({ stdout: { state: "success", statuses: [] } }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    await resolveChecks(reader, context);
+    expect(reader.hasUnobservableExternalChecks(context.number)).toBe(true);
+    expect(reader.anyUnobservableExternalChecks()).toBe(true);
+
+    graphqlRecovered = true;
+    const recovered = await resolveChecks(reader, context);
+    expect(recovered.source).toBe("graphql-rollup");
+    expect(reader.hasUnobservableExternalChecks(context.number)).toBe(false);
+    expect(reader.anyUnobservableExternalChecks()).toBe(false);
+  });
+
   it("fails closed when check-runs is 403 and no Actions runs or statuses exist", async () => {
     const { runner } = createFakeRunner([
       {

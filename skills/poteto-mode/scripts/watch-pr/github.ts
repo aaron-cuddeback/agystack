@@ -1465,8 +1465,13 @@ export class GhGitHubReader implements T.GitHubReader {
     if ([0, 1, 8].includes(result.code) && result.stdout.trim()) {
       try {
         const value = parseJson(result.stdout, "gh pr checks");
-        if (Array.isArray(value))
-          return { kind: "checks", checks: value.map(parseFastCheck) };
+        if (Array.isArray(value)) {
+          const checks = value.map(parseFastCheck);
+          if (checks.length > 0) {
+            this.unobservableExternalCheckPrs.delete(context.number);
+          }
+          return { kind: "checks", checks };
+        }
       } catch (error) {
         if (!(error instanceof WatcherQueryError)) throw error;
       }
@@ -1508,6 +1513,7 @@ export class GhGitHubReader implements T.GitHubReader {
           page.endCursor,
           "contexts.pageInfo.endCursor"
         );
+        this.unobservableExternalCheckPrs.delete(context.number);
         return {
           checks,
           endCursor: page.hasNextPage && cursor ? cursor : null,

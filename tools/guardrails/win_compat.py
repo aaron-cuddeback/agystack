@@ -9,12 +9,32 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
 IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_UMASK_LOCK = threading.Lock()
+_CACHED_UMASK: int | None = None
+
+
+def _current_umask() -> int:
+    global _CACHED_UMASK
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+        except (OSError, ValueError):
+            pass
+    with _UMASK_LOCK:
+        if _CACHED_UMASK is None:
+            umask = os.umask(0o022)
+            os.umask(umask)
+            _CACHED_UMASK = umask
+        return _CACHED_UMASK
 
 
 def _is_windows() -> bool:
@@ -102,8 +122,7 @@ def atomic_write_bytes(target: str | os.PathLike[str], payload: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         if os.name != "nt":
-            umask = os.umask(0o022)
-            os.umask(umask)
+            umask = _current_umask()
             os.chmod(tmp_path, 0o666 & ~umask)
         atomic_replace(tmp_path, dst)
         tmp_path = None
@@ -187,21 +206,68 @@ def shared_file_lock(
 ) -> Iterator[None]:
     fd = file_obj.fileno()
     if os.name == "nt":
+        import ctypes
         import msvcrt
 
-        saved_pos = 0
-        with contextlib.suppress(OSError):
-            saved_pos = file_obj.tell()
-            file_obj.seek(0)
-        mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-        msvcrt.locking(fd, mode, 1)
+        class _OverlappedOffset(ctypes.Structure):
+            _fields_ = [
+                ("Offset", ctypes.c_uint32),
+                ("OffsetHigh", ctypes.c_uint32),
+            ]
+
+        class _OverlappedUnion(ctypes.Union):
+            _anonymous_ = ("_offset",)
+            _fields_ = [
+                ("_offset", _OverlappedOffset),
+                ("Pointer", ctypes.c_void_p),
+            ]
+
+        class _Overlapped(ctypes.Structure):
+            _anonymous_ = ("_u",)
+            _fields_ = [
+                ("Internal", ctypes.c_size_t),
+                ("InternalHigh", ctypes.c_size_t),
+                ("_u", _OverlappedUnion),
+                ("hEvent", ctypes.c_void_p),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        lock_file_ex = kernel32.LockFileEx
+        lock_file_ex.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_Overlapped),
+        ]
+        lock_file_ex.restype = ctypes.c_int
+
+        unlock_file_ex = kernel32.UnlockFileEx
+        unlock_file_ex.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_Overlapped),
+        ]
+        unlock_file_ex.restype = ctypes.c_int
+
+        lockfile_fail_immediately = 0x00000001
+        lockfile_exclusive_lock = 0x00000002
+        flags = lockfile_exclusive_lock if exclusive else 0
+        if not blocking:
+            flags |= lockfile_fail_immediately
+
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+        overlapped = _Overlapped()
+        if not lock_file_ex(handle, flags, 0, 1, 0, ctypes.byref(overlapped)):
+            raise ctypes.WinError(ctypes.get_last_error())
         try:
             yield
         finally:
             with contextlib.suppress(OSError):
-                file_obj.seek(0)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                file_obj.seek(saved_pos)
+                unlock_file_ex(handle, 0, 1, 0, ctypes.byref(overlapped))
         return
 
     import fcntl

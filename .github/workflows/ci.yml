@@ -322,9 +322,30 @@ jobs:
         run: uv sync --python 3.12 --frozen --extra test
 
       - name: Run Windows portability AST and policy checks
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
         run: |
+          set -euo pipefail
           uv run python -s tools/guardrails/windows_portability_ast.py --repo-root . --roots tools scripts skills .agents
-          uv run python -s tools/guardrails/policy_exceptions.py --file policy/exceptions.json
+          EXC_ARGS=(--file policy/exceptions.json --repo-root .)
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$PR_BASE_SHA" ]; then
+              echo "Missing pull_request base SHA for policy_exceptions check" >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            fi
+            EXC_ARGS+=(--base-ref "$PR_BASE_SHA" --allow-initial-ledger)
+            WAIVER_APPROVED="$(uv run python -s -c 'import json, os, sys; raw = json.loads(os.environ.get("PR_LABELS_JSON") or "[]"); sys.stdout.write("1" if isinstance(raw, list) and "waiver-approved" in raw else "0")')"
+            if [ "$WAIVER_APPROVED" = "1" ]; then
+              EXC_ARGS+=(--approved)
+            fi
+          fi
+          uv run python -s tools/guardrails/policy_exceptions.py "${EXC_ARGS[@]}"
 
       - name: Run Windows-compatible Python tests
         run: |
