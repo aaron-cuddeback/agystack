@@ -2071,10 +2071,46 @@ def test_client_crash_and_timeout_always_fall_back_to_cold(
 
 @NON_LINUX_SKIP
 @pytest.mark.skipif(CACHED_TLA_JAR is None, reason="tla2tools-1.7.4.jar not cached locally")
-def test_tlc_sh_falls_back_cold_on_client_traceback(tmp_path: Path) -> None:
+def test_tlc_sh_accepts_high_tlc_exit_codes_and_falls_back_on_crash(tmp_path: Path) -> None:
     assert CACHED_TLA_JAR is not None
-    fake_bin = tmp_path / "crash-bin"
+    fake_bin = tmp_path / "tlc-sh-bin"
     fake_bin.mkdir()
+    for code in (150, 255):
+        (fake_bin / "python3").write_text(
+            f'#!/bin/sh\necho "Error: Invariant SteerSeqUnique is violated."\nexit {code}\n',
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin / "python3", 0o755)
+        fake_java = fake_bin / "fail-java"
+        fake_java.write_text('#!/bin/sh\necho "unexpected cold fallback" >&2\nexit 99\n', encoding="utf-8")
+        os.chmod(fake_java, 0o755)
+
+        high_env = {k: v for k, v in os.environ.items() if k != "CI"}
+        high_env["PATH"] = f"{fake_bin}:{high_env.get('PATH', '')}"
+        high_env["JAVA"] = str(fake_java)
+        high_env["AGYSTACK_TLC_WORKER"] = "1"
+        high_env["AGYSTACK_TLC_WORKER_SOCKET"] = str(tmp_path / "unused.sock")
+        high_env["TLA2TOOLS_JAR"] = str(CACHED_TLA_JAR)
+
+        high_proc = subprocess.run(
+            [
+                "sh",
+                str(FORMAL_LIB / "tlc.sh"),
+                str(FORMAL_MAILBOX),
+                "MailboxProtocol",
+                "MailboxProtocol-mut-no-cas.cfg",
+                "breaks:SteerSeqUnique",
+            ],
+            cwd=str(REPO_ROOT),
+            env=high_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert high_proc.returncode == 0, high_proc.stdout + high_proc.stderr
+        assert "breaks SteerSeqUnique, as it must" in high_proc.stdout
+        assert "unexpected cold fallback" not in high_proc.stderr
+
     (fake_bin / "python3").write_text(
         '#!/bin/sh\necho "Traceback (most recent call last):" >&2\necho "RuntimeError: boom" >&2\nexit 1\n',
         encoding="utf-8",
