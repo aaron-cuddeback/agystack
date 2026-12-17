@@ -148,24 +148,31 @@ jobs:
               EXC_ARGS+=(--approved)
             fi
           fi
-          POLICY_EXC_SCRIPT="$GUARDRAILS_ROOT/tools/guardrails/policy_exceptions.py"
-          if [ -z "$GUARDRAILS_REF" ] && [ "$EVENT_NAME" = "pull_request" ]; then
-            BASE_POLICY_EXC="$PWD/_base_guardrails/tools/guardrails/policy_exceptions.py"
-            if [ -L "$PWD/_base_guardrails" ] || [ -L "$PWD/_base_guardrails/tools" ] || [ -L "$PWD/_base_guardrails/tools/guardrails" ] || [ -L "$BASE_POLICY_EXC" ]; then
-              echo "Refusing symlinked base guardrails path: $BASE_POLICY_EXC" >&2
-              exit 1
-            elif [ -f "$BASE_POLICY_EXC" ]; then
-              POLICY_EXC_SCRIPT="$BASE_POLICY_EXC"
-            elif [ -e "$BASE_POLICY_EXC" ]; then
-              echo "Base guardrails policy_exceptions.py is not a regular file: $BASE_POLICY_EXC" >&2
-              exit 1
+          pick_base_guardrail_script() {
+            local rel_path="$1"
+            local resolved="$GUARDRAILS_ROOT/$rel_path"
+            if [ -z "$GUARDRAILS_REF" ] && [ "$EVENT_NAME" = "pull_request" ]; then
+              local base_script="$PWD/_base_guardrails/$rel_path"
+              if [ -L "$PWD/_base_guardrails" ] || [ -L "$PWD/_base_guardrails/tools" ] || [ -L "$PWD/_base_guardrails/tools/guardrails" ] || [ -L "$(dirname "$base_script")" ] || [ -L "$base_script" ]; then
+                echo "Refusing symlinked base guardrails path: $base_script" >&2
+                exit 1
+              elif [ -f "$base_script" ]; then
+                resolved="$base_script"
+              elif [ -e "$base_script" ]; then
+                echo "Base guardrails script is not a regular file: $base_script" >&2
+                exit 1
+              fi
             fi
-          fi
+            printf '%s' "$resolved"
+          }
+
+          POLICY_EXC_SCRIPT="$(pick_base_guardrail_script tools/guardrails/policy_exceptions.py)"
           python3 -s "$POLICY_EXC_SCRIPT" "${EXC_ARGS[@]}" > "$OUT_DIR/policy_exceptions.json"
 
           if [ "$RUN_PORTABILITY" = "true" ]; then
+            PORTABILITY_SCRIPT="$(pick_base_guardrail_script tools/guardrails/windows_portability_ast.py)"
             read -r -a roots_arr <<< "$PORTABILITY_ROOTS"
-            python3 -s "$GUARDRAILS_ROOT/tools/guardrails/windows_portability_ast.py" \
+            python3 -s "$PORTABILITY_SCRIPT" \
               --repo-root "$PWD" --roots "${roots_arr[@]}" --json > "$OUT_DIR/windows_portability.json"
           else
             printf '{"ok": true, "skipped_by_config": true, "reason": "run_portability=false"}\n' > "$OUT_DIR/windows_portability.json"
@@ -174,8 +181,12 @@ jobs:
           if [ "$CHECK_FORMAL_SYNC" != "true" ]; then
             printf '{"ok": true, "skipped_by_config": true, "reason": "check_formal_sync=false"}\n' > "$OUT_DIR/formal_sync.json"
           elif [ -d "formal/lib" ] || [ -d "h2f/formal/lib" ]; then
-            python3 -s "$GUARDRAILS_ROOT/tools/guardrails/formal_runner/sync_runners.py" \
-              --target-root "$PWD" --check --json > "$OUT_DIR/formal_sync.json"
+            SYNC_RUNNERS_SCRIPT="$(pick_base_guardrail_script tools/guardrails/formal_runner/sync_runners.py)"
+            SYNC_ARGS=(--target-root "$PWD" --check --json)
+            if [ -z "$GUARDRAILS_REF" ]; then
+              SYNC_ARGS+=(--canonical-root "$GUARDRAILS_ROOT/tools/guardrails/formal_runner")
+            fi
+            python3 -s "$SYNC_RUNNERS_SCRIPT" "${SYNC_ARGS[@]}" > "$OUT_DIR/formal_sync.json"
           else
             printf '{"ok": true, "skipped_by_config": true, "reason": "no_formal_lib"}\n' > "$OUT_DIR/formal_sync.json"
           fi
