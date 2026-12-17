@@ -23,14 +23,14 @@
   },
   "modules": {
     "scripts/check_upstream_purity.py": {
-      "sha256": "cd6bf0d4ba382b76b56bb6224c501cc11ba1eb2a9c4edb75a2f24aaef4ab5839",
+      "sha256": "cf1b4972fdb5aedbfae909143fa0673357a18653be085d28c31580672a337f8c",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "scripts/overlay_eval_runner.py": {
-      "sha256": "f110be714588e0beb6c79b7c42843983a4f73d2e490e78e66476614ae5c23908",
+      "sha256": "1c9f5da1b7f779d70c03e9500bf59d8cfcaca47669e3c2d7d1a3df05dd879b35",
       "features": [
         "runtime-and-model-policy"
       ],
@@ -53,21 +53,21 @@
       ]
     },
     "scripts/verification_manifest.py": {
-      "sha256": "a5e1c35df5791cbc9d2a1bcb27cb86e549418ab49cba63f9af609b34581279dd",
+      "sha256": "10f952e6acc03f0df1c130132a9bdb9c079bb1c16fc0b92f015e7cc9f61a26d5",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_dispatch.py": {
-      "sha256": "55e26973c95146397b68a5eac8aac50e400fa3ba4a2a610c1c872ab68e2654d4",
+      "sha256": "a6913757f52c5c3b01ed5875c75806bd130a7f27af9f70eae222cb7162038ab2",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_worker.py": {
-      "sha256": "25b71806419bd444bb58e9bf7868c1ea744b2d37af5efbaace24eb337ca1240e",
+      "sha256": "4270058ecbf8ea49564a2b588efa73c7c47b3d897d6c68954520bc0d24b8ff2c",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -95,14 +95,14 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/result_harvester.py": {
-      "sha256": "c515044273ec7e58e87a2d3ae1305c331b0214c32be0ba75027f0875f80be31f",
+      "sha256": "def43d0adee8516088c7345d4844db58eaf957f8d000946ecea2908a06666065",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/simulate_cloud_swarm.py": {
-      "sha256": "c8dfbd91a0dc5f8cff955dd04bac6282defc516ad3c7acb0b3703954df8b1731",
+      "sha256": "da9697aa5ac0b9787a646a978440ee942dcee02d3fa28609a68cc17a3443e98b",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -116,7 +116,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/storage_messenger.py": {
-      "sha256": "63769a50fa82247841a7de5e15b88d44f12ab7cf5fc73f00d5a045e7d478e357",
+      "sha256": "78147cd92ee20f8fa3fffb58db7c2ccd8321a8c0a8ae11fa642764096833511b",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -125,21 +125,21 @@
       ]
     },
     "skills/cloud-swarm/scripts/storage_uploader.py": {
-      "sha256": "2dd8170582b728d1d620e93f212147b55a1add4d58e538511394ee458d21e5d9",
+      "sha256": "e5282933db6327c0b16c5ae809855530bb973e60047f8f81cbcc6e0993e0731a",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/swarm_dashboard.py": {
-      "sha256": "866434a1afc37ee4f714a2f026c2c739813a3316a74cefa4bdb1f299d1a8a710",
+      "sha256": "cf94d2177cabdb9b7ca3cbcd5fe912e276e43fd3df66ccd5329953edaa4a15b3",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/transcript_projector.py": {
-      "sha256": "a90c772cef271f8801188c9a18ea6bd7513ddb76c8bec5ef927e5a1dc85dded1",
+      "sha256": "c81d8bb490009d2d7ebac4f2775c8ba63727bd68cd342020bf018f382b29b780",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -160,14 +160,14 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/execution.py": {
-      "sha256": "08437f8148ef47f80e8a20eac4fd4079270256b8fda57d3e863b466df5b89349",
+      "sha256": "9a4a46d116c71d1c968fb6ed6f560a78e11b855e2ce925992ad2f65fbc2bce2f",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/partner_engine.py": {
-      "sha256": "84dde0299d29b9677ebf2bfa302fa589b2d5278cf5fd500138a42b3badb5529b",
+      "sha256": "3687417b6df8a25533067bace00ed617062b5967de461980da77e66e9d9b09a1",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -237,14 +237,14 @@
       "formal_models": []
     },
     "skills/setup-agystack/scripts/pre_tool_model_policy.py": {
-      "sha256": "59a8ec636d6ef5845aa8d4b7880bf27fb9b0b46c6fa5b35fdecb6df566a178cf",
+      "sha256": "594cc78f67d6905f02719514521adcb4b308bc889ac8c2ac60a27b1894425140",
       "features": [
         "runtime-and-model-policy"
       ],
       "formal_models": []
     },
     "skills/setup-agystack/scripts/setup_runtime.py": {
-      "sha256": "000ea38bab3cf1535c54b0393d7fd73c37ae00822036348f508d6f887f135227",
+      "sha256": "d6ccebdb50ffaa6f6a739f4b8bc81268c8ff9d893ecbdbca9bce9c6fa1acc678",
       "features": [
         "runtime-and-model-policy"
       ],
@@ -286,7 +286,7 @@
       "formal_models": []
     },
     "tools/guardrails/kms_sign_ci.py": {
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "302bddf936c8740c78aa3eb360cf7ecf444ae92cc0d4f8902c08669ca12bf031",
       "features": [
         "guardrails-core"
       ],

@@ -31,7 +31,7 @@
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.__init__",
-          "sha256": "b6528c8470ceb04efe41d0fc55d639338f4f3871d1e61c7e0b66c2d4eb68863b"
+          "sha256": "a7d166ec0a3bd489f733bb5d1462772e9f6478db0432f2b19998d7b6e12792b8"
         },
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
