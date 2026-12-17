@@ -248,6 +248,67 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         self.assertNotEqual(res_bundle_no_origin.returncode, 0)
         self.assertIn("allowed_repos", res_bundle_no_origin.stderr)
 
+        spoof_repo = self.tmp / "spoof_git_repo"
+        spoof_repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=spoof_repo, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=spoof_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=spoof_repo, check=True)
+        (spoof_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (spoof_repo / ".agystack-cloud-policy.json").write_text(
+            self.policy_file.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "app.py", ".agystack-cloud-policy.json"], cwd=spoof_repo, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=spoof_repo, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://github.com/org/evil-repo.git"],
+            cwd=spoof_repo,
+            check=True,
+        )
+
+        iso_env = _clean_remote_env(HOME=str(self.tmp))
+        # Spoofing --repo to match allowed_repos while local origin points elsewhere must fail closed
+        res_spoof = self._run_dispatch_cli(
+            [
+                "--dry-run",
+                "--source-bundle-gcs",
+                "--gcs-bucket",
+                "test-swarm-bkt",
+                "--model",
+                "gemini-4-hydrogen",
+                "--repo",
+                "https://github.com/org/allowed-repo.git",
+                "--manifest",
+                str(self.manifest_file),
+            ],
+            cwd=spoof_repo,
+            env=iso_env,
+        )
+        self.assertNotEqual(res_spoof.returncode, 0)
+        self.assertIn("remote.origin.url", res_spoof.stderr)
+
+        # When local origin truly matches allowed_repos, unpushed branch staging succeeds
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", "https://github.com/org/allowed-repo.git"],
+            cwd=spoof_repo,
+            check=True,
+        )
+        res_legit = self._run_dispatch_cli(
+            [
+                "--dry-run",
+                "--source-bundle-gcs",
+                "--gcs-bucket",
+                "test-swarm-bkt",
+                "--model",
+                "gemini-4-hydrogen",
+                "--manifest",
+                str(self.manifest_file),
+            ],
+            cwd=spoof_repo,
+            env=iso_env,
+        )
+        self.assertEqual(res_legit.returncode, 0, res_legit.stderr)
+
     def test_harvest_session_ignores_malformed_runtime_config_with_explicit_bucket(self):
         home_dir = self.tmp / "harvest_home"
         cfg_dir = home_dir / ".gemini" / "config" / "plugins" / "agystack"

@@ -279,10 +279,14 @@ def find_runtime_config(*, raise_on_invalid: bool = False) -> Optional[Dict[str,
     return None
 
 
-def get_git_remote_url() -> str:
+def get_git_remote_url(repo_dir: Optional[Path] = None) -> str:
     try:
+        cmd = ["git"]
+        if repo_dir is not None:
+            cmd.extend(["-C", str(repo_dir)])
+        cmd.extend(["config", "--get", "remote.origin.url"])
         res = subprocess.run(
-            ["git", "config", "--get", "remote.origin.url"],
+            cmd,
             capture_output=True,
             text=True,
             check=True,
@@ -2015,6 +2019,7 @@ def validate_cloud_admission(
     live_dispatch: bool = False,
     require_policy: bool = False,
     environ: Optional[Dict[str, str]] = None,
+    local_origin_url: Optional[str] = None,
 ) -> Dict[str, Any]:
     env = os.environ if environ is None else environ
     secret_keys = set(active_secret_keys or set())
@@ -2102,8 +2107,33 @@ def validate_cloud_admission(
                     )
 
         allowed_repos = policy_data.get("allowed_repos")
-        if isinstance(allowed_repos, list):
-            clean_used = (repo_url or "").strip()
+        clean_used = (repo_url or "").strip()
+        if source_bundle_gcs:
+            resolved_origin = (
+                local_origin_url
+                if local_origin_url is not None
+                else get_git_remote_url(_find_repo_root(repo_dir))
+            ).strip()
+            if clean_used and resolved_origin:
+                norm_arg = _normalize_repo_id(clean_used)
+                norm_origin = _normalize_repo_id(resolved_origin)
+                if norm_arg != norm_origin:
+                    violations.append(
+                        f"Explicit --repo ({repo_url!r}) disagrees with local repository remote.origin.url ({resolved_origin!r}) during --source-bundle-gcs staging."
+                    )
+            if isinstance(allowed_repos, list):
+                if not resolved_origin or resolved_origin.lower() == "gcs-source-bundle":
+                    violations.append(
+                        f"Real local repository remote.origin.url is required when {found_policy} enforces allowed_repos={allowed_repos} for --source-bundle-gcs."
+                    )
+                else:
+                    norm_origin = _normalize_repo_id(resolved_origin)
+                    norm_allowed = {_normalize_repo_id(str(r)) for r in allowed_repos}
+                    if not norm_origin or norm_origin not in norm_allowed:
+                        violations.append(
+                            f"Local repository origin {resolved_origin!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
+                        )
+        elif isinstance(allowed_repos, list):
             if not clean_used or clean_used.lower() == "gcs-source-bundle":
                 violations.append(
                     f"Real repository URL is required when {found_policy} enforces allowed_repos={allowed_repos}; 'gcs-source-bundle' cannot bypass the allowlist."
@@ -2545,7 +2575,8 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         )
         sys.exit(1)
 
-    repo_url = args.repo or get_git_remote_url()
+    local_origin_url = get_git_remote_url(_find_repo_root(Path.cwd()))
+    repo_url = args.repo or local_origin_url
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
     secrets_mapping: Optional[Dict[str, str]] = None
@@ -2605,6 +2636,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         max_tasks_cap_arg=getattr(args, "max_tasks_cap", None),
         live_dispatch=live_dispatch,
         require_policy=bool(getattr(args, "show_policy", False)),
+        local_origin_url=local_origin_url,
     )
 
     if getattr(args, "show_policy", False) and not args.dry_run:
