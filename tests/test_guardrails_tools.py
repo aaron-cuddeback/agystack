@@ -1205,3 +1205,79 @@ def test_win_compat_current_umask_and_windows_lockfileex(
         assert calls == [("LockFileEx", (expected_handle, 3, 0, 1, 0, 0, 0))]
 
 
+def test_policy_exceptions_fails_closed_when_git_show_or_ls_tree_fails_on_base_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo-git-fail"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.test"], check=True, capture_output=True)
+
+    ledger_path = repo / "policy" / "exceptions.json"
+    ledger_path.parent.mkdir(parents=True)
+    base_doc = {"schema_version": 1, "max_concurrent_open": 2, "exceptions": []}
+    ledger_path.write_text(json.dumps(base_doc, indent=2) + "\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "policy/exceptions.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base ledger"], check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    now = datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc)
+    head_doc = {
+        "schema_version": 1,
+        "max_concurrent_open": 2,
+        "exceptions": [
+            {
+                "id": "EXC-UNAPPROVED-1",
+                "scope": "scripts/package-plugin.sh",
+                "check": "package-plugin-agy-cli",
+                "reason": "Must fail closed if base ledger read fails.",
+                "owner_notified": True,
+                "created_at": "2026-12-01T00:00:00Z",
+                "expires_at": "2026-12-14T00:00:00Z",
+                "rectification_plan": "Fix read.",
+                "status": "open",
+            }
+        ],
+    }
+    ledger_path.write_text(json.dumps(head_doc, indent=2) + "\n", encoding="utf-8")
+
+    real_run = subprocess.run
+    mode = {"fail_cmd": "show"}
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "git" and cmd[3] == mode["fail_cmd"]:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=128,
+                stdout="",
+                stderr=f"fatal: simulated {mode['fail_cmd']} failure",
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(policy_exceptions.subprocess, "run", fake_run)
+
+    eval_show_fail = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=base_sha,
+        repo_root=repo,
+        approved=False,
+        allow_initial_ledger=True,
+    )
+    assert not eval_show_fail.ok
+    assert any("failed reading base exceptions ledger" in v for v in eval_show_fail.violations)
+
+    mode["fail_cmd"] = "ls-tree"
+    eval_ls_fail = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=base_sha,
+        repo_root=repo,
+        approved=False,
+        allow_initial_ledger=True,
+    )
+    assert not eval_ls_fail.ok
+    assert any("failed inspecting base ref" in v for v in eval_ls_fail.violations)

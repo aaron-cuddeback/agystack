@@ -92,6 +92,15 @@ jobs:
             exit 1
           fi
 
+      - name: Check out base guardrails tools on same-repo pull_request
+        if: inputs.guardrails_ref == '' && github.event_name == 'pull_request'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _base_guardrails
+          sparse-checkout: tools/guardrails
+          persist-credentials: false
+
       - name: Run shared guardrails checks and build proof summary
         id: run_checks
         env:
@@ -139,7 +148,20 @@ jobs:
               EXC_ARGS+=(--approved)
             fi
           fi
-          python3 -s "$GUARDRAILS_ROOT/tools/guardrails/policy_exceptions.py" "${EXC_ARGS[@]}" > "$OUT_DIR/policy_exceptions.json"
+          POLICY_EXC_SCRIPT="$GUARDRAILS_ROOT/tools/guardrails/policy_exceptions.py"
+          if [ -z "$GUARDRAILS_REF" ] && [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_POLICY_EXC="$PWD/_base_guardrails/tools/guardrails/policy_exceptions.py"
+            if [ -L "$PWD/_base_guardrails" ] || [ -L "$PWD/_base_guardrails/tools" ] || [ -L "$PWD/_base_guardrails/tools/guardrails" ] || [ -L "$BASE_POLICY_EXC" ]; then
+              echo "Refusing symlinked base guardrails path: $BASE_POLICY_EXC" >&2
+              exit 1
+            elif [ -f "$BASE_POLICY_EXC" ]; then
+              POLICY_EXC_SCRIPT="$BASE_POLICY_EXC"
+            elif [ -e "$BASE_POLICY_EXC" ]; then
+              echo "Base guardrails policy_exceptions.py is not a regular file: $BASE_POLICY_EXC" >&2
+              exit 1
+            fi
+          fi
+          python3 -s "$POLICY_EXC_SCRIPT" "${EXC_ARGS[@]}" > "$OUT_DIR/policy_exceptions.json"
 
           if [ "$RUN_PORTABILITY" = "true" ]; then
             read -r -a roots_arr <<< "$PORTABILITY_ROOTS"
@@ -179,8 +201,8 @@ jobs:
           echo "guardrails_resolved_sha=${GUARDRAILS_RESOLVED_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Clean up fetched guardrails directory
-        if: always() && inputs.guardrails_ref != ''
-        run: rm -rf _agystack_guardrails
+        if: always() && (inputs.guardrails_ref != '' || github.event_name == 'pull_request')
+        run: rm -rf _agystack_guardrails _base_guardrails
 
       - name: Upload verified checks bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -266,7 +288,7 @@ jobs:
           inputs.guardrails_ref == '' &&
           github.event_name == 'pull_request' &&
           steps.base_guardrails_check.outputs.has_kms_sign == 'false' &&
-          github.event.pull_request.user.login == github.repository_owner &&
+          (github.event.pull_request.user.login == github.repository_owner || github.event.pull_request.author_association == 'OWNER') &&
           github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -377,7 +399,13 @@ jobs:
             --public-key "$GUARDRAILS_ROOT/tools/guardrails/ci-signer-pub.pem"
           )
           if [ -n "$SKIPPED_CHECKS" ]; then
-            SIGN_ARGS+=(--skipped-checks "$SKIPPED_CHECKS")
+            SIGN_HELP="$(python3 -s "$GUARDRAILS_ROOT/tools/guardrails/kms_sign_ci.py" --help)"
+            if grep -q -- '--skipped-checks' <<<"$SIGN_HELP"; then
+              SIGN_ARGS+=(--skipped-checks "$SKIPPED_CHECKS")
+            else
+              echo "kms_sign_ci.py does not support --skipped-checks; failing closed for skipped checks: $SKIPPED_CHECKS" >&2
+              exit 1
+            fi
           fi
 
           python3 -s "$GUARDRAILS_ROOT/tools/guardrails/kms_sign_ci.py" "${SIGN_ARGS[@]}"

@@ -347,6 +347,18 @@ def _read_git_base_ledger(repo_root: Path, base_ref: str, rel_path: str) -> obje
     )
     if probe.returncode != 0:
         raise ValueError(f"invalid --base-ref {base_ref!r}: {probe.stderr.strip()}")
+    ls_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", base_ref, "--", rel_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ls_proc.returncode != 0:
+        raise ValueError(
+            f"failed inspecting base ref {base_ref}:{rel_path}: {ls_proc.stderr.strip()}"
+        )
+    if not ls_proc.stdout.strip():
+        return None
     show = subprocess.run(
         ["git", "-C", str(repo_root), "show", f"{base_ref}:{rel_path}"],
         capture_output=True,
@@ -354,7 +366,9 @@ def _read_git_base_ledger(repo_root: Path, base_ref: str, rel_path: str) -> obje
         check=False,
     )
     if show.returncode != 0:
-        return None
+        raise ValueError(
+            f"failed reading base exceptions ledger at {base_ref}:{rel_path}: {show.stderr.strip()}"
+        )
     try:
         return json.loads(show.stdout)
     except json.JSONDecodeError as exc:

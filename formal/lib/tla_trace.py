@@ -153,7 +153,6 @@ def resolve_tla_jar(*, expected_sha256: str | None = None) -> Path:
         abs_cand = Path(os.path.abspath(cand if cand.is_absolute() else (Path.cwd() / cand)))
         if _is_link_or_junction(abs_cand):
             raise RuntimeError(f"Configured TLA2TOOLS jar must not be a symlink or junction: {cand}")
-        check_base = Path(abs_cand.anchor) if abs_cand.anchor else Path("/")
         anchors = [
             Path(os.path.abspath(tempfile.gettempdir())),
             Path(os.path.abspath(Path.cwd())),
@@ -162,13 +161,19 @@ def resolve_tla_jar(*, expected_sha256: str | None = None) -> Path:
         xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
         if xdg_cache:
             anchors.append(Path(os.path.abspath(xdg_cache)))
-        for anchor in sorted(anchors, key=lambda p: len(p.parts), reverse=True):
+        check_base: Path | None = None
+        for anchor in sorted(
+            (a for a in anchors if a.parent != a),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        ):
             if abs_cand == anchor or abs_cand.is_relative_to(anchor):
                 check_base = anchor
                 break
-        rel_cand = abs_cand.relative_to(check_base)
-        if rel_cand != Path(".") and _has_symlink_component(check_base, rel_cand.as_posix()):
-            raise RuntimeError(f"Configured TLA2TOOLS jar must not be or traverse a symlink: {cand}")
+        if check_base is not None:
+            rel_cand = abs_cand.relative_to(check_base)
+            if rel_cand != Path(".") and _has_symlink_component(check_base, rel_cand.as_posix()):
+                raise RuntimeError(f"Configured TLA2TOOLS jar must not be or traverse a symlink: {cand}")
         try:
             resolved = abs_cand.resolve(strict=True)
         except OSError as exc:

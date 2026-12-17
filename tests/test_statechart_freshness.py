@@ -1120,3 +1120,56 @@ def test_tla_trace_rejects_symlinked_explicit_jar(
 
     monkeypatch.setenv("TLA2TOOLS_JAR", str(real_jar))
     assert TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha) == real_jar.resolve()
+
+
+def test_tla_trace_allows_symlinked_prefix_outside_anchors_while_rejecting_anchored_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX symlink test")
+    real_dir = tmp_path / "real-jars"
+    real_jar = real_dir / "tla2tools-1.7.4.jar"
+    fake_sha = _write_fake_jar(real_jar)
+
+    iso_root = tmp_path / "isolated"
+    iso_tmp = iso_root / "tmp"
+    iso_cwd = iso_root / "cwd"
+    iso_home = iso_root / "home"
+    iso_cache = iso_root / "cache"
+    for d in (iso_tmp, iso_cwd, iso_home, iso_cache):
+        d.mkdir(parents=True)
+
+    monkeypatch.setattr(TLA_TRACE_MOD.tempfile, "gettempdir", lambda: str(iso_tmp))
+    monkeypatch.chdir(iso_cwd)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: iso_home))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(iso_cache))
+    monkeypatch.setattr(TLA_TRACE_MOD, "EXPECTED_TLA_SHA256", fake_sha)
+    monkeypatch.delenv("TLA2TOOLS", raising=False)
+
+    outside_prefix = tmp_path / "outside-prefix"
+    outside_prefix.symlink_to(real_dir)
+    outside_jar = outside_prefix / "tla2tools-1.7.4.jar"
+    monkeypatch.setenv("TLA2TOOLS_JAR", str(outside_jar))
+    assert TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha) == real_jar.resolve()
+
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        TLA_TRACE_MOD.resolve_tla_jar(expected_sha256="0" * 64)
+
+    direct_sym = tmp_path / "outside-direct-sym.jar"
+    direct_sym.symlink_to(real_jar)
+    monkeypatch.setenv("TLA2TOOLS_JAR", str(direct_sym))
+    with pytest.raises(RuntimeError, match="symlink"):
+        TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha)
+
+    sym_in_tmp = iso_tmp / "sym-tmp-dir"
+    sym_in_tmp.symlink_to(real_dir)
+    monkeypatch.setenv("TLA2TOOLS_JAR", str(sym_in_tmp / "tla2tools-1.7.4.jar"))
+    with pytest.raises(RuntimeError, match="symlink"):
+        TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha)
+
+    sym_in_cwd = iso_cwd / "sym-cwd-dir"
+    sym_in_cwd.symlink_to(real_dir)
+    monkeypatch.setenv("TLA2TOOLS_JAR", str(sym_in_cwd / "tla2tools-1.7.4.jar"))
+    with pytest.raises(RuntimeError, match="symlink"):
+        TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha)
+
