@@ -60,7 +60,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_dispatch.py": {
-      "sha256": "7717576e36cbbafac3d6c93d2813347990aa2055ced9cf3bd55e95e0bad4cc31",
+      "sha256": "4c1bd1a08116298d04f72b62d6b425123f33ac95c727d313830b813cd8d4efde",
       "features": [
         "cloud-swarm-simulation"
       ],
