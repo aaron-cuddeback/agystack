@@ -540,7 +540,7 @@ def test_statechart_chart_cfg_rule_parity_and_base_cfg_validation(
     assert any("duplicate CONSTANT 'MaxX'" in m for m in msgs_dup_const)
 
     chart_cfg.write_text(
-        "SPECIFICATION Spec\nCONSTANTS\n  AllowFlag = TRUE\n  MaxFaults = 0\n  MaxX = 1\n"
+        "SPECIFICATION Spec\nCONSTANTS\n  AllowFlag = TRUE\n  MaxFaults = 1\n  MaxX = 1\n"
         "CONSTRAINTS\n  BoundB\n  BoundA\nINVARIANTS\n  Safe\nPROPERTIES\n  Live\n",
         encoding="utf-8",
     )
@@ -906,3 +906,135 @@ def test_committed_repo_statecharts_and_chart_cfgs_are_well_formed() -> None:
                 x for x in reg_invs if isinstance(x, str)
             }
             assert set(props) == {x for x in reg_props if isinstance(x, str)}
+
+
+def test_item10_degenerate_bound_detection_and_formal_dir_autodetect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    jar_path = tmp_path / "tla2tools-1.7.4.jar"
+    fake_sha = _write_fake_jar(jar_path)
+    cli_path = _write_stub_statechart_cli(tmp_path / "bin" / "statechart")
+    monkeypatch.setattr(STATECHARTS_MOD, "EXPECTED_TLA_SHA256", fake_sha)
+    monkeypatch.setenv("TLA2TOOLS", str(jar_path))
+    monkeypatch.setenv("STATECHART_BIN", str(cli_path))
+    monkeypatch.delenv("TLA2TOOLS_JAR", raising=False)
+
+    tree = tmp_path / "item10"
+    model_dir = _make_statechart_fixture(tree, max_x=2)
+    (model_dir / "Toy.cfg").write_text(
+        "SPECIFICATION Spec\nCONSTANTS\n  MaxFaults = 1\n  NumWorkers = 2\n  MaxX = 2\nINVARIANTS\n  Safe\n",
+        encoding="utf-8",
+    )
+    chart_cfg = model_dir / "Toy-chart.cfg"
+
+    # 1. Fault bound dropping to 0 fails without VIEW or policy/exceptions.json waiver
+    chart_cfg.write_text(
+        "SPECIFICATION Spec\nCONSTANTS\n  MaxFaults = 0\n  NumWorkers = 2\n  MaxX = 2\nINVARIANTS\n  Safe\n",
+        encoding="utf-8",
+    )
+    ok_fault, msgs_fault = CHECK_OR_WRITE(tree, write=True)
+    assert not ok_fault
+    assert any("MaxFaults" in m and "VIEW" in m for m in msgs_fault)
+
+    # 2. Worker/actor count dropping to 1 from >= 2 fails without VIEW or waiver
+    chart_cfg.write_text(
+        "SPECIFICATION Spec\nCONSTANTS\n  MaxFaults = 1\n  NumWorkers = 1\n  MaxX = 2\nINVARIANTS\n  Safe\n",
+        encoding="utf-8",
+    )
+    ok_workers, msgs_workers = CHECK_OR_WRITE(tree, write=True)
+    assert not ok_workers
+    assert any("NumWorkers" in m and "VIEW" in m for m in msgs_workers)
+
+    # 3. VIEW reduction justifies degenerate drop and emits header disclosure
+    chart_cfg.write_text(
+        "SPECIFICATION Spec\nVIEW ChartView\nCONSTANTS\n  MaxFaults = 0\n  NumWorkers = 1\n  MaxX = 2\nINVARIANTS\n  Safe\n",
+        encoding="utf-8",
+    )
+    ok_view, msgs_view = CHECK_OR_WRITE(tree, write=True)
+    assert ok_view, msgs_view
+    md_path = model_dir / "statechart.md"
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "**Reduced Chart Bounds:**" in md_text
+    assert "MaxFaults=0 (base 1)" in md_text
+    assert "NumWorkers=1 (base 2)" in md_text
+    assert CHECK_OR_WRITE(tree, write=False)[0]
+
+    # Stripping the header disclosure fails --check
+    stripped_md = "\n".join(
+        line for line in md_text.splitlines() if "Reduced Chart Bounds" not in line
+    ) + "\n"
+    md_path.write_text(stripped_md, encoding="utf-8")
+    ok_stripped, msgs_stripped = CHECK_OR_WRITE(tree, write=False)
+    assert not ok_stripped
+    assert any("does not disclose reduced chart bounds" in m for m in msgs_stripped)
+
+    # 4. Active policy/exceptions.json waiver justifies degenerate drop without VIEW
+    chart_cfg.write_text(
+        "SPECIFICATION Spec\nCONSTANTS\n  MaxFaults = 0\n  NumWorkers = 1\n  MaxX = 2\nINVARIANTS\n  Safe\n",
+        encoding="utf-8",
+    )
+    (tree / "policy").mkdir(parents=True, exist_ok=True)
+    (tree / "policy" / "exceptions.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "max_concurrent_open": 2,
+                "exceptions": [
+                    {
+                        "id": "EXC-TOY-1",
+                        "scope": "formal/toy",
+                        "check": "statechart-degenerate-bounds",
+                        "reason": "Full model exceeds 500 states for chart rendering.",
+                        "owner_notified": True,
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "expires_at": "2026-12-24T00:00:00Z",
+                        "rectification_plan": "Keep full check.sh verification.",
+                        "status": "open",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    active_now = datetime(2026, 12, 17, 0, 0, 0, tzinfo=timezone.utc)
+    ok_waiver, msgs_waiver = CHECK_OR_WRITE(tree, write=True, now=active_now)
+    assert ok_waiver, msgs_waiver
+    assert CHECK_OR_WRITE(tree, write=False, now=active_now)[0]
+
+    # Expired waiver fails
+    expired_now = datetime(2026, 12, 26, 0, 0, 0, tzinfo=timezone.utc)
+    ok_exp, _msgs_exp = CHECK_OR_WRITE(tree, write=False, now=expired_now)
+    assert not ok_exp
+
+    # 5. Auto-detection of h2f/formal/
+    h2f_repo = tmp_path / "h2f-repo"
+    (h2f_repo / "h2f" / "formal" / "toy").mkdir(parents=True)
+    (h2f_repo / "h2f" / "formal" / "toy" / "Toy.tla").write_text(
+        (model_dir / "Toy.tla").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (h2f_repo / "h2f" / "formal" / "toy" / "Toy.cfg").write_text(
+        "SPECIFICATION Spec\nCONSTANTS\n  MaxX = 2\nINVARIANTS\n  Safe\n", encoding="utf-8"
+    )
+    (h2f_repo / "h2f" / "formal" / "toy" / "view.mjs").write_text(
+        (model_dir / "view.mjs").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (h2f_repo / "h2f" / "formal" / "traceability.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "models": {
+                    "toy": {
+                        "spec": "h2f/formal/toy/Toy.tla",
+                        "base_cfgs": ["h2f/formal/toy/Toy.cfg"],
+                        "safety_invariants": ["Safe"],
+                        "liveness_properties": [],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert STATECHARTS_MAIN(["--root", str(h2f_repo), "--write"]) == 0
+    assert STATECHARTS_MAIN(["--root", str(h2f_repo), "--check"]) == 0

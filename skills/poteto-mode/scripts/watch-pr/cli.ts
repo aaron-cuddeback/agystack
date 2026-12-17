@@ -178,6 +178,94 @@ function realRuntime(): CliRuntime {
     stderr: (value) => process.stderr.write(value),
   };
 }
+type UnobservableCheckReader = T.GitHubReader & {
+  hasUnobservableExternalChecks?(pr: T.PrNumber): boolean;
+  anyUnobservableExternalChecks?(): boolean;
+};
+
+const CONFIRMED_CLEAN_MERGE_STATES: ReadonlySet<T.MergeStateStatus> = new Set([
+  "CLEAN",
+  "HAS_HOOKS",
+]);
+
+function isPrUnobservable(
+  reader: UnobservableCheckReader,
+  pr: T.PrNumber
+): boolean {
+  return (
+    reader.hasUnobservableExternalChecks?.(pr) ??
+    reader.anyUnobservableExternalChecks?.() ??
+    false
+  );
+}
+
+function hasBlockedUnobservableState(
+  verdict: T.WatcherVerdict,
+  reader: UnobservableCheckReader
+): boolean {
+  if (verdict.kind === "READY") {
+    const prs =
+      verdict.scope.kind === "single" ? [verdict.scope.pr] : verdict.scope.prs;
+    return prs.some(
+      (pr) =>
+        pr.kind === "ready-pr" &&
+        isPrUnobservable(reader, pr.context.number) &&
+        (pr.proof.ci.github.mergeStateStatus === "BLOCKED" ||
+          !CONFIRMED_CLEAN_MERGE_STATES.has(pr.proof.ci.github.mergeStateStatus))
+    );
+  }
+  if (verdict.kind === "STATUS") {
+    return verdict.rows.some(
+      (row) =>
+        row.kind === "open" &&
+        isPrUnobservable(reader, row.context.number) &&
+        (row.facts.mergeStateStatus === "BLOCKED" ||
+          !CONFIRMED_CLEAN_MERGE_STATES.has(row.facts.mergeStateStatus))
+    );
+  }
+  return false;
+}
+
+function formatVerdict(
+  verdict: T.WatcherVerdict,
+  reader: UnobservableCheckReader,
+  pretty: boolean
+): { readonly output: string; readonly exitCode: number } {
+  const anyUnobservable = reader.anyUnobservableExternalChecks?.() ?? false;
+  if (!anyUnobservable) {
+    return {
+      output: pretty ? renderPretty(verdict) : renderJson(verdict),
+      exitCode: verdict.terminal ? verdict.exitCode : 0,
+    };
+  }
+  const blockedUnobservable = hasBlockedUnobservableState(verdict, reader);
+  const overrideExit =
+    blockedUnobservable && verdict.terminal && verdict.exitCode === 0 && verdict.kind === "READY"
+      ? 4
+      : verdict.terminal
+        ? verdict.exitCode
+        : 0;
+  if (!pretty) {
+    const payload = {
+      ...verdict,
+      ...(verdict.terminal ? { exitCode: overrideExit } : {}),
+      external_checks_unobservable: true,
+      ...(blockedUnobservable ? { blocked_unobservable_checks: true } : {}),
+    };
+    return {
+      output: `${JSON.stringify(payload)}\n`,
+      exitCode: overrideExit,
+    };
+  }
+  const banner = blockedUnobservable
+    ? `BLOCKER: external checks were unobservable (HTTP 403 on check-runs) while merge state is blocked or unconfirmed (exitCode=${overrideExit})\n`
+    : "WARNING: external checks were unobservable (HTTP 403 on check-runs); external GitHub App checks could not be verified\n";
+  return {
+    output: `${banner}${renderPretty(verdict)}`,
+    exitCode: overrideExit,
+  };
+}
+
 export async function main(
   argv: readonly string[],
   runtime: CliRuntime = realRuntime()
@@ -189,9 +277,9 @@ export async function main(
     if (!(error instanceof CommanderError)) throw error;
     return error.exitCode === 0 ? 0 : 64;
   }
-  const render = options.pretty ? renderPretty : renderJson;
+  const trackerReader = runtime.reader as UnobservableCheckReader;
   const emit = (verdict: T.ProgressVerdict): void =>
-    runtime.stdout(render(verdict));
+    runtime.stdout(formatVerdict(verdict, trackerReader, options.pretty).output);
   let contexts: T.NonEmpty<T.PrContext>;
   try {
     const seed = await resolveContext({
@@ -212,8 +300,9 @@ export async function main(
       1,
       error.failure
     );
-    runtime.stdout(render(verdict));
-    return verdict.exitCode;
+    const formatted = formatVerdict(verdict, trackerReader, options.pretty);
+    runtime.stdout(formatted.output);
+    return formatted.exitCode;
   }
   const dependencies = { reader: runtime.reader, clock: runtime.clock, emit };
   const verdict =
@@ -226,6 +315,7 @@ export async function main(
           statusOnly: options.statusOnly,
           options: options.polling,
         });
-  runtime.stdout(render(verdict));
-  return verdict.exitCode;
+  const formatted = formatVerdict(verdict, trackerReader, options.pretty);
+  runtime.stdout(formatted.output);
+  return formatted.exitCode;
 }

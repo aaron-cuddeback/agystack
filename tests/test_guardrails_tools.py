@@ -1,0 +1,543 @@
+"""Behavioral tests for tools/guardrails/ modules and guardrail integrations."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.guardrails import (  # noqa: E402
+    bootstrap_guardrails,
+    kms_verify,
+    policy_exceptions,
+    trail_validator,
+    win_compat,
+    windows_portability_ast,
+)
+from tools.guardrails.formal_runner import sync_runners  # noqa: E402
+
+
+def test_win_compat_atomic_replace_retry_and_rmtree_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = tmp_path / "src.txt"
+    dst = tmp_path / "dst.txt"
+    src.write_text("updated", encoding="utf-8")
+    dst.write_text("initial", encoding="utf-8")
+
+    attempts = {"count": 0}
+    real_replace = os.replace
+
+    def flaky_replace(a: object, b: object) -> None:
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("transient lock")
+        real_replace(a, b)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(win_compat.sys, "platform", "win32")
+    monkeypatch.setattr(win_compat.os, "replace", flaky_replace)
+    monkeypatch.setattr(win_compat.time, "sleep", lambda _s: None)
+    win_compat.atomic_replace(src, dst)
+    assert attempts["count"] == 3
+    assert dst.read_text(encoding="utf-8") == "updated"
+
+    ro_dir = tmp_path / "ro-tree"
+    ro_dir.mkdir()
+    ro_file = ro_dir / "locked.txt"
+    ro_file.write_text("data", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IRUSR)
+    os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+    monkeypatch.undo()
+    win_compat.rmtree_force(ro_dir)
+    assert not ro_dir.exists()
+
+
+def test_win_compat_shared_file_lock_and_uid(tmp_path: Path) -> None:
+    lock_file = tmp_path / "lock.txt"
+    lock_file.write_text("x", encoding="utf-8")
+    with lock_file.open("r+", encoding="utf-8") as handle:
+        with win_compat.shared_file_lock(handle, exclusive=True):
+            assert handle.read() == "x"
+    uid = win_compat.current_uid_or_none()
+    if os.name == "nt":
+        assert uid is None
+    else:
+        assert isinstance(uid, int)
+
+
+def test_windows_portability_ast_catches_all_six_rules_and_runs_under_budget() -> None:
+    bad_snippets = [
+        ("unguarded_atomic_replace", "import os\nos.replace('a', 'b')\n"),
+        ("unguarded_atomic_replace", "from pathlib import Path\np = Path('a')\np.replace('b')\n"),
+        ("unguarded_posix_only", "import os\nuid = os.getuid()\n"),
+        ("unguarded_posix_only", "import pwd\n"),
+        ("bare_symlink_check", "from pathlib import Path\nx = Path('a').is_symlink()\n"),
+        ("bare_symlink_check", "import os\nx = os.path.islink('a')\n"),
+        ("unsafe_subprocess", "import subprocess\nsubprocess.run('echo hi', shell=True)\n"),
+        ("unsafe_subprocess", "import subprocess\nsubprocess.run(['scripts/foo.py'])\n"),
+        ("unsafe_subprocess", "import subprocess\nsubprocess.run(['tool.cmd'])\n"),
+        ("bare_rmtree", "import shutil\nshutil.rmtree('tmp', ignore_errors=True)\n"),
+        ("unguarded_fcntl_flock", "import fcntl\nfcntl.flock(3, fcntl.LOCK_EX)\n"),
+    ]
+    for expected_rule, code in bad_snippets:
+        violations = windows_portability_ast.scan_source(code, filename="sample.py")
+        assert any(v.rule == expected_rule for v in violations), (
+            f"Expected {expected_rule} for:\n{code}\nGot: {violations}"
+        )
+
+    good_code = """
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tools.guardrails import win_compat
+
+def safe(p: Path) -> None:
+    win_compat.atomic_replace(p, p.with_suffix(".bak"))
+    if win_compat.is_link_or_junction(p):
+        return
+    uid = win_compat.current_uid_or_none()
+    if os.name != "nt":
+        _ = os.getuid()
+    s = "a\\nb".replace("\\n", " ")
+    _ = (uid, s)
+    subprocess.run([sys.executable, "script.py"], check=False)
+    win_compat.rmtree_force(p, ignore_errors=True)
+"""
+    assert windows_portability_ast.scan_source(good_code, filename="clean.py") == []
+
+    report = windows_portability_ast.scan_paths(
+        [
+            REPO_ROOT / "tools" / "guardrails",
+            REPO_ROOT / ".agents" / "skills" / "verify-agystack" / "scripts",
+        ],
+        repo_root=REPO_ROOT,
+    )
+    assert report.ok, report.violations
+    assert report.elapsed_ms < 2000.0
+
+
+def test_policy_exceptions_schema_duration_cap_and_base_ref_diff(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.test"], check=True, capture_output=True)
+
+    ledger_path = repo / "policy" / "exceptions.json"
+    ledger_path.parent.mkdir(parents=True)
+
+    def make_entry(
+        exc_id: str,
+        *,
+        created: str = "2026-12-01T00:00:00Z",
+        expires: str = "2026-12-15T00:00:00Z",
+        status: str = "open",
+        notified: bool = True,
+    ) -> dict[str, object]:
+        return {
+            "id": exc_id,
+            "scope": "scripts/package-plugin.sh",
+            "check": "package-plugin-agy-cli",
+            "reason": "Offline runner lacks agy binary.",
+            "owner_notified": notified,
+            "created_at": created,
+            "expires_at": expires,
+            "rectification_plan": "Install agy in CI.",
+            "status": status,
+        }
+
+    ledger_path.write_text(
+        json.dumps(
+            {"schema_version": 1, "max_concurrent_open": 2, "exceptions": [make_entry("EXC-1")]},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "policy/exceptions.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base ledger"], check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    now = datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc)
+    eval_clean = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, base_ref=base_sha, repo_root=repo
+    )
+    assert eval_clean.ok, eval_clean.violations
+    assert eval_clean.diff is not None and not eval_clean.diff.requires_human_approval
+
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "max_concurrent_open": 2,
+                "exceptions": [make_entry("EXC-1", expires="2026-12-16T00:00:01Z")],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    eval_long = policy_exceptions.evaluate_ledger(ledger_path, now=now)
+    assert not eval_long.ok and any("14-day" in v for v in eval_long.violations)
+
+    ledger_path.write_text(
+        json.dumps(
+            {"schema_version": 1, "max_concurrent_open": 2, "exceptions": [make_entry("EXC-1")]},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    eval_expired = policy_exceptions.evaluate_ledger(
+        ledger_path, now=datetime(2026, 12, 16, 0, 0, 0, tzinfo=timezone.utc)
+    )
+    assert not eval_expired.ok and any("expired" in v for v in eval_expired.violations)
+
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "max_concurrent_open": 3,
+                "exceptions": [make_entry("EXC-1"), make_entry("EXC-2"), make_entry("EXC-3")],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    eval_cap = policy_exceptions.evaluate_ledger(ledger_path, now=now)
+    assert not eval_cap.ok
+    assert any("max_concurrent_open" in v for v in eval_cap.violations)
+
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "max_concurrent_open": 2,
+                "exceptions": [make_entry("EXC-1"), make_entry("EXC-2")],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    eval_unapproved = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, base_ref=base_sha, repo_root=repo, approved=False
+    )
+    assert not eval_unapproved.ok
+    assert eval_unapproved.diff is not None and eval_unapproved.diff.requires_human_approval
+    assert any("NEW OPEN WAIVER" in n for n in eval_unapproved.operator_notices)
+
+    eval_approved = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, base_ref=base_sha, repo_root=repo, approved=True
+    )
+    assert eval_approved.ok, eval_approved.violations
+
+
+def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_receipts(
+    tmp_path: Path,
+) -> None:
+    base_tsv = tmp_path / "base.tsv"
+    base_tsv.write_text(
+        "ts\tphase\tdecision\twhy\tevidence\tresult\n"
+        "2026-12-17T00:00:00Z\tinit\tUse ledger\tAudit trail\treceipts/run1.json\tok\n",
+        encoding="utf-8",
+    )
+    assert trail_validator.validate_trail(base_tsv, check_receipts=True).ok
+
+    cur_tsv = tmp_path / "cur.tsv"
+    cur_tsv.write_text(
+        base_tsv.read_text(encoding="utf-8")
+        + "2026-12-17T00:05:00Z\tverify\tEscaped formula\tSafety\t'=SUM(1,2)\t'ok\n",
+        encoding="utf-8",
+    )
+    assert trail_validator.validate_trail(cur_tsv, base_path=base_tsv, check_receipts=True).ok
+
+    bad_ts = tmp_path / "bad_ts.tsv"
+    bad_ts.write_text(
+        base_tsv.read_text(encoding="utf-8")
+        + "2026-12-16T23:59:59Z\tverify\tBackwards\tBad\treceipts/run2.json\tok\n",
+        encoding="utf-8",
+    )
+    assert any("regresses" in v for v in trail_validator.validate_trail(bad_ts).violations)
+
+    bad_fmt = tmp_path / "bad_fmt.tsv"
+    bad_fmt.write_text(
+        "ts\tphase\tdecision\twhy\tevidence\tresult\n"
+        "2026-12-17T00:00:00Z\tinit\t[link](https://example.test)\t=CMD()\treceipts/r.json\tok\n",
+        encoding="utf-8",
+    )
+    fmt_errs = trail_validator.validate_trail(bad_fmt).violations
+    assert any("markdown links" in v for v in fmt_errs)
+    assert any("formula" in v for v in fmt_errs)
+
+    tampered = tmp_path / "tampered.tsv"
+    tampered.write_text(
+        "ts\tphase\tdecision\twhy\tevidence\tresult\n"
+        "2026-12-17T00:00:00Z\tinit\tEdited history\tAudit trail\treceipts/run1.json\tok\n",
+        encoding="utf-8",
+    )
+    assert any(
+        "append-only" in v
+        for v in trail_validator.validate_trail(tampered, base_path=base_tsv).violations
+    )
+
+    draft_tsv = tmp_path / "draft.tsv"
+    draft_tsv.write_text(
+        "ts\tphase\tdecision\twhy\tevidence\tresult\n"
+        "2026-12-17T00:00:00Z\tplan\tPick design\tReview\tdocs/arch_proposal.md\tok\n"
+        "2026-12-17T00:01:00Z\tplan\tPick design\tReview\tdraft-notes.txt\tok\n",
+        encoding="utf-8",
+    )
+    draft_errs = trail_validator.validate_trail(draft_tsv, check_receipts=True).violations
+    assert len(draft_errs) == 2
+
+
+def test_bootstrap_guardrails_is_idempotent_and_preserves_existing_ledger(tmp_path: Path) -> None:
+    repo = tmp_path / "boot-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+
+    first = bootstrap_guardrails.bootstrap_repository(repo)
+    assert set(first.created) == {
+        ".githooks/pre-commit",
+        "policy/exceptions.json",
+        "policy/guardrails.json",
+    }
+    assert first.hooks_path == ".githooks"
+
+    hook_val = subprocess.run(
+        ["git", "-C", str(repo), "config", "--local", "--get", "core.hooksPath"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert hook_val == ".githooks"
+
+    now = datetime.now(timezone.utc)
+    (repo / "policy" / "exceptions.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "max_concurrent_open": 2,
+                "exceptions": [
+                    {
+                        "id": "KEEP-ME",
+                        "scope": "scripts/package-plugin.sh",
+                        "check": "package-plugin-agy-cli",
+                        "reason": "Kept across idempotent runs.",
+                        "owner_notified": True,
+                        "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "expires_at": (now + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "rectification_plan": "Done soon.",
+                        "status": "open",
+                    }
+                ],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    second = bootstrap_guardrails.bootstrap_repository(repo)
+    assert second.created == ()
+    assert second.updated == ()
+    assert "KEEP-ME" in (repo / "policy" / "exceptions.json").read_text(encoding="utf-8")
+
+
+def test_kms_verify_round_trip_and_committed_public_key(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    committed_pem = (REPO_ROOT / "tools" / "guardrails" / "ci-signer-pub.pem").read_bytes()
+    committed_key = serialization.load_pem_public_key(committed_pem)
+    assert isinstance(committed_key, ec.EllipticCurvePublicKey)
+    assert isinstance(committed_key.curve, ec.SECP256R1)
+
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_pem = priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    payload = b"artifact-release-digest=abc123\n"
+    sig_der = priv.sign(payload, ec.ECDSA(hashes.SHA256()))
+
+    art_path = tmp_path / "artifact.txt"
+    pub_path = tmp_path / "pub.pem"
+    sig_path = tmp_path / "sig.bin"
+    b64_path = tmp_path / "sig.b64"
+    art_path.write_bytes(payload)
+    pub_path.write_bytes(pub_pem)
+    sig_path.write_bytes(sig_der)
+    b64_path.write_bytes(base64.b64encode(sig_der))
+
+    for backend in ("cryptography", "openssl"):
+        if backend == "openssl" and shutil.which("openssl") is None:
+            continue
+        ok_res = kms_verify.verify_files(art_path, sig_path, pub_path, backend=backend)
+        assert ok_res.ok, ok_res.detail
+        ok_b64 = kms_verify.verify_files(art_path, b64_path, pub_path, backend=backend)
+        assert ok_b64.ok, ok_b64.detail
+
+        tampered = tmp_path / "tampered.txt"
+        tampered.write_bytes(b"tampered\n")
+        bad_res = kms_verify.verify_files(tampered, sig_path, pub_path, backend=backend)
+        assert not bad_res.ok
+
+
+def test_sync_runners_detects_drift_and_syncs_cleanly(tmp_path: Path) -> None:
+    live_report = sync_runners.check_or_sync_runners(target_root=REPO_ROOT, sync=False)
+    assert live_report.ok, live_report.to_dict()
+
+    fake_repo = tmp_path / "target-repo"
+    (fake_repo / "h2f" / "formal" / "lib").mkdir(parents=True)
+    drifted = sync_runners.check_or_sync_runners(target_root=fake_repo, sync=False)
+    assert not drifted.ok
+    assert all(f.status == "missing" for f in drifted.files)
+
+    synced = sync_runners.check_or_sync_runners(target_root=fake_repo, sync=True)
+    assert synced.ok
+    assert (fake_repo / "h2f" / "formal" / "lib" / "tlc.sh").is_file()
+    assert (fake_repo / "h2f" / "formal" / "lib" / "check_statecharts.py").is_file()
+
+
+def test_package_plugin_sh_excludes_guardrails_and_fails_closed_without_agy(tmp_path: Path) -> None:
+    pkg_script = REPO_ROOT / "scripts" / "package-plugin.sh"
+    no_agy_path = os.pathsep.join(
+        p for p in os.environ.get("PATH", "").split(os.pathsep) if p and not (Path(p) / "agy").exists()
+    )
+    env = dict(os.environ)
+    env["PATH"] = no_agy_path
+
+    res_fail = subprocess.run(
+        ["bash", str(pkg_script), "--test"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fail.returncode != 0
+    assert "failing closed" in res_fail.stderr
+
+    expired_exc = tmp_path / "expired.json"
+    expired_exc.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "max_concurrent_open": 2,
+                "exceptions": [
+                    {
+                        "id": "EXC-OLD",
+                        "scope": "scripts/package-plugin.sh",
+                        "check": "package-plugin-agy-cli",
+                        "reason": "Old expired waiver.",
+                        "owner_notified": True,
+                        "created_at": "2020-01-01T00:00:00Z",
+                        "expires_at": "2020-01-10T00:00:00Z",
+                        "rectification_plan": "Upgrade.",
+                        "status": "open",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_expired = subprocess.run(
+        [
+            "bash",
+            str(pkg_script),
+            "--test",
+            "--allow-missing-agy",
+            "--exception-id",
+            "EXC-OLD",
+            "--exceptions-file",
+            str(expired_exc),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_expired.returncode != 0
+
+    import zipfile
+
+    out_dir = tmp_path / "pkg-out"
+    res_build = subprocess.run(
+        ["bash", str(pkg_script), "--output-dir", str(out_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_build.returncode == 0, res_build.stdout + res_build.stderr
+    zips = list(out_dir.glob("*.zip"))
+    assert len(zips) == 1
+    with zipfile.ZipFile(zips[0]) as zf:
+        names = zf.namelist()
+    for forbidden_prefix in ("tools/", "policy/", ".githooks/", ".agystack-cloud-policy.json"):
+        assert not any(n == forbidden_prefix.rstrip("/") or n.startswith(forbidden_prefix) for n in names)
+
+
+def test_verification_manifest_discovers_watch_pr_hooks_and_guardrails() -> None:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import verification_manifest
+
+    discovered = set(verification_manifest.discover_runtime_modules(REPO_ROOT))
+    for expected in (
+        "skills/poteto-mode/scripts/watch-pr/cli.ts",
+        "skills/poteto-mode/scripts/watch-pr/github.ts",
+        "skills/poteto-mode/scripts/watch-pr/watch-pr",
+        "skills/poteto-mode/scripts/hooks/pre_tool_safety.py",
+        "tools/guardrails/win_compat.py",
+        "tools/guardrails/windows_portability_ast.py",
+        "tools/guardrails/policy_exceptions.py",
+        "tools/guardrails/trail_validator.py",
+        "tools/guardrails/bootstrap_guardrails.py",
+        "tools/guardrails/kms_verify.py",
+        "tools/guardrails/formal_runner/tlc.sh",
+        "tools/guardrails/formal_runner/check_statecharts.py",
+        "tools/guardrails/formal_runner/sync_runners.py",
+    ):
+        assert expected in discovered, f"{expected} missing from discover_runtime_modules"
+    for excluded in (
+        "skills/poteto-mode/scripts/watch-pr/cli.test.ts",
+        "skills/poteto-mode/scripts/watch-pr/github.test.ts",
+        "skills/poteto-mode/scripts/watch-pr/fakes.test-helper.ts",
+        "skills/poteto-mode/scripts/watch-pr/types.compile.ts",
+    ):
+        assert excluded not in discovered, f"{excluded} must not be discovered as runtime module"
+
+
+def test_check_upstream_purity_scans_tools_for_pii_and_local_paths(tmp_path: Path) -> None:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import check_upstream_purity
+
+    assert not check_upstream_purity._scan_tools_public_safety(REPO_ROOT, None)
+
+    fake_repo = tmp_path / "pii-repo"
+    (fake_repo / "tools" / "guardrails").mkdir(parents=True)
+    bad_file = fake_repo / "tools" / "guardrails" / "leak.py"
+    bad_file.write_text(
+        'OWNER = "alice@gmail.com"\nLOCAL = "/Users/alice/work"\n',
+        encoding="utf-8",
+    )
+    hits = check_upstream_purity._scan_tools_public_safety(fake_repo, None)
+    assert len(hits) == 2
+    assert any("gmail.com" in h for h in hits)
+    assert any("/Users/alice" in h for h in hits)
+

@@ -635,6 +635,9 @@ def check_pstack_base_parity(
                     f"Invalid SHA-256 entry for {rel_posix}: {expected_sha!r}"
                 )
                 continue
+            if target_ref is None and (repo_root / rel_posix).is_symlink():
+                violations.append(f"Symlinked base file not allowed: {rel_posix}")
+                continue
             data = _read_target_bytes(
                 repo_root, rel_posix, target_ref, object_reader=active_reader
             )
@@ -1606,6 +1609,85 @@ def _validate_models_block(
     return violations
 
 
+_TOOLS_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+_TOOLS_ALLOWED_EMAIL_DOMAINS: frozenset[str] = frozenset(
+    {"example.com", "example.test", "example.org", "users.noreply.github.com", "antigravity.google"}
+)
+_TOOLS_LOCAL_USER_PATH_RE = re.compile(
+    r"(?:/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)"
+)
+
+
+def _scan_tools_public_safety(
+    repo_root: Path,
+    target_ref: str | None,
+    *,
+    object_reader: _GitBatchObjectReader | None = None,
+) -> list[str]:
+    violations: list[str] = []
+    files: list[tuple[str, bytes]] = []
+    allowed_suffixes = (".py", ".sh", ".md", ".json", ".pem", ".yml", ".yaml", ".txt")
+
+    if target_ref is None:
+        tools_dir = repo_root / "tools"
+        if not tools_dir.is_dir() or tools_dir.is_symlink():
+            return violations
+        for dirpath, dirnames, filenames in os.walk(tools_dir, followlinks=False):
+            cur = Path(dirpath)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in {"__pycache__", ".pytest_cache", "node_modules"}
+                and not (cur / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if not fname.endswith(allowed_suffixes):
+                    continue
+                fp = cur / fname
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                rel = fp.relative_to(repo_root).as_posix()
+                files.append((rel, fp.read_bytes()))
+    else:
+        proc = _run_git(
+            repo_root,
+            ["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", target_ref, "--", "tools"],
+            check=False,
+        )
+        if proc.returncode != 0:
+            return violations
+        rel_paths = [
+            p
+            for p in sorted(proc.stdout.split("\x00"))
+            if p and p.endswith(allowed_suffixes) and "__pycache__" not in p.split("/")
+        ]
+        with _use_object_reader(repo_root, object_reader) as active_reader:
+            for rel in rel_paths:
+                blob = active_reader.read_blob(target_ref, rel)
+                if blob is not None:
+                    files.append((rel, blob))
+
+    for rel, raw_bytes in files:
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        display_rel = _display_path(rel)
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in _TOOLS_EMAIL_RE.finditer(line):
+                domain = match.group(1).lower()
+                if domain not in _TOOLS_ALLOWED_EMAIL_DOMAINS:
+                    violations.append(
+                        f"{display_rel}:{lineno}: personal/non-synthetic email domain {domain!r} in tools/"
+                    )
+            path_match = _TOOLS_LOCAL_USER_PATH_RE.search(line)
+            if path_match:
+                violations.append(
+                    f"{display_rel}:{lineno}: machine-local user path {path_match.group(0)!r} in tools/"
+                )
+    return violations
+
+
 def check_model_and_overlay_purity(
     *,
     repo_root: Path,
@@ -1736,6 +1818,12 @@ def check_model_and_overlay_purity(
                     f"{display_rel}:{lineno}: stale Gemini-4 panel translation claim ({panel_match.group(0)!r}); "
                     'delegate to setup_runtime.py --resolve-models (["pro", "pro", "flash"])'
                 )
+
+    violations.extend(
+        _scan_tools_public_safety(
+            repo_root, target_ref, object_reader=object_reader
+        )
+    )
 
     if violations:
         return CheckResult(

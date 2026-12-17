@@ -3231,6 +3231,169 @@ describe("interrogate hardening fixes", () => {
       "rest-issue-comment:5",
     ]);
   });
-});
 
+  it("falls back to actions/runs and /jobs when commits/check-runs returns 403 and tracks unobservable PRs", async () => {
+    let checkRunsAllowed = false;
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "pr" && argv[2] === "checks",
+        reply: () => ({ code: 8, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCheckRollup"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-403-jobs" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-403-jobs/check-runs?per_page=100&page=1",
+        reply: () =>
+          checkRunsAllowed
+            ? {
+                stdout: {
+                  check_runs: [
+                    {
+                      id: 10,
+                      name: "Cursor Bugbot",
+                      status: "completed",
+                      conclusion: "success",
+                      html_url: "https://github.com/owner/repo/runs/10",
+                    },
+                  ],
+                },
+              }
+            : {
+                code: 1,
+                stderr: "gh: Resource not accessible by integration (HTTP 403)",
+              },
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-403-jobs&per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            workflow_runs: [
+              {
+                id: 880,
+                workflow_id: 12,
+                name: "CI",
+                run_number: 1,
+                run_attempt: 1,
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/880",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs/880/jobs?per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            jobs: [
+              {
+                id: 1,
+                name: "unit-tests",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/880/job/1",
+                workflow_name: "CI",
+              },
+              {
+                id: 2,
+                name: "lint",
+                status: "completed",
+                conclusion: "success",
+                html_url: "https://github.com/owner/repo/actions/runs/880/job/2",
+                workflow_name: "CI",
+              },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-403-jobs/status?per_page=100",
+        reply: () => ({ stdout: { state: "pending", statuses: [] } }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    const read = await resolveChecks(reader, context);
+    expect(read.source).toBe("graphql-rollup");
+    expect(read.checks).toEqual([
+      {
+        name: "unit-tests",
+        description: "",
+        link: "https://github.com/owner/repo/actions/runs/880/job/1",
+        workflow: "CI",
+        kind: "passed",
+        reportedState: "SUCCESS",
+      },
+      {
+        name: "lint",
+        description: "",
+        link: "https://github.com/owner/repo/actions/runs/880/job/2",
+        workflow: "CI",
+        kind: "passed",
+        reportedState: "SUCCESS",
+      },
+    ]);
+    expect(reader.hasUnobservableExternalChecks(context.number)).toBe(true);
+    expect(reader.anyUnobservableExternalChecks()).toBe(true);
+
+    checkRunsAllowed = true;
+    await resolveChecks(reader, context);
+    expect(reader.hasUnobservableExternalChecks(context.number)).toBe(false);
+    expect(reader.anyUnobservableExternalChecks()).toBe(false);
+  });
+
+  it("fails closed when check-runs is 403 and no Actions runs or statuses exist", async () => {
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "pr" && argv[2] === "checks",
+        reply: () => ({ code: 8, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCheckRollup"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-empty-403" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-empty-403/check-runs?per_page=100&page=1",
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-empty-403&per_page=100&page=1",
+        reply: () => ({ stdout: { workflow_runs: [] } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-empty-403/status?per_page=100",
+        reply: () => ({ code: 1, stderr: "Resource not accessible by integration" }),
+      },
+    ]);
+
+    const reader = new GhGitHubReader(runner);
+    await expect(resolveChecks(reader, context)).rejects.toBeInstanceOf(ChecksUnavailable);
+    expect(reader.hasUnobservableExternalChecks(context.number)).toBe(true);
+  });
+});
 

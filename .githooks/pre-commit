@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -z "$REPO_ROOT" ]; then
+    HOOK_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && (pwd -W 2>/dev/null || pwd))"
+    REPO_ROOT="$(CDPATH='' cd -- "$HOOK_DIR/.." && (pwd -W 2>/dev/null || pwd))"
+fi
+
+find_python() {
+    for cmd in python3 python; do
+        if command -v "$cmd" >/dev/null 2>&1 && "$cmd" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+            printf '%s' "$cmd"
+            return 0
+        fi
+    done
+    if command -v py >/dev/null 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        printf '%s' "py -3"
+        return 0
+    fi
+    return 1
+}
+
+PY_CMD="$(find_python || true)"
+if [ -z "$PY_CMD" ]; then
+    echo "ERROR: Python 3.11+ interpreter not found on PATH (tried python3, python, py -3)." >&2
+    exit 1
+fi
+
+run_py() {
+    case "$PY_CMD" in
+        "py -3") py -3 -s "$@" ;;
+        *) "$PY_CMD" -s "$@" ;;
+    esac
+}
+
+if [ -f "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" ]; then
+    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots tools
+fi
+
+if [ -f "$REPO_ROOT/tools/guardrails/policy_exceptions.py" ] && [ -f "$REPO_ROOT/policy/exceptions.json" ]; then
+    run_py "$REPO_ROOT/tools/guardrails/policy_exceptions.py" --file "$REPO_ROOT/policy/exceptions.json"
+fi
+
+if [ -f "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" ]; then
+    if [ -d "$REPO_ROOT/formal/lib" ] || [ -d "$REPO_ROOT/h2f/formal/lib" ]; then
+        run_py "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" --target-root "$REPO_ROOT" --check
+    fi
+fi

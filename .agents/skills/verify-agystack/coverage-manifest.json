@@ -16,11 +16,14 @@
     },
     "plugin-packaging": {
       "description": "package-plugin.sh zip archive build, required asset presence, and exclusion of .agents/, formal/, tests, and caches"
+    },
+    "guardrails-core": {
+      "description": "Cross-platform AST portability checks, policy exceptions ledger, trail validator, idempotent bootstrapper, formal runner parity, watch-pr 403 observability, and hook/guardrail suites"
     }
   },
   "modules": {
     "scripts/check_upstream_purity.py": {
-      "sha256": "c51d330ddb0f9af109e59e7acb437f335efdfbd833d5d94bf7fb19a5f14018c6",
+      "sha256": "cd6bf0d4ba382b76b56bb6224c501cc11ba1eb2a9c4edb75a2f24aaef4ab5839",
       "features": [
         "purity-gate"
       ],
@@ -34,7 +37,7 @@
       "formal_models": []
     },
     "scripts/package-plugin.sh": {
-      "sha256": "fe0addb46ee963d2053a73adeb15ddfc44d2797972eeb80a76a4ea7845f6634e",
+      "sha256": "6eac64cf61b4fa01208a21cc0e88191b6bf40e743b61bff42529fa30d044e6ed",
       "features": [
         "plugin-packaging"
       ],
@@ -50,7 +53,7 @@
       ]
     },
     "scripts/verification_manifest.py": {
-      "sha256": "585f48eb2e72531c4cbe9ea0850b3fd47cccd73225befee4d69275ae442c4423",
+      "sha256": "a5e1c35df5791cbc9d2a1bcb27cb86e549418ab49cba63f9af609b34581279dd",
       "features": [
         "purity-gate"
       ],
@@ -170,6 +173,69 @@
       ],
       "formal_models": []
     },
+    "skills/poteto-mode/scripts/hooks/post_tool_lint.py": {
+      "sha256": "835bd2861a1caece484c2ad0c4d4ab21df7aa3ddd2cc4343b7f9a4e08345c54d",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/hooks/pre_tool_delegation.py": {
+      "sha256": "2d4b1df135f93998566e14794a6b2482d2bce1c7c36ee41cc0b0ffb9b132085c",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/hooks/pre_tool_safety.py": {
+      "sha256": "31bf95880db42c3a2af65af1fadec3d2534c1e3805d0480dae07372de001a004",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/watch-pr/cli.ts": {
+      "sha256": "c1778a49230d65f3d556f1a0a42b6a67c33ad6a6147558b6b95b6f1d5a89ca42",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/watch-pr/github.ts": {
+      "sha256": "c718b3383d39ec08752526cca77e33eec7b12c7041b1a9e28798f3b0828b27b5",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/watch-pr/policy.ts": {
+      "sha256": "2d4823aeea788acab258ec60eb52e7b9e3a23a6649850af128d6ada5c33d7778",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/watch-pr/render.ts": {
+      "sha256": "2b709e86628d5b8fdb61f860e60ababc342b0626c67576305442cf548283a604",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/watch-pr/types.ts": {
+      "sha256": "daa66c56220bae084c18cc6d3b0a2c66c0e72206d298e40973b44ee085ce16d2",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "skills/poteto-mode/scripts/watch-pr/watch-pr": {
+      "sha256": "828ccf6f82da461cfe4eb3824a02fe71ac0909df726dd601f01c741dba0574cd",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
     "skills/setup-agystack/scripts/pre_tool_model_policy.py": {
       "sha256": "59a8ec636d6ef5845aa8d4b7880bf27fb9b0b46c6fa5b35fdecb6df566a178cf",
       "features": [
@@ -181,6 +247,76 @@
       "sha256": "000ea38bab3cf1535c54b0393d7fd73c37ae00822036348f508d6f887f135227",
       "features": [
         "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/__init__.py": {
+      "sha256": "f0e9ffcbee9bd5bf426fbddc41eb7ff56ae9abdb760847c0255d3694dac3815f",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/bootstrap_guardrails.py": {
+      "sha256": "ff30669efefbf6009221d057240acc64f961a540eea7120a244437e636e6b13c",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/formal_runner/check_statecharts.py": {
+      "sha256": "861dd003afcc4a682a4e9526ef5eee6aed0fad8f2c587bb9e54b40f6e87dcfdb",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/formal_runner/sync_runners.py": {
+      "sha256": "62ea28ed776dec03994c6d4f87b919761a532a6739651554fbe33d489913b73b",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/formal_runner/tlc.sh": {
+      "sha256": "8131d0ec22b8065484dac1feaabf46ab40584ab3de98d9e8a860ddc161533a56",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/kms_verify.py": {
+      "sha256": "6ab858800c6c2ecf76335ddca67bf63889e08b834cf58f18949779f78b11479f",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/policy_exceptions.py": {
+      "sha256": "c1d1301c8d578da2aa1823eb46f7fb09b20f8ddb71c8dd55adfc291fa6ac71b9",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/trail_validator.py": {
+      "sha256": "34f8e56706cb690ed10eba1c3a0668e5fb25c5b32b61235e13c1663dc324c8fe",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/win_compat.py": {
+      "sha256": "0f22fd09cbc91138c51392160f3702f40d3cb144e1192282ba8a94c2d0ec4cc4",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/windows_portability_ast.py": {
+      "sha256": "84e9fb2c4313d75f1ec842b2c470f1aed478e34c187517cda6862abe8e8ed2f5",
+      "features": [
+        "guardrails-core"
       ],
       "formal_models": []
     }

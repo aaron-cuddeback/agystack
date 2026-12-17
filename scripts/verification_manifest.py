@@ -354,13 +354,27 @@ def extract_python_symbol_source(text: str, symbol: str) -> tuple[str | None, st
     return None, f"symbol {symbol!r} not found"
 
 
+def _is_test_module_filename(name: str) -> bool:
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith(".test.ts")
+        or name.endswith(".test-helper.ts")
+        or name.endswith(".compile.ts")
+    )
+
+
 def discover_runtime_modules(root: Path) -> list[str]:
     modules: set[str] = set()
 
     def _walk_dir(
-        rel_base: str, exts: set[str], extra_excluded: set[str] | None = None
+        rel_base: str,
+        exts: set[str],
+        extra_excluded: set[str] | None = None,
+        exact_names: set[str] | None = None,
     ) -> None:
         excluded_top = extra_excluded or set()
+        allowed_names = exact_names or set()
         base = root / rel_base
         if base.is_symlink() or not base.is_dir():
             return
@@ -374,12 +388,12 @@ def discover_runtime_modules(root: Path) -> list[str]:
                 and not (cur / d).is_symlink()
             )
             for name in sorted(filenames):
-                if name.startswith("test_") or name.endswith("_test.py"):
+                if _is_test_module_filename(name):
                     continue
                 fp = cur / name
                 if fp.is_symlink() or not fp.is_file():
                     continue
-                if fp.suffix in exts:
+                if fp.suffix in exts or name in allowed_names:
                     modules.add(fp.relative_to(root).as_posix())
 
     _walk_dir("scripts", {".py", ".sh"})
@@ -389,6 +403,13 @@ def discover_runtime_modules(root: Path) -> list[str]:
         {".py"},
         extra_excluded={"skills", "rules", "agents"},
     )
+    _walk_dir(
+        "skills/poteto-mode/scripts/watch-pr",
+        {".ts"},
+        exact_names={"watch-pr"},
+    )
+    _walk_dir("skills/poteto-mode/scripts/hooks", {".py"})
+    _walk_dir("tools/guardrails", {".py", ".sh"})
     return sorted(modules)
 
 
@@ -637,7 +658,7 @@ def check_behavioral_manifest(
                 f"verify-manifest-schema: unsafe module path {rel_path!r} in {BEHAVIORAL_MANIFEST_REL}"
             )
             continue
-        if Path(rel_path).name.startswith("test_") or Path(rel_path).name.endswith("_test.py"):
+        if _is_test_module_filename(Path(rel_path).name):
             violations.append(
                 f"verify-manifest-schema: test file {rel_path!r} must not be mapped as a runtime module"
             )

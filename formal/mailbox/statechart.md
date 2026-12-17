@@ -3,6 +3,7 @@
 - **Spec:** `formal/mailbox/MailboxProtocol.tla`
 - **Config:** `formal/mailbox/MailboxProtocol-chart.cfg`
 - **Full Verification Config:** `formal/mailbox/MailboxProtocol.cfg` (full bounds verified by `check.sh`)
+- **Reduced Chart Bounds:** omits full fault/concurrency bounds from `formal/mailbox/MailboxProtocol.cfg` (MaxQ=1 (base 2), MaxS=1 (base 2); full bounds exceed 500 states; policy/exceptions.json waiver `EXC-MAILBOX-CHART-001`)
 - **View:** `formal/mailbox/view.mjs`
 - **Regenerate:** `skills/statechart/scripts/statechart formal/mailbox/MailboxProtocol.tla --config formal/mailbox/MailboxProtocol-chart.cfg --view formal/mailbox/view.mjs --out <out-dir>` (or `python3 -s formal/lib/check_statecharts.py --write`)
 

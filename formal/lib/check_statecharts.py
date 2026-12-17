@@ -15,12 +15,33 @@ import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypeAlias
 
-LIB_DIR = Path(__file__).resolve().parent
-if str(LIB_DIR) not in sys.path:
-    sys.path.insert(0, str(LIB_DIR))
+def _find_repo_root() -> Path:
+    here = Path(__file__).resolve()
+    for cand in here.parents:
+        if (cand / "skills" / "statechart" / "scripts" / "statechart").is_file() or (
+            cand / "formal" / "traceability.json"
+        ).is_file():
+            return cand
+    for cand in here.parents:
+        if (cand / ".git").exists():
+            return cand
+    return here.parents[2]
+
+
+REPO_ROOT = _find_repo_root()
+
+for _lib_cand in (
+    Path(__file__).resolve().parent,
+    REPO_ROOT / "formal" / "lib",
+    REPO_ROOT / "h2f" / "formal" / "lib",
+):
+    if (_lib_cand / "tla_trace.py").is_file() and str(_lib_cand) not in sys.path:
+        sys.path.insert(0, str(_lib_cand))
+        break
 
 from tla_trace import (  # noqa: E402
     EXPECTED_TLA_SHA256,
@@ -34,11 +55,11 @@ from tla_trace import (  # noqa: E402
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 TRACEABILITY_REL = "formal/traceability.json"
 STATECHART_CLI_REL = "skills/statechart/scripts/statechart"
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 STATECHART_TIMEOUT_SECONDS = 180
+_CONCURRENCY_KEYS: frozenset[str] = frozenset({"NumWorkers", "MaxS", "MaxQ"})
 
 _TLA_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CFG_KEYWORDS: dict[str, str] = {
@@ -89,6 +110,14 @@ class ParsedTlaCfg:
     malformed_sections: list[str]
 
 
+@dataclass(frozen=True)
+class DegenerateBoundDrop:
+    constant: str
+    chart_value: int
+    base_value: int
+    kind: str
+
+
 def _normalize_lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -98,6 +127,35 @@ def _is_safe_rel_path(rel: str) -> bool:
         return False
     parts = rel.split("/")
     return all(part not in {"", ".", ".."} for part in parts)
+
+
+def _resolve_formal_rel(root: Path, formal_dir: str | Path | None) -> str:
+    if formal_dir is not None:
+        raw = str(formal_dir).replace("\\", "/").strip("/")
+        cand = Path(raw)
+        if cand.is_absolute():
+            resolved_cand = cand.resolve()
+            if not resolved_cand.is_relative_to(root):
+                raise StatechartCheckError(
+                    f"--formal-dir ({resolved_cand}) must reside inside --root ({root})"
+                )
+            rel = resolved_cand.relative_to(root).as_posix()
+        else:
+            rel = raw
+        if not _is_safe_rel_path(rel):
+            raise StatechartCheckError(f"Invalid --formal-dir path: {formal_dir!r}")
+        if _has_symlink_component(root, rel):
+            raise StatechartCheckError(f"formal dir must not be or traverse a symlink: {rel}")
+        return rel
+
+    for candidate in ("formal", "h2f/formal"):
+        if (root / candidate / "traceability.json").is_file() or (root / candidate).is_dir():
+            if _has_symlink_component(root, candidate):
+                raise StatechartCheckError(
+                    f"formal dir must not be or traverse a symlink: {candidate}"
+                )
+            return candidate
+    return "formal"
 
 
 def _tokenize_tla_cfg(cfg_text: str) -> list[str]:
@@ -307,16 +365,17 @@ def parse_tla_cfg_properties(cfg_text: str) -> tuple[list[str], list[str]]:
 
 
 def _replace_atomic(src: str | Path, dst: Path) -> None:
-    attempts = 10 if getattr(sys, "platform", "") == "win32" else 1
+    is_win = getattr(sys, "platform", "") == "win32" or os.name == "nt"
+    attempts = 10 if is_win else 1
     for attempt in range(attempts):
         try:
             os.replace(src, dst)
             return
         except PermissionError:
             is_ro = dst.exists() and not os.access(dst, os.W_OK)
-            if attempt == attempts - 1 or is_ro:
+            if not is_win or attempt == attempts - 1 or is_ro:
                 raise
-            time.sleep(0.005)
+            time.sleep(0.005 * (attempt + 1))
 
 
 def _atomic_write_text(target: Path, text: str) -> None:
@@ -404,6 +463,11 @@ def resolve_statechart_cli(root: Path) -> Path:
     fallback_cli = resolved_repo_root / STATECHART_CLI_REL
     if fallback_cli.is_file():
         return fallback_cli.resolve(strict=True)
+
+    sibling_cli = root.parent / "agystack" / STATECHART_CLI_REL
+    if not _has_symlink_component(root.parent, f"agystack/{STATECHART_CLI_REL}") and sibling_cli.is_file():
+        return sibling_cli.resolve(strict=True)
+
     raise StatechartCheckError(f"Missing statechart CLI at {local_cli} or {fallback_cli}")
 
 
@@ -419,16 +483,136 @@ def _build_statechart_cmd(cli_path: Path, args: Sequence[str]) -> list[str]:
     return [str(cli_path), *args]
 
 
+def _parse_utc_ts(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _find_active_chart_waiver(
+    root: Path,
+    *,
+    slug: str,
+    formal_rel: str,
+    cfg_rel: str,
+    now: datetime | None = None,
+) -> tuple[str | None, str | None]:
+    exc_rel = "policy/exceptions.json"
+    if _has_symlink_component(root, exc_rel):
+        return None, f"{exc_rel} must not be or traverse a symlink"
+    exc_path = root / exc_rel
+    if not exc_path.is_file():
+        return None, None
+    try:
+        raw_doc: JsonValue = json.loads(exc_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"invalid {exc_rel}: {exc}"
+    if not isinstance(raw_doc, dict):
+        return None, f"{exc_rel} root must be an object"
+    sv = raw_doc.get("schema_version")
+    if type(sv) is not int or sv != 1:
+        return None, f"{exc_rel} schema_version must be 1"
+    raw_cap = raw_doc.get("max_concurrent_open", 2)
+    if type(raw_cap) is not int or raw_cap < 1 or raw_cap > 2:
+        return None, f"{exc_rel} max_concurrent_open must be in 1..2"
+    entries = raw_doc.get("exceptions")
+    if not isinstance(entries, list):
+        return None, f"{exc_rel} exceptions must be a list"
+
+    cur_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    open_count = 0
+    matched_id: str | None = None
+    allowed_scopes = {slug, f"{formal_rel}/{slug}", cfg_rel, f"{formal_rel}/*"}
+    allowed_checks = {"statechart-degenerate-bounds", "degenerate-bounds", "statechart"}
+
+    for item in entries:
+        if not isinstance(item, dict):
+            return None, f"{exc_rel} contains non-object exception entry"
+        if item.get("status") != "open":
+            continue
+        open_count += 1
+        exc_id = item.get("id")
+        scope = item.get("scope")
+        check = item.get("check")
+        reason = item.get("reason")
+        plan = item.get("rectification_plan")
+        notified = item.get("owner_notified")
+        created_dt = _parse_utc_ts(item.get("created_at"))
+        expires_dt = _parse_utc_ts(item.get("expires_at"))
+        if (
+            not isinstance(exc_id, str)
+            or not exc_id.strip()
+            or not isinstance(scope, str)
+            or not isinstance(check, str)
+            or not isinstance(reason, str)
+            or not isinstance(plan, str)
+            or not plan.strip()
+            or notified is not True
+            or created_dt is None
+            or expires_dt is None
+        ):
+            continue
+        if expires_dt < created_dt or (expires_dt - created_dt) > timedelta(days=14):
+            continue
+        if cur_now > expires_dt:
+            continue
+        if scope.strip() in allowed_scopes and check.strip() in allowed_checks and "500" in reason:
+            matched_id = exc_id.strip()
+
+    if open_count > raw_cap:
+        return None, f"{exc_rel} open count {open_count} exceeds max_concurrent_open ({raw_cap})"
+    return matched_id, None
+
+
+def _is_degenerate_drop(key: str, base_val: int, chart_val: int) -> str | None:
+    lower = key.lower()
+    if "fault" in lower and base_val >= 1 and chart_val == 0:
+        return "fault"
+    if (key in _CONCURRENCY_KEYS or "worker" in lower or "actor" in lower) and base_val >= 2 and chart_val <= 1:
+        return "concurrency"
+    return None
+
+
+def _format_drops(drops: Sequence[DegenerateBoundDrop]) -> str:
+    return ", ".join(f"{d.constant}={d.chart_value} (base {d.base_value})" for d in drops)
+
+
+def _header_discloses_drops(
+    md_text: str,
+    drops: Sequence[DegenerateBoundDrop],
+) -> bool:
+    if not drops:
+        return True
+    fence_idx = md_text.find("```mermaid")
+    header = md_text if fence_idx == -1 else md_text[:fence_idx]
+    lower_header = header.lower()
+    if "reduced chart bounds" not in lower_header and "omit" not in lower_header:
+        return False
+    return all(d.constant in header and str(d.base_value) in header for d in drops)
+
+
 def _render_canonical_statechart(
     *,
     root: Path,
     slug: str,
+    formal_rel: str,
     spec_rel: str,
     cfg_rel: str,
     base_cfg_rel: str,
     view_rel: str,
     jar_path: Path,
     cli_path: Path,
+    degenerate_drops: Sequence[DegenerateBoundDrop] = (),
+    justification_note: str | None = None,
 ) -> str:
     spec_path = root / spec_rel
     cfg_path = root / cfg_rel
@@ -487,14 +671,23 @@ def _render_canonical_statechart(
             if cfg_rel != base_cfg_rel
             else ""
         )
+        reduced_bounds_line = ""
+        if degenerate_drops:
+            note_suffix = f"; {justification_note}" if justification_note else ""
+            reduced_bounds_line = (
+                f"- **Reduced Chart Bounds:** omits full fault/concurrency bounds from "
+                f"`{base_cfg_rel}` ({_format_drops(degenerate_drops)}; "
+                f"full bounds exceed 500 states{note_suffix})\n"
+            )
         return (
             f"# Verified TLC Model: `{slug}`\n\n"
             f"- **Spec:** `{spec_rel}`\n"
             f"- **Config:** `{cfg_rel}`\n"
             f"{full_cfg_line}"
+            f"{reduced_bounds_line}"
             f"- **View:** `{view_rel}`\n"
             f"- **Regenerate:** `{regen_cmd}` "
-            "(or `python3 -s formal/lib/check_statecharts.py --write`)\n\n"
+            f"(or `python3 -s {formal_rel}/lib/check_statecharts.py --write`)\n\n"
             f"```mermaid\n{chart_mmd}\n```\n\n"
             f"{report_md}\n"
         )
@@ -502,20 +695,27 @@ def _render_canonical_statechart(
 
 def _check_chart_cfg_parity(
     *,
+    root: Path,
+    formal_rel: str,
     slug: str,
     cfg_rel: str,
     cfg_path: Path,
     base_cfg_rel: str,
     base_cfg_path: Path,
     model_cfg: dict[str, JsonValue],
-) -> list[str]:
+    now: datetime | None = None,
+) -> tuple[list[str], list[DegenerateBoundDrop], str | None]:
     errs: list[str] = []
+    drops: list[DegenerateBoundDrop] = []
+    justification_note: str | None = None
+    trace_rel = f"{formal_rel}/traceability.json"
+
     safety_raw = model_cfg.get("safety_invariants")
     liveness_raw = model_cfg.get("liveness_properties")
     if not isinstance(safety_raw, list) or not all(isinstance(x, str) for x in safety_raw):
-        return [f"{slug}: safety_invariants list missing in {TRACEABILITY_REL}"]
+        return [f"{slug}: safety_invariants list missing in {trace_rel}"], drops, justification_note
     if not isinstance(liveness_raw, list) or not all(isinstance(x, str) for x in liveness_raw):
-        return [f"{slug}: liveness_properties list missing in {TRACEABILITY_REL}"]
+        return [f"{slug}: liveness_properties list missing in {trace_rel}"], drops, justification_note
 
     reg_invs = {x for x in safety_raw if isinstance(x, str)}
     reg_props = {x for x in liveness_raw if isinstance(x, str)}
@@ -585,7 +785,7 @@ def _check_chart_cfg_parity(
                 f"{slug}: {cfg_rel} ACTION_CONSTRAINT {parsed_cfg.action_constraints} != "
                 f"{base_cfg_rel} {base_parsed.action_constraints}"
             )
-        if parsed_cfg.view != base_parsed.view:
+        if parsed_cfg.view != base_parsed.view and parsed_cfg.view is None:
             errs.append(
                 f"{slug}: {cfg_rel} VIEW {parsed_cfg.view!r} != {base_cfg_rel} {base_parsed.view!r}"
             )
@@ -647,36 +847,84 @@ def _check_chart_cfg_parity(
                         f"{slug}: {cfg_rel} CONSTANT {key} = {c_val} exceeds "
                         f"{base_cfg_rel} bound {b_val}"
                     )
-                elif b_val >= 1 and c_val < 1 and "Fault" not in key:
-                    errs.append(
-                        f"{slug}: {cfg_rel} CONSTANT {key} = {c_val} must be >= 1 "
-                        f"when {base_cfg_rel} bound is {b_val}"
-                    )
+                else:
+                    drop_kind = _is_degenerate_drop(key, b_val, c_val)
+                    if drop_kind is not None:
+                        drops.append(
+                            DegenerateBoundDrop(
+                                constant=key,
+                                chart_value=c_val,
+                                base_value=b_val,
+                                kind=drop_kind,
+                            )
+                        )
+                    elif b_val >= 1 and c_val < 1 and "fault" not in key.lower():
+                        errs.append(
+                            f"{slug}: {cfg_rel} CONSTANT {key} = {c_val} must be >= 1 "
+                            f"when {base_cfg_rel} bound is {b_val}"
+                        )
             elif c_rhs != b_rhs:
                 errs.append(
                     f"{slug}: {cfg_rel} CONSTANT {key} value {' '.join(c_rhs)!r} differs from "
                     f"{base_cfg_rel} {' '.join(b_rhs)!r}"
                 )
-    return errs
+
+        if drops:
+            has_view = parsed_cfg.view is not None and bool(parsed_cfg.view.strip())
+            waiver_id, waiver_err = _find_active_chart_waiver(
+                root,
+                slug=slug,
+                formal_rel=formal_rel,
+                cfg_rel=cfg_rel,
+                now=now,
+            )
+            if waiver_err is not None:
+                errs.append(f"{slug}: {waiver_err}")
+            if has_view and waiver_id is not None:
+                justification_note = f"VIEW `{parsed_cfg.view}` + waiver `{waiver_id}`"
+            elif has_view:
+                justification_note = f"VIEW `{parsed_cfg.view}` reduction"
+            elif waiver_id is not None:
+                justification_note = f"policy/exceptions.json waiver `{waiver_id}`"
+            else:
+                errs.append(
+                    f"{slug}: {cfg_rel} drops fault/concurrency bounds ({_format_drops(drops)}) "
+                    f"from {base_cfg_rel} without a VIEW reduction or active policy/exceptions.json "
+                    "waiver justifying >500 states"
+                )
+        elif parsed_cfg.view != base_parsed.view:
+            errs.append(
+                f"{slug}: {cfg_rel} VIEW {parsed_cfg.view!r} != {base_cfg_rel} {base_parsed.view!r}"
+            )
+
+    return errs, drops, justification_note
 
 
-def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool, list[str]]:
+def check_or_write_statecharts(
+    root: Path,
+    *,
+    write: bool = False,
+    formal_dir: str | Path | None = None,
+    now: datetime | None = None,
+) -> tuple[bool, list[str]]:
     root = root.resolve()
-    if _has_symlink_component(root, TRACEABILITY_REL):
-        return False, [f"{TRACEABILITY_REL} must not be or traverse a symlink"]
-    trace_path = root / TRACEABILITY_REL
+    formal_rel = _resolve_formal_rel(root, formal_dir)
+    trace_rel = f"{formal_rel}/traceability.json"
+    if _has_symlink_component(root, trace_rel):
+        return False, [f"{trace_rel} must not be or traverse a symlink"]
+    trace_path = root / trace_rel
     if not trace_path.is_file():
-        return False, [f"Missing {TRACEABILITY_REL}"]
+        return False, [f"Missing {trace_rel}"]
 
     try:
         trace_doc: JsonValue = json.loads(trace_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return False, [f"Invalid {TRACEABILITY_REL}: {exc}"]
+        return False, [f"Invalid {trace_rel}: {exc}"]
     if not isinstance(trace_doc, dict):
-        return False, [f"{TRACEABILITY_REL} root must be a JSON object"]
+        return False, [f"{trace_rel} root must be a JSON object"]
     models = trace_doc.get("models")
     if not isinstance(models, dict) or not models:
-        return False, [f"{TRACEABILITY_REL} missing non-empty models object"]
+        return False, [f"{trace_rel} missing non-empty models object"]
 
     jar_path = resolve_tla_jar()
     cli_path = resolve_statechart_cli(root)
@@ -685,7 +933,7 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
 
     for slug, model_cfg in sorted(models.items()):
         if SLUG_RE.fullmatch(slug) is None:
-            messages.append(f"invalid model slug {slug!r} in {TRACEABILITY_REL}")
+            messages.append(f"invalid model slug {slug!r} in {trace_rel}")
             ok = False
             continue
         if not isinstance(model_cfg, dict):
@@ -693,7 +941,7 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
             ok = False
             continue
 
-        model_prefix = f"formal/{slug}/"
+        model_prefix = f"{formal_rel}/{slug}/"
         spec_rel = model_cfg.get("spec")
         base_cfgs = model_cfg.get("base_cfgs")
         if (
@@ -738,13 +986,16 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
 
         cfg_rel = chart_cfg_rel if chart_cfg_path.is_file() else base_cfg_rel
         try:
-            parity_errors = _check_chart_cfg_parity(
+            parity_errors, drops, justification_note = _check_chart_cfg_parity(
+                root=root,
+                formal_rel=formal_rel,
                 slug=slug,
                 cfg_rel=cfg_rel,
                 cfg_path=root / cfg_rel,
                 base_cfg_rel=base_cfg_rel,
                 base_cfg_path=root / base_cfg_rel,
                 model_cfg=model_cfg,
+                now=now,
             )
         except (StatechartCheckError, OSError, UnicodeDecodeError) as exc:
             messages.append(f"{slug}: {exc}")
@@ -768,16 +1019,35 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
             continue
         target_path = root / target_rel
 
+        if not write and target_path.is_file() and drops:
+            try:
+                existing_text = _normalize_lf(target_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError) as exc:
+                messages.append(f"{slug}: failed to read {target_rel}: {exc}")
+                ok = False
+                continue
+            if not _header_discloses_drops(existing_text, drops):
+                messages.append(
+                    f"{slug}: {target_rel} header does not disclose reduced chart bounds "
+                    f"({_format_drops(drops)}); run {sys.executable} -s "
+                    f"{formal_rel}/lib/check_statecharts.py --write"
+                )
+                ok = False
+                continue
+
         try:
             canonical = _render_canonical_statechart(
                 root=root,
                 slug=slug,
+                formal_rel=formal_rel,
                 spec_rel=spec_rel,
                 cfg_rel=cfg_rel,
                 base_cfg_rel=base_cfg_rel,
                 view_rel=view_rel,
                 jar_path=jar_path,
                 cli_path=cli_path,
+                degenerate_drops=drops,
+                justification_note=justification_note,
             )
         except (
             StatechartCheckError,
@@ -802,7 +1072,7 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
         if not target_path.is_file():
             messages.append(
                 f"{slug}: missing {target_rel}; "
-                f"run {sys.executable} -s formal/lib/check_statecharts.py --write"
+                f"run {sys.executable} -s {formal_rel}/lib/check_statecharts.py --write"
             )
             ok = False
             continue
@@ -824,7 +1094,7 @@ def check_or_write_statecharts(root: Path, *, write: bool = False) -> tuple[bool
             )
             messages.append(
                 f"{slug}: {target_rel} drifted; "
-                f"run {sys.executable} -s formal/lib/check_statecharts.py --write\n{diff}"
+                f"run {sys.executable} -s {formal_rel}/lib/check_statecharts.py --write\n{diff}"
             )
             ok = False
         else:
@@ -844,6 +1114,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="DIR",
         help="Repository root directory.",
     )
+    parser.add_argument(
+        "--formal-dir",
+        default=None,
+        help="Formal directory relative to --root (auto-detects formal/ vs h2f/formal/).",
+    )
+    parser.add_argument(
+        "--now",
+        default=None,
+        help="Optional UTC ISO-8601 timestamp for deterministic policy waiver checks.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--check",
@@ -861,9 +1141,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     root_arg: Path = args.root
     write_flag: bool = bool(args.write)
     root = root_arg.resolve()
+    parsed_now: datetime | None = None
+    if args.now is not None:
+        parsed_now = _parse_utc_ts(args.now)
+        if parsed_now is None:
+            sys.stderr.write(f"statechart freshness check error: invalid --now {args.now!r}\n")
+            return 2
 
     try:
-        ok, messages = check_or_write_statecharts(root, write=write_flag)
+        ok, messages = check_or_write_statecharts(
+            root,
+            write=write_flag,
+            formal_dir=args.formal_dir,
+            now=parsed_now,
+        )
     except (StatechartCheckError, OSError, UnicodeDecodeError, ValueError) as exc:
         sys.stderr.write(f"statechart freshness check error: {exc}\n")
         return 1
