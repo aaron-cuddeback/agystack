@@ -43,8 +43,17 @@ def test_guarded_env_forces_cloudsdk_gce_metadata_disabled(
     assert env_default["CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK"] == "true"
 
     monkeypatch.setenv("CLOUDSDK_CORE_CHECK_GCE_METADATA", "true")
+    monkeypatch.setenv("CLOUDSDK_AUTH_ACCESS_TOKEN", "fake-tok")
+    monkeypatch.setenv("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", "/tmp/fake-tok-file")
+    monkeypatch.setenv("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", "/tmp/fake-cred.json")
     env_override = mod._guarded_env(guard_dir, net_log)
     assert env_override["CLOUDSDK_CORE_CHECK_GCE_METADATA"] == "false"
+    assert "CLOUDSDK_AUTH_ACCESS_TOKEN" not in env_override
+    assert "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE" not in env_override
+    assert "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE" not in env_override
+
+    env_explicit = mod._guarded_env(guard_dir, net_log, extra={"CLOUDSDK_AUTH_ACCESS_TOKEN": "explicit-ok"})
+    assert env_explicit["CLOUDSDK_AUTH_ACCESS_TOKEN"] == "explicit-ok"
 
     (guard_dir / "sitecustomize.py").write_text(mod.PY_NET_GUARD_CODE, encoding="utf-8")
     probe = subprocess.run(

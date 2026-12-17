@@ -260,6 +260,12 @@ def _guarded_env(
     extra: dict[str, str] | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ)
+    for tok_key in (
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+    ):
+        env.pop(tok_key, None)
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
         f"{guard_dir}{os.pathsep}{existing_pp}" if existing_pp else str(guard_dir)
