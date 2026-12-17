@@ -1197,7 +1197,22 @@ def main() -> None:
     work_base = Path("/workspace") if Path("/workspace").exists() else Path(tempfile.gettempdir())
     repo_dir = work_base / f"repo-task-{task_index}"
     if repo_dir.exists():
-        shutil.rmtree(repo_dir, ignore_errors=True)
+        import stat as _stat
+
+        def _handle_rm_readonly(func, path_str, _exc):
+            try:
+                os.chmod(path_str, _stat.S_IWRITE | _stat.S_IREAD)
+            except OSError:
+                pass
+            try:
+                func(path_str)
+            except OSError:
+                pass
+
+        try:
+            shutil.rmtree(repo_dir, onexc=_handle_rm_readonly)
+        except TypeError:
+            shutil.rmtree(repo_dir, onerror=_handle_rm_readonly)
     repo_dir.mkdir(parents=True, exist_ok=True)
 
     emit_milestone(task_index, "CLONING_REPO")

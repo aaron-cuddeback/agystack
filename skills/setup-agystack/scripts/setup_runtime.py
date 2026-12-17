@@ -1223,7 +1223,17 @@ def _atomic_write_text(target: Path, content: str) -> None:
             tmp.write(content)
             tmp.flush()
             os.fsync(tmp.fileno())
-        os.replace(tmp_path, target)
+        import time as _time
+
+        attempts = 5 if os.name == "nt" else 1
+        for attempt in range(attempts):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt >= attempts - 1:
+                    raise
+                _time.sleep(0.05 * (attempt + 1))
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -1999,6 +2009,7 @@ def check_hooks_registration(hooks_json_paths=None, cwd=None):
     else:
         candidates = [
             base_cwd / ".agents" / "hooks.json",
+            Path.home() / ".gemini" / "config" / "hooks.json",
             Path.home() / ".gemini" / "hooks.json",
             Path.home() / ".gemini" / "antigravity" / "hooks.json",
         ]
@@ -2014,8 +2025,8 @@ def check_hooks_registration(hooks_json_paths=None, cwd=None):
             "registered_files": [],
             "registered_hooks": [],
             "missing_hooks": list(required_hooks),
-            "warning": "No Antigravity hooks.json found at ~/.gemini/hooks.json, ~/.gemini/antigravity/hooks.json, or .agents/hooks.json",
-            "remediation": "Copy hooks.json.example to ~/.gemini/hooks.json or .agents/hooks.json to enforce PreToolUse safety and model policy.",
+            "warning": "No Antigravity hooks.json found at ~/.gemini/config/hooks.json, ~/.gemini/hooks.json, ~/.gemini/antigravity/hooks.json, or .agents/hooks.json",
+            "remediation": "Copy hooks.json.example to ~/.gemini/config/hooks.json or .agents/hooks.json to enforce PreToolUse safety and model policy.",
             "required": False,
         }
 
@@ -2349,12 +2360,40 @@ def build_and_deploy_worker(project_id, region, image_tag, scripts_dir, job_name
         ".venv",
         "venv",
     }
+    def _is_junction(p: Path) -> bool:
+        if os.name == "nt":
+            is_junc = getattr(os.path, "isjunction", None)
+            if callable(is_junc):
+                return bool(is_junc(p))
+        return False
+
+    def _is_link_or_junction(p: Path) -> bool:
+        return p.is_symlink() or _is_junction(p)
+
+    def _on_rm_err(func, path_str, _exc):
+        import stat as _stat
+
+        try:
+            os.chmod(path_str, _stat.S_IWRITE | _stat.S_IREAD)
+        except OSError:
+            pass
+        try:
+            func(path_str)
+        except OSError:
+            pass
+
+    def _rmtree_safe(target_p: Path) -> None:
+        try:
+            shutil.rmtree(target_p, onexc=_on_rm_err)
+        except TypeError:
+            shutil.rmtree(target_p, onerror=_on_rm_err)
+
     try:
         for folder in ("skills", "rules", "agents"):
             dst = scripts_path / folder
-            if dst.exists() or dst.is_symlink():
-                if dst.is_dir() and not dst.is_symlink():
-                    shutil.rmtree(dst, ignore_errors=True)
+            if dst.exists() or _is_link_or_junction(dst):
+                if dst.is_dir() and not _is_link_or_junction(dst):
+                    _rmtree_safe(dst)
                 else:
                     dst.unlink(missing_ok=True)
             src = (plugin_root / folder) if plugin_root is not None else None
@@ -2394,7 +2433,7 @@ def build_and_deploy_worker(project_id, region, image_tag, scripts_dir, job_name
     finally:
         for staged in staged_dirs:
             try:
-                shutil.rmtree(staged, ignore_errors=True)
+                _rmtree_safe(staged)
             except Exception:
                 pass
 

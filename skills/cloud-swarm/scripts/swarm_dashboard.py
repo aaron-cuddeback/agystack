@@ -653,7 +653,15 @@ class SwarmDashboardWriter:
                 f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(temp_path, target_path)
+            attempts = 5 if os.name == "nt" else 1
+            for attempt in range(attempts):
+                try:
+                    os.replace(temp_path, target_path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt >= attempts - 1:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         except Exception:
             if os.path.exists(temp_path):
                 try:

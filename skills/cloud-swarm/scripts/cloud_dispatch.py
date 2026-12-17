@@ -10,6 +10,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -217,8 +218,9 @@ def get_gcp_access_token() -> str:
     if env_tok:
         return env_tok
     try:
+        gcloud_bin = shutil.which("gcloud") or "gcloud"
         token_cmd = subprocess.run(
-            ["gcloud", "auth", "print-access-token"],
+            [gcloud_bin, "auth", "print-access-token"],
             capture_output=True,
             text=True,
             check=False,

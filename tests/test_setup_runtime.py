@@ -20,6 +20,9 @@ def isolated_home():
         clean_env["HOME"] = tmp_home
         clean_env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
         clean_env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        clean_env.pop("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", None)
+        clean_env.pop("CLOUDSDK_AUTH_ACCESS_TOKEN", None)
+        clean_env.pop("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", None)
         with patch.dict(os.environ, clean_env, clear=True):
             yield Path(tmp_home).resolve()
 
@@ -1098,27 +1101,33 @@ class TestSetupRuntimeCheckAndFlatDiscovery(unittest.TestCase):
     def test_check_emits_headless_auth_login_with_update_adc(self, mock_run_cmd):
         mock_run_cmd.side_effect = [
             MagicMock(returncode=0, stdout="Google Cloud SDK 583.0.0\n", stderr=""),
-            MagicMock(returncode=0, stdout="\n", stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="not authenticated"),
             MagicMock(returncode=0, stdout="\n", stderr=""),
         ]
-        with patch("sys.argv", ["setup_runtime.py", "--check"]):
-            with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
-                setup_runtime.main()
+        with isolated_home():
+            with patch("sys.argv", ["setup_runtime.py", "--check"]):
+                with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
+                    setup_runtime.main()
         raw_out = mock_out.getvalue()
         payload = json.loads(raw_out)
         self.assertTrue(payload["installed"])
+        self.assertFalse(payload["authenticated"])
         self.assertIsNone(payload["account"])
         self.assertIsNone(payload["active_project"])
-        self.assertEqual(payload["auth_command"], "gcloud auth login --no-browser --update-adc")
+        self.assertEqual(payload["auth_command"], setup_runtime.REMOTE_AUTH_GUIDANCE)
+        self.assertEqual(payload["remediation"], setup_runtime.REMOTE_AUTH_GUIDANCE)
+        self.assertNotIn("gcloud auth login", raw_out)
         self.assertNotIn("--no-launch-browser", raw_out)
 
     @patch("setup_runtime.run_cmd")
     def test_check_gcloud_missing_still_emits_modern_auth_command(self, mock_run_cmd):
         mock_run_cmd.return_value = MagicMock(returncode=127, stdout="", stderr="not found")
-        res = setup_runtime.check_gcloud()
+        with isolated_home():
+            res = setup_runtime.check_gcloud()
         self.assertFalse(res["installed"])
         self.assertIsNone(res["account"])
-        self.assertEqual(res["auth_command"], "gcloud auth login --no-browser --update-adc")
+        self.assertEqual(res["auth_command"], setup_runtime.REMOTE_AUTH_GUIDANCE)
+        self.assertEqual(res["remediation"], setup_runtime.REMOTE_AUTH_GUIDANCE)
 
     def test_check_hook_contract_discovers_flat_gemini_skills(self):
         real_hook = REPO_ROOT / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py"
@@ -1263,9 +1272,9 @@ class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertFalse(res["adc_found"])
             self.assertFalse(res["required"])
-            self.assertIn("not found", res["warning"])
-            self.assertIn("gcloud auth login --no-browser --update-adc", res["remediation"])
-            self.assertIn("gcloud auth application-default set-quota-project proj-adc-1", res["remediation"])
+            self.assertIn("neither Application Default Credentials", res["warning"])
+            self.assertEqual(res["remediation"], setup_runtime.REMOTE_AUTH_GUIDANCE)
+            self.assertNotIn("gcloud auth login", res["remediation"])
 
             with patch("sys.argv", ["setup_runtime.py", "--doctor"]):
                 with patch("sys.stdout", new_callable=io.StringIO) as mock_out:

@@ -8,12 +8,25 @@ from collections.abc import Iterator
 
 import pytest
 
-_TEMP_ENV_KEYS: tuple[str, ...] = ("TMPDIR", "TEMP", "TMP")
+_ISOLATED_ENV_KEYS: tuple[str, ...] = (
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+    "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+)
 
 
 @pytest.fixture(autouse=True)
 def _reset_tempdir_and_env() -> Iterator[None]:
-    saved_env = {key: os.environ.get(key) for key in _TEMP_ENV_KEYS}
+    saved_env = {key: os.environ.get(key) for key in _ISOLATED_ENV_KEYS}
+    for key in (
+        "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+    ):
+        os.environ.pop(key, None)
     saved_tempdir = tempfile.tempdir
     try:
         yield

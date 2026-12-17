@@ -16,6 +16,32 @@ from collections.abc import Mapping, Sequence, Set as AbstractSet
 from pathlib import Path
 from typing import TypeAlias
 
+try:
+    from tools.guardrails.win_compat import atomic_replace, is_link_or_junction
+except ImportError:
+    import time
+
+    def is_junction(path: Path) -> bool:
+        if os.name == "nt":
+            is_junc = getattr(os.path, "isjunction", None)
+            if callable(is_junc):
+                return bool(is_junc(path))
+        return False
+
+    def is_link_or_junction(path: Path) -> bool:
+        return path.is_symlink() or is_junction(path)
+
+    def atomic_replace(src: Path | str, dst: Path | str) -> None:
+        attempts = 5 if os.name == "nt" else 1
+        for attempt in range(attempts):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt >= attempts - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 BEHAVIORAL_MANIFEST_REL = ".agents/skills/verify-agystack/coverage-manifest.json"
@@ -61,7 +87,7 @@ def _has_symlink_component(root: Path, rel_posix: str) -> bool:
     cur = root
     for part in Path(rel_posix).parts:
         cur = cur / part
-        if cur.is_symlink():
+        if is_link_or_junction(cur):
             return True
     return False
 
@@ -376,7 +402,7 @@ def discover_runtime_modules(root: Path) -> list[str]:
         excluded_top = extra_excluded or set()
         allowed_names = exact_names or set()
         base = root / rel_base
-        if base.is_symlink() or not base.is_dir():
+        if is_link_or_junction(base) or not base.is_dir():
             return
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
             cur = Path(dirpath)
@@ -385,13 +411,13 @@ def discover_runtime_modules(root: Path) -> list[str]:
                 for d in dirnames
                 if d not in EXCLUDED_DIRS
                 and not (cur == base and d in excluded_top)
-                and not (cur / d).is_symlink()
+                and not is_link_or_junction(cur / d)
             )
             for name in sorted(filenames):
                 if _is_test_module_filename(name):
                     continue
                 fp = cur / name
-                if fp.is_symlink() or not fp.is_file():
+                if is_link_or_junction(fp) or not fp.is_file():
                     continue
                 if fp.suffix in exts or name in allowed_names:
                     modules.add(fp.relative_to(root).as_posix())
@@ -415,16 +441,16 @@ def discover_runtime_modules(root: Path) -> list[str]:
 
 def discover_formal_model_dirs(root: Path) -> list[str]:
     formal_root = root / FORMAL_ROOT_REL
-    if formal_root.is_symlink() or not formal_root.is_dir():
+    if is_link_or_junction(formal_root) or not formal_root.is_dir():
         return []
     slugs: list[str] = []
     for child in sorted(formal_root.iterdir()):
-        if child.is_symlink() or not child.is_dir() or child.name in EXCLUDED_DIRS:
+        if is_link_or_junction(child) or not child.is_dir() or child.name in EXCLUDED_DIRS:
             continue
         if child.name == "lib":
             continue
         has_tla = any(
-            not item.is_symlink() and item.is_file() and item.suffix == ".tla"
+            not is_link_or_junction(item) and item.is_file() and item.suffix == ".tla"
             for item in child.iterdir()
         )
         if has_tla:
@@ -574,9 +600,9 @@ def check_behavioral_manifest(
     *,
     expected_feature_slugs: Sequence[str] | None = None,
 ) -> dict[str, JsonValue] | None:
-    manifest_exists = (root / BEHAVIORAL_MANIFEST_REL).exists() or (
+    manifest_exists = (root / BEHAVIORAL_MANIFEST_REL).exists() or is_link_or_junction(
         root / BEHAVIORAL_MANIFEST_REL
-    ).is_symlink()
+    )
     has_verify_skill = (root / ".agents/skills/verify-agystack").is_dir()
     has_runtime_tree = (
         (root / "scripts").is_dir()
@@ -750,9 +776,9 @@ def check_formal_traceability(
     behavioral_doc: dict[str, JsonValue] | None = None,
 ) -> dict[str, JsonValue] | None:
     discovered_models = discover_formal_model_dirs(root)
-    trace_exists = (root / FORMAL_TRACEABILITY_REL).exists() or (
+    trace_exists = (root / FORMAL_TRACEABILITY_REL).exists() or is_link_or_junction(
         root / FORMAL_TRACEABILITY_REL
-    ).is_symlink()
+    )
 
     if not trace_exists:
         if discovered_models:
@@ -795,7 +821,7 @@ def check_formal_traceability(
         )
 
     makefile_recipe: list[str] | None = None
-    if (root / "Makefile").is_file() and not (root / "Makefile").is_symlink():
+    if (root / "Makefile").is_file() and not is_link_or_junction(root / "Makefile"):
         mk_text, mk_err = _read_regular_text(root, "Makefile")
         if mk_err is None and mk_text is not None:
             makefile_recipe = _extract_makefile_target_recipe(mk_text, "test-formal")
@@ -1135,7 +1161,7 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        atomic_replace(tmp_path, target)
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -1172,7 +1198,7 @@ def worktree_status_error(root: Path) -> str | None:
 
 
 def _has_symlink_in_path(path: Path) -> bool:
-    if path.is_symlink():
+    if is_link_or_junction(path):
         return True
     system_prefixes = {
         Path("/"),
@@ -1185,14 +1211,14 @@ def _has_symlink_in_path(path: Path) -> bool:
     for parent in path.parents:
         if parent in system_prefixes:
             break
-        if parent.is_symlink():
+        if is_link_or_junction(parent):
             return True
     if not path.is_absolute():
         cur_cwd = Path.cwd()
         for parent in (cur_cwd, *cur_cwd.parents):
             if parent in system_prefixes:
                 break
-            if parent.is_symlink():
+            if is_link_or_junction(parent):
                 return True
     return False
 
@@ -1506,7 +1532,7 @@ def refresh_manifest_hashes(
     model_requirements: dict[str, tuple[int, int]] = {}
     drifted_models: dict[str, list[tuple[int, str]]] = {}
 
-    if f_path.is_symlink():
+    if is_link_or_junction(f_path):
         errors.append(f"formal update: {FORMAL_TRACEABILITY_REL} must not be a symlink")
     elif not f_path.exists():
         discovered_models = discover_formal_model_dirs(root)

@@ -1070,7 +1070,14 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
             "--vertex",
             "--project", "test-project",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True, env=dict(os.environ, GH_TOKEN="test_tok"))
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=str(self.temp_dir),
+            env=dict(os.environ, GH_TOKEN="test_tok"),
+        )
         payload = json.loads(res.stdout)
         env_vars = payload["env_vars"]
 
@@ -1089,7 +1096,14 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
             "--vertex",
             "--project", "test-project",
         ]
-        res_no_bkt = subprocess.run(cmd_no_bkt, capture_output=True, text=True, check=True, env=dict(os.environ, GH_TOKEN="test_tok"))
+        res_no_bkt = subprocess.run(
+            cmd_no_bkt,
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=str(self.temp_dir),
+            env=dict(os.environ, GH_TOKEN="test_tok"),
+        )
         payload_no_bkt = json.loads(res_no_bkt.stdout)
         env_vars_no_bkt = payload_no_bkt["env_vars"]
 
@@ -1382,6 +1396,7 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            cwd=str(self.temp_dir),
             env=dict(os.environ, GH_TOKEN="secret_gh_tok", GEMINI_API_KEY="secret_gem_key"),
         )
         payload = json.loads(res.stdout)

@@ -10,3 +10,7 @@
 /skills/poteto-mode/scripts/hooks/ @aaron-cuddeback
 /skills/cloud-swarm/scripts/storage_messenger.py @aaron-cuddeback
 /skills/setup-agystack/scripts/pre_tool_model_policy.py @aaron-cuddeback
+/tools/guardrails/ @aaron-cuddeback
+/policy/ @aaron-cuddeback
+/.githooks/ @aaron-cuddeback
+/.agystack-cloud-policy.json @aaron-cuddeback

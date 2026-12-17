@@ -23,6 +23,20 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, BinaryIO, IO, Sequence
 
+try:
+    from tools.guardrails.win_compat import is_link_or_junction
+except ImportError:
+
+    def is_junction(path: Path) -> bool:
+        if os.name == "nt":
+            is_junc = getattr(os.path, "isjunction", None)
+            if callable(is_junc):
+                return bool(is_junc(path))
+        return False
+
+    def is_link_or_junction(path: Path) -> bool:
+        return path.is_symlink() or is_junction(path)
+
 _SETUP_RUNTIME_LOAD_SEQ = itertools.count(1)
 
 AGYSTACK_ONLY_SKILLS = frozenset(
@@ -635,7 +649,7 @@ def check_pstack_base_parity(
                     f"Invalid SHA-256 entry for {rel_posix}: {expected_sha!r}"
                 )
                 continue
-            if target_ref is None and (repo_root / rel_posix).is_symlink():
+            if target_ref is None and is_link_or_junction(repo_root / rel_posix):
                 violations.append(f"Symlinked base file not allowed: {rel_posix}")
                 continue
             data = _read_target_bytes(
@@ -1630,7 +1644,7 @@ def _scan_tools_public_safety(
 
     if target_ref is None:
         tools_dir = repo_root / "tools"
-        if not tools_dir.is_dir() or tools_dir.is_symlink():
+        if not tools_dir.is_dir() or is_link_or_junction(tools_dir):
             return violations
         for dirpath, dirnames, filenames in os.walk(tools_dir, followlinks=False):
             cur = Path(dirpath)
@@ -1638,13 +1652,13 @@ def _scan_tools_public_safety(
                 d
                 for d in dirnames
                 if d not in {"__pycache__", ".pytest_cache", "node_modules"}
-                and not (cur / d).is_symlink()
+                and not is_link_or_junction(cur / d)
             )
             for fname in sorted(filenames):
                 if not fname.endswith(allowed_suffixes):
                     continue
                 fp = cur / fname
-                if fp.is_symlink() or not fp.is_file():
+                if is_link_or_junction(fp) or not fp.is_file():
                     continue
                 rel = fp.relative_to(repo_root).as_posix()
                 files.append((rel, fp.read_bytes()))

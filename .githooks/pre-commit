@@ -35,7 +35,7 @@ run_py() {
 }
 
 if [ -f "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" ]; then
-    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots tools
+    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots tools scripts skills .agents
 fi
 
 if [ -f "$REPO_ROOT/tools/guardrails/policy_exceptions.py" ] && [ -f "$REPO_ROOT/policy/exceptions.json" ]; then

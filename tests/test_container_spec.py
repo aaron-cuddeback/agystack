@@ -17,8 +17,8 @@ class TestContainerSpec(unittest.TestCase):
     def test_base_image(self):
         self.assertRegex(
             self.dockerfile_content,
-            r"FROM\s+python:3\.11-slim",
-            "Base image must be python:3.11-slim",
+            r"FROM\s+python:3\.12-slim",
+            "Base image must be python:3.12-slim",
         )
 
     def test_environment_variables(self):
@@ -72,7 +72,7 @@ class TestContainerSpec(unittest.TestCase):
                 re.search(pattern, self.dockerfile_content),
                 f"Missing required system package in Dockerfile: {pkg}",
             )
-        self.assertIn("setup_20.x", self.dockerfile_content)
+        self.assertIn("setup_22.x", self.dockerfile_content)
 
     def test_rust_toolchain(self):
         self.assertIn("https://sh.rustup.rs", self.dockerfile_content)

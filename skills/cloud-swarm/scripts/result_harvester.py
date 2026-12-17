@@ -211,8 +211,9 @@ def harvest_candidate_patches(
     if not tasks_found:
         src_uri = f"gs://{bucket_name}/{clean_prefix}/*"
         try:
+            gcloud_bin = shutil.which("gcloud") or "gcloud"
             subprocess.run(
-                ["gcloud", "storage", "cp", "-r", src_uri, str(dest)],
+                [gcloud_bin, "storage", "cp", "-r", src_uri, str(dest)],
                 capture_output=True,
                 check=False,
             )

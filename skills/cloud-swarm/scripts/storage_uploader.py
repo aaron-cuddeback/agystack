@@ -2,6 +2,7 @@
 import fnmatch
 import json
 import os
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -20,18 +21,30 @@ except ImportError:
     CREDENTIAL_PATTERNS = []
 
 
+def _is_junction(path: Path) -> bool:
+    if os.name == "nt":
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc):
+            return bool(is_junc(path))
+    return False
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or _is_junction(path)
+
+
 def is_sensitive_path(path: Path, root: Path) -> bool:
     try:
         p = Path(path)
         root_path = Path(root)
         full_path = p if p.is_absolute() else (root_path / p)
-        if os.path.islink(full_path) or full_path.is_symlink():
+        if _is_link_or_junction(full_path):
             return True
         r = root_path.resolve()
         resolved = full_path.resolve()
         curr = full_path.parent
         while curr != root_path and curr.resolve() != r and curr != curr.parent:
-            if os.path.islink(curr) or curr.is_symlink():
+            if _is_link_or_junction(curr):
                 return True
             curr = curr.parent
         if r != resolved and r not in resolved.parents:
@@ -144,8 +157,9 @@ def get_oauth_token() -> Optional[str]:
         pass
 
     try:
+        gcloud_bin = shutil.which("gcloud") or "gcloud"
         res = subprocess.run(
-            ["gcloud", "auth", "print-access-token"],
+            [gcloud_bin, "auth", "print-access-token"],
             capture_output=True,
             text=True,
             timeout=3,

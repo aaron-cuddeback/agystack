@@ -1,5 +1,5 @@
 {
-  "_comment": "Example Antigravity lifecycle hooks configuration for agystack. Path resolution: Hooks run from the active workspace root. When installed as a global plugin, reference the script via absolute path with ~ expansion (python3 ~/.gemini/config/plugins/agystack/skills/poteto-mode/scripts/hooks/...) or ensure AGYSTACK_PLUGIN_DIR is configured in your environment.",
+  "_comment": "Example Antigravity lifecycle hooks configuration for agystack. Path resolution: Command hooks execute with CWD set to the directory containing hooks.json (per docs/hooks.md); ~ expands to HOME. Workspace .agents/hooks.json uses ../skills/... paths; global ~/.gemini/config/hooks.json uses ~/.gemini/config/plugins/agystack/skills/... or ~/.gemini/skills/...",
   "agystack-delegation": {
     "PreToolUse": [
       {

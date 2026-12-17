@@ -12,6 +12,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -45,8 +47,9 @@ def probe_vertex_ai(
     location: str = "global",
     timeout: float = 15.0,
 ) -> bool:
+    gcloud_bin = shutil.which("gcloud") or "gcloud"
     token_cmd = subprocess.run(
-        ["gcloud", "auth", "print-access-token"],
+        [gcloud_bin, "auth", "print-access-token"],
         capture_output=True,
         text=True,
         check=False,
@@ -371,9 +374,15 @@ def execute_simulated_task(
         else str(worker_repo_dir)
     )
     run_env = dict(os.environ, PYTHONPATH=child_pythonpath)
+    verify_cmd = str(task_item["verify_command"])
+    if os.name == "nt":
+        verify_argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", verify_cmd]
+    elif any(op in verify_cmd for op in ("&&", "||", "|", ";", ">", "<", "$(")):
+        verify_argv = [shutil.which("sh") or "/bin/sh", "-c", verify_cmd]
+    else:
+        verify_argv = shlex.split(verify_cmd)
     verify_proc = subprocess.run(
-        task_item["verify_command"],
-        shell=True,
+        verify_argv,
         cwd=worker_repo_dir,
         capture_output=True,
         text=True,
