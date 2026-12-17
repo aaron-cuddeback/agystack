@@ -76,7 +76,7 @@
         {
           "file": "skills/cloud-swarm/scripts/storage_messenger.py",
           "symbol": "StorageMessenger.wait_for_reply",
-          "sha256": "3e9b90bd2ce3f674cc6a21c49c52cf8cfe764658c017eef51284f89e2ff436fe"
+          "sha256": "0626dd6299dc0e16ea234f3dc55cd758edd29bfd22403ad1022ee5bddfa01447"
         }
       ],
       "safety_invariants": [

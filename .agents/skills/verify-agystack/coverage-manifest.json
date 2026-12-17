@@ -23,7 +23,7 @@
   },
   "modules": {
     "scripts/check_upstream_purity.py": {
-      "sha256": "cf1b4972fdb5aedbfae909143fa0673357a18653be085d28c31580672a337f8c",
+      "sha256": "9024b10c40a14d20394713df55d69bca6b04b0f90ac320e2ad9de5d1d1a84ad3",
       "features": [
         "purity-gate"
       ],
@@ -37,7 +37,7 @@
       "formal_models": []
     },
     "scripts/package-plugin.sh": {
-      "sha256": "6eac64cf61b4fa01208a21cc0e88191b6bf40e743b61bff42529fa30d044e6ed",
+      "sha256": "863cf32ab0b080ef2b6091573c48d709abbfcb9b914cf838cb4efcb65cf514e2",
       "features": [
         "plugin-packaging"
       ],
@@ -60,7 +60,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_dispatch.py": {
-      "sha256": "4c1bd1a08116298d04f72b62d6b425123f33ac95c727d313830b813cd8d4efde",
+      "sha256": "eb4a471911d7cd63ab9a5e7322c28b0d0b94db42a011857d8a82a6df318ac413",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -116,7 +116,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/storage_messenger.py": {
-      "sha256": "78147cd92ee20f8fa3fffb58db7c2ccd8321a8c0a8ae11fa642764096833511b",
+      "sha256": "2b5864d4cdff978d7e53944e5fb142ee6f2dc19854a849c4b0802033dcbf209c",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -125,7 +125,7 @@
       ]
     },
     "skills/cloud-swarm/scripts/storage_uploader.py": {
-      "sha256": "e5282933db6327c0b16c5ae809855530bb973e60047f8f81cbcc6e0993e0731a",
+      "sha256": "0310fb6e916956616cfadd070e39b3243eaddd488ff6820f92988d9637858593",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -202,7 +202,7 @@
       "formal_models": []
     },
     "skills/poteto-mode/scripts/watch-pr/github.ts": {
-      "sha256": "c718b3383d39ec08752526cca77e33eec7b12c7041b1a9e28798f3b0828b27b5",
+      "sha256": "82a9567af4b57e22c4f1c9ca432089894e3e83b1a129a31188f78402d7db5125",
       "features": [
         "guardrails-core"
       ],
@@ -244,7 +244,7 @@
       "formal_models": []
     },
     "skills/setup-agystack/scripts/setup_runtime.py": {
-      "sha256": "731a5ceee521bc88f88c40fa02f531d33024ed1958eceaa2b7d98ec2889fea6e",
+      "sha256": "85bc506db3ea95b59c86cf321a6bd9a019e0ff4791122d2e985fe4d5575332f1",
       "features": [
         "runtime-and-model-policy"
       ],
@@ -265,7 +265,7 @@
       "formal_models": []
     },
     "tools/guardrails/formal_runner/check_statecharts.py": {
-      "sha256": "861dd003afcc4a682a4e9526ef5eee6aed0fad8f2c587bb9e54b40f6e87dcfdb",
+      "sha256": "5e80190a3b1ec67018503a8c31a20cbf5d3899160ccad01aba805e3dc871569a",
       "features": [
         "guardrails-core"
       ],
@@ -307,7 +307,7 @@
       "formal_models": []
     },
     "tools/guardrails/trail_validator.py": {
-      "sha256": "34f8e56706cb690ed10eba1c3a0668e5fb25c5b32b61235e13c1663dc324c8fe",
+      "sha256": "530c2005d0072883424fde1ad98729af6efe77af20010d22af35975e4c3e67bb",
       "features": [
         "guardrails-core"
       ],
@@ -321,7 +321,7 @@
       "formal_models": []
     },
     "tools/guardrails/windows_portability_ast.py": {
-      "sha256": "b68058f1b7fd07034fa0026a7e513cb55d0417e4a1303786c42bbe91a5ce1e1c",
+      "sha256": "81ddbced855d7161921d11e217d39fa2a81d4dd0e1a3878dfae127527c90ec4f",
       "features": [
         "guardrails-core"
       ],
