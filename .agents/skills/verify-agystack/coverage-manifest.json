@@ -286,14 +286,14 @@
       "formal_models": []
     },
     "tools/guardrails/kms_sign_ci.py": {
-      "sha256": "d60d79c7794e8fdf7133466145a8edc3e48b9a4baaf3c293f333351e79ff375e",
+      "sha256": "fe1411b1c96c080b8811564c558d55831057a655252d22b0e8cfc7fb03312977",
       "features": [
         "guardrails-core"
       ],
       "formal_models": []
     },
     "tools/guardrails/kms_verify.py": {
-      "sha256": "6ab858800c6c2ecf76335ddca67bf63889e08b834cf58f18949779f78b11479f",
+      "sha256": "4c5b4666da7f285bd07d3b41735030a1d32946534408f034c44d9ff195c0a76e",
       "features": [
         "guardrails-core"
       ],
@@ -314,7 +314,7 @@
       "formal_models": []
     },
     "tools/guardrails/win_compat.py": {
-      "sha256": "919938f4e129c272e72945494e03291b31678be12c580d44c77215a4a86a6368",
+      "sha256": "601210e8b9cca69265b0057b52196a920611194992c23e800b05535dfdb68a0c",
       "features": [
         "guardrails-core"
       ],
