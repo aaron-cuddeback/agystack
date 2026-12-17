@@ -25,7 +25,10 @@ module=""
 cfg=""
 want=""
 for arg in "$@"; do
-  if [ "${arg}" = "--ensure-jar" ]; then
+  if [ "${arg}" = "--allow-open-bugs" ]; then
+    echo "FAIL  --allow-open-bugs is forbidden in strict TLC verification" >&2
+    exit 2
+  elif [ "${arg}" = "--ensure-jar" ]; then
     ensure_jar_only=1
   elif [ "${arg}" = "--print-jar" ]; then
     print_jar_only=1
@@ -106,11 +109,19 @@ if [ "${ensure_jar_only}" -eq 1 ]; then
   exit 0
 fi
 
+java_bin=${JAVA:-java}
+if ! command -v "${java_bin}" >/dev/null 2>&1; then
+  echo "FAIL  Java executable not found: ${java_bin}" >&2
+  exit 2
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "${tmp}"' EXIT
 ran_via_worker=0
 out=""
-if [ "$(uname -s)" = "Linux" ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ -n "${AGYSTACK_TLC_WORKER_SOCKET:-}" ]; then
+worker_optin=${AGYSTACK_TLC_WORKER:-${H2F_TLC_WORKER:-0}}
+worker_sock=${AGYSTACK_TLC_WORKER_SOCKET:-${H2F_TLC_WORKER_SOCKET:-}}
+if [ "$(uname -s)" = "Linux" ] && [ "${worker_optin}" = "1" ] && [ -n "${worker_sock}" ]; then
   is_ci=0
   case "${CI:-}" in
     [Tt][Rr][Uu][Ee]|1|[Yy][Ee][Ss]) is_ci=1 ;;
@@ -122,7 +133,7 @@ if [ "$(uname -s)" = "Linux" ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ -n 
     abs_dir=$(cd "${dir}" && pwd)
     worker_rc=0
     out=$(python3 "${worker_client}" run \
-      --socket "${AGYSTACK_TLC_WORKER_SOCKET}" \
+      --socket "${worker_sock}" \
       --jar "${jar}" \
       --cwd "${abs_dir}" \
       --tmpdir "${tmp}" \
@@ -135,7 +146,7 @@ fi
 
 if [ "${ran_via_worker}" -eq 0 ]; then
   rm -rf "${tmp}/states"
-  out=$(cd "${dir}" && "${JAVA:-java}" -XX:+UseParallelGC -Djava.io.tmpdir="${tmp}" -cp "${jar}" tlc2.TLC -workers 1 -metadir "${tmp}/states" -config "${cfg}" "${module}.tla" 2>&1) || true
+  out=$(cd "${dir}" && "${java_bin}" -XX:+UseParallelGC -Djava.io.tmpdir="${tmp}" -cp "${jar}" tlc2.TLC -workers 1 -metadir "${tmp}/states" -config "${cfg}" "${module}.tla" 2>&1) || true
 fi
 states=$(printf '%s\n' "${out}" | sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' | tail -n 1)
 if printf '%s\n' "${out}" | grep -q 'No error has been found'; then

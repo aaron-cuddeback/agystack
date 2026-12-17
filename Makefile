@@ -1,16 +1,21 @@
-.PHONY: test test-statechart test-formal lint typecheck doctor package-check check-manifests verify ci clean
+.PHONY: test test-statechart test-statechart-fuzz test-formal lint typecheck doctor package-check check-manifests verify ci clean
 
 test:
 	uv run pytest -v --timeout=60 tests/
 	cd skills/poteto-mode/scripts && bun test
 
 test-statechart:
+	unset TLA2TOOLS; \
+	fuzz_test=""; \
+	if [ "$${STATECHART_FUZZ:-0}" = "1" ]; then \
+		fuzz_test="skills/statechart/scripts/test/config-fuzz.test.ts"; \
+	fi; \
 	node --test \
 		skills/statechart/scripts/test/pipeline.test.ts \
 		skills/statechart/scripts/test/messages.test.ts \
 		skills/statechart/scripts/test/chart.test.ts \
 		skills/statechart/scripts/test/cli.test.ts \
-		skills/statechart/scripts/test/config-fuzz.test.ts \
+		$${fuzz_test} \
 		skills/statechart/scripts/test/corpus.test.ts \
 		skills/statechart/scripts/test/plain-tlc.test.ts \
 		skills/statechart/scripts/test/tlc-out.test.ts \
@@ -20,17 +25,21 @@ test-statechart:
 		skills/statechart/scripts/test/lean-cli.test.ts \
 		skills/statechart/scripts/test/lean-live.test.ts
 
+test-statechart-fuzz:
+	node --test skills/statechart/scripts/test/config-fuzz.test.ts
+
 test-formal:
 	PATH="$(CURDIR)/.venv/bin:$$PATH" sh formal/mailbox/check.sh
 	PATH="$(CURDIR)/.venv/bin:$$PATH" sh formal/upstream-sync/check.sh
 	uv run python formal/lib/check_statecharts.py --check
+	uv run python tools/guardrails/formal_runner/sync_runners.py --target-root . --check
 
 lint:
 	uv run ruff check .
 	bash -n scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh
-	sh -n formal/lib/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh
+	sh -n formal/lib/tlc.sh tools/guardrails/formal_runner/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh .githooks/pre-commit
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh; \
+		shellcheck -S warning scripts/package-plugin.sh skills/poteto-mode/scripts/worktree-audit.sh skills/show-me-your-work/scripts/log.sh formal/lib/tlc.sh tools/guardrails/formal_runner/tlc.sh formal/mailbox/check.sh formal/upstream-sync/check.sh; \
 	else \
 		echo "WARNING: shellcheck not found on PATH; skipping shellcheck."; \
 	fi
@@ -42,7 +51,11 @@ doctor:
 	uv run python skills/setup-agystack/scripts/setup_runtime.py --doctor
 
 package-check:
-	bash scripts/package-plugin.sh --test
+	@if command -v agy >/dev/null 2>&1; then \
+		bash scripts/package-plugin.sh --test; \
+	else \
+		bash scripts/package-plugin.sh --test --allow-missing-agy --exception-id EXC-AGY-001; \
+	fi
 
 check-manifests:
 	uv run python scripts/check_upstream_purity.py --fail-on-skip

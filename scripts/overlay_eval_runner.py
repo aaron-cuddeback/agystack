@@ -23,6 +23,24 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 import uuid
 
+try:
+    from tools.guardrails.win_compat import rmtree_force
+except ImportError:
+    import stat
+
+    def _on_rmtree_err(func: Any, path: str, _exc: Any) -> None:
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(path)
+
+    def rmtree_force(path: Path | str) -> None:
+        try:
+            shutil.rmtree(path, onexc=_on_rmtree_err)
+        except TypeError:
+            shutil.rmtree(path, onerror=_on_rmtree_err)
+
 BANNED_BLINDING_TOKENS = (
     "eval",
     "test",
@@ -2662,9 +2680,14 @@ class OverlayEvalRunner:
                 "AGY_PROMPT": cell.prompt,
             }
         )
+        if os.name == "nt":
+            argv = [os.environ.get("COMSPEC", "cmd.exe"), "/c", cmd]
+        elif any(op in cmd for op in ("&&", "||", "|", ";", ">", "<", "$(")):
+            argv = [shutil.which("sh") or "/bin/sh", "-c", cmd]
+        else:
+            argv = shlex.split(cmd)
         proc = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
             cwd=str(cell.workspace_dir),
             env=env,
             capture_output=True,
@@ -3023,7 +3046,7 @@ class OverlayEvalRunner:
                     if not workspace_dir.is_relative_to(cell_dir) or workspace_dir == cell_dir:
                         raise ValueError(f"Workspace directory escapes cell_dir: {ws_name!r}")
                     if workspace_dir.exists():
-                        shutil.rmtree(workspace_dir)
+                        rmtree_force(workspace_dir)
                     workspace_dir.mkdir(parents=True, exist_ok=True)
                     trace_path = cell_dir / "tool_trace.jsonl"
                     if trace_path.exists():

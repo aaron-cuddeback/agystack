@@ -99,8 +99,20 @@ def cleanup_session(
             if task_dir.is_dir():
                 preserved_dirs.append(str(task_dir))
     if temp_dir and Path(temp_dir).exists():
+        import stat as _stat
+
+        def _on_rmtree_err(func, path_str, _exc):
+            try:
+                os.chmod(path_str, _stat.S_IWRITE | _stat.S_IREAD)
+            except OSError:
+                pass
+            func(path_str)
+
         try:
-            shutil.rmtree(temp_dir)
+            try:
+                shutil.rmtree(temp_dir, onexc=_on_rmtree_err)
+            except TypeError:
+                shutil.rmtree(temp_dir, onerror=_on_rmtree_err)
         except Exception:
             pass
 
@@ -281,7 +293,15 @@ class ShadowTranscriptProjector:
                         tmp.write("\n".join(lines) + "\n")
                         tmp.flush()
                         os.fsync(tmp.fileno())
-                    os.replace(tmp_path, p)
+                    attempts = 5 if os.name == "nt" else 1
+                    for attempt in range(attempts):
+                        try:
+                            os.replace(tmp_path, p)
+                            break
+                        except PermissionError:
+                            if os.name != "nt" or attempt >= attempts - 1:
+                                raise
+                            time.sleep(0.05 * (attempt + 1))
                 except Exception:
                     if tmp_path and os.path.exists(tmp_path):
                         try:

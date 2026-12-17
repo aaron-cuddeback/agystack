@@ -995,6 +995,101 @@ class TestStorageMessenger(unittest.TestCase):
         with patch.object(orch.bucket, "list_blobs", side_effect=always_failing_lazy_list_blobs):
             self.assertEqual(orch.list_pending_questions(), [])
 
+    def test_gcs_rest_list_blobs_pagination_and_wait_for_reply_cas_and_ack_warning(self):
+        from storage_messenger import _GcsRestClient
+
+        requested_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=15):
+            requested_urls.append(req.full_url)
+            resp = MagicMock()
+            resp.__enter__.return_value = resp
+            resp.__exit__.return_value = False
+            resp.status = 200
+            if "pageToken=tok-page-2" in req.full_url:
+                resp.read.return_value = json.dumps(
+                    {
+                        "items": [
+                            {"name": "swarms/s1/tasks/task-0/outbox/0002_question.json", "generation": "22"}
+                        ]
+                    }
+                ).encode("utf-8")
+            else:
+                resp.read.return_value = json.dumps(
+                    {
+                        "items": [
+                            {"name": "swarms/s1/tasks/task-0/outbox/0001_question.json", "generation": "11"}
+                        ],
+                        "nextPageToken": "tok-page-2",
+                    }
+                ).encode("utf-8")
+            return resp
+
+        with patch("storage_messenger.urllib.request.urlopen", side_effect=fake_urlopen):
+            client = _GcsRestClient("tok-123")
+            blobs = client.bucket("bkt").list_blobs("swarms/s1/")
+
+        self.assertEqual(len(requested_urls), 2)
+        self.assertIn("pageToken=tok-page-2", requested_urls[1])
+        self.assertEqual(
+            [b.name for b in blobs],
+            [
+                "swarms/s1/tasks/task-0/outbox/0001_question.json",
+                "swarms/s1/tasks/task-0/outbox/0002_question.json",
+            ],
+        )
+        self.assertEqual([b.generation for b in blobs], [11, 22])
+
+        # wait_for_reply passes if_generation_match when generation is present and logs stderr warning on ACK failure
+        reply_payload = json.dumps(
+            {
+                "session_id": "cas-reply-sess",
+                "task_index": 0,
+                "seq": 1,
+                "msg_type": "reply",
+                "sender": "orchestrator",
+                "recipient": "worker-0",
+                "timestamp": time.time(),
+                "payload": {"reply": "Proceed safely"},
+                "status": "pending",
+            }
+        )
+        ack_calls = []
+
+        cas_blob = MagicMock()
+        cas_blob.generation = 77
+        cas_blob.exists.return_value = True
+        cas_blob.download_as_text.return_value = reply_payload
+        cas_blob.upload_from_string.side_effect = lambda data, **kw: ack_calls.append(kw)
+
+        cas_bucket = MagicMock()
+        cas_bucket.blob.return_value = cas_blob
+        cas_client = MagicMock()
+        cas_client.bucket.return_value = cas_bucket
+
+        worker = StorageMessenger(
+            bucket_name="bkt",
+            session_id="cas-reply-sess",
+            task_index=0,
+            is_worker=True,
+            storage_client=cas_client,
+        )
+        self.assertEqual(
+            worker.wait_for_reply(seq=1, timeout_seconds=1.0, poll_interval=0.01),
+            "Proceed safely",
+        )
+        self.assertEqual(ack_calls, [{"content_type": "application/json", "if_generation_match": 77}])
+
+        cas_blob.upload_from_string.side_effect = RuntimeError("412 precondition failed")
+        err_buf = io.StringIO()
+        with patch("sys.stderr", err_buf):
+            self.assertEqual(
+                worker.wait_for_reply(seq=1, timeout_seconds=1.0, poll_interval=0.01),
+                "Proceed safely",
+            )
+        self.assertIn("Warning: Failed to acknowledge reply", err_buf.getvalue())
+        self.assertIn("412 precondition failed", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -92,15 +92,50 @@ def evaluate_agent_status(agent_text):
 
 
 CREDENTIAL_PATTERNS = [
-    re.compile(r"ghp_[A-Za-z0-9_]{36,}"),
-    re.compile(r"AIza[0-9A-Za-z-_]{35}"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9_]{36,}"),
+    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
     re.compile(r"github_pat_[0-9A-Za-z_]{20,}"),
-    re.compile(r"ya29\.[0-9A-Za-z-_]+"),
-    re.compile(r"Bearer [A-Za-z0-9_\-\.]+"),
+    re.compile(r"ya29\.[0-9A-Za-z._-]+"),
+    re.compile(r"Bearer\s+(?!\[REDACTED\])[A-Za-z0-9_\-.=+/]+"),
+    re.compile(r"x-access-token:(?!\[REDACTED\])[^\s@'\"]+"),
+    re.compile(r"(?i)Authorization\s*:\s*(?!\[REDACTED\])(?:(?:Bearer|Basic|Token)\s+)?[^\s'\",;}\]]+"),
+    re.compile(r"CLOUDSDK_AUTH_ACCESS_TOKEN(?:_FILE)?=(?!\[REDACTED\])[^\s'\")]+"),
+    re.compile(r"CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=(?!\[REDACTED\])[^\s'\")]+"),
 ]
 
 
+def _collect_live_secret_values():
+    values = []
+    for key in (
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GEMINI_API_KEY",
+        "GCS_OAUTH_TOKEN",
+        "GOOGLE_OAUTH_ACCESS_TOKEN",
+    ):
+        val = (os.environ.get(key) or "").strip()
+        if len(val) >= 8:
+            values.append(val)
+    token_file = (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+    if token_file:
+        try:
+            p = Path(token_file)
+            if p.is_file() and p.stat().st_size <= 65536:
+                tok = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if len(tok) >= 8:
+                    values.append(tok)
+        except Exception:
+            pass
+    return values
+
+
 def scrub_credentials(text):
+    if not text:
+        return text
+    for secret_val in _collect_live_secret_values():
+        if secret_val in text:
+            text = text.replace(secret_val, "[REDACTED]")
     for pattern in CREDENTIAL_PATTERNS:
         text = pattern.sub("[REDACTED]", text)
     return text

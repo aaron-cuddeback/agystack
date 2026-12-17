@@ -612,6 +612,27 @@ function mapRestCheckRun(object: Record<string, unknown>, index: number): T.Chec
     workflow,
   });
 }
+function mapRestActionsJob(
+  value: unknown,
+  index: number,
+  run: ParsedWorkflowRun
+): T.Check {
+  const object = record(value, `jobs[${index}]`);
+  const workflow =
+    typeof object.workflow_name === "string" && object.workflow_name
+      ? object.workflow_name
+      : run.name;
+  const link =
+    typeof object.html_url === "string" && object.html_url
+      ? object.html_url
+      : run.htmlUrl;
+  return mapCheckRunState(object.status, object.conclusion, {
+    name: string(object.name, `jobs[${index}].name`),
+    description: "",
+    link,
+    workflow,
+  });
+}
 interface ParsedWorkflowRun {
   readonly key: string;
   readonly id: number | null;
@@ -866,9 +887,18 @@ interface CachedHeadSha {
 export class GhGitHubReader implements T.GitHubReader {
   private readonly runner: GhRunner;
   private readonly headShaCache = new Map<string, CachedHeadSha>();
+  private readonly unobservableExternalCheckPrs = new Set<T.PrNumber>();
 
   constructor(runner: GhRunner = run) {
     this.runner = runner;
+  }
+
+  hasUnobservableExternalChecks(pr: T.PrNumber): boolean {
+    return this.unobservableExternalCheckPrs.has(pr);
+  }
+
+  anyUnobservableExternalChecks(): boolean {
+    return this.unobservableExternalCheckPrs.size > 0;
   }
 
   private runJson(argv: readonly [string, ...string[]]): Promise<unknown> {
@@ -919,10 +949,23 @@ export class GhGitHubReader implements T.GitHubReader {
     resolvedSha?: string
   ): Promise<RestRollupSnapshot> {
     const sha = resolvedSha ?? (await this.resolveHeadSha(context, "checks"));
-    const rawCheckRuns = await this.restListWrapped(
-      `repos/${context.owner}/${context.repo}/commits/${sha}/check-runs`,
-      "check_runs"
-    );
+    let rawCheckRuns: readonly unknown[] = [];
+    let checkRunsDenied = false;
+    try {
+      rawCheckRuns = await this.restListWrapped(
+        `repos/${context.owner}/${context.repo}/commits/${sha}/check-runs`,
+        "check_runs"
+      );
+    } catch (error) {
+      if (!isRestPermissionDenial(error)) throw error;
+      checkRunsDenied = true;
+    }
+    if (checkRunsDenied) {
+      this.unobservableExternalCheckPrs.add(context.number);
+    } else {
+      this.unobservableExternalCheckPrs.delete(context.number);
+    }
+
     let rawWorkflowRuns: readonly unknown[] = [];
     try {
       rawWorkflowRuns = await this.restListWrapped(
@@ -978,16 +1021,33 @@ export class GhGitHubReader implements T.GitHubReader {
       pendingActionRunIds,
     };
     for (const run of latestWorkflowRuns.values()) {
-      if (!isWorkflowRunCovered(run, coverage)) {
-        checks.push(
-          mapCheckRunState(run.status, run.conclusion, {
-            name: run.name,
-            description: "",
-            link: run.htmlUrl,
-            workflow: run.name,
-          })
-        );
+      if (isWorkflowRunCovered(run, coverage)) continue;
+      if (checkRunsDenied && run.id !== null) {
+        let jobsRead = false;
+        try {
+          const rawJobs = await this.restListWrapped(
+            `repos/${context.owner}/${context.repo}/actions/runs/${run.id}/jobs`,
+            "jobs"
+          );
+          if (rawJobs.length > 0) {
+            for (let jobIndex = 0; jobIndex < rawJobs.length; jobIndex += 1) {
+              checks.push(mapRestActionsJob(rawJobs[jobIndex], jobIndex, run));
+            }
+            jobsRead = true;
+          }
+        } catch (error) {
+          if (!isRestPermissionDenial(error)) throw error;
+        }
+        if (jobsRead) continue;
       }
+      checks.push(
+        mapCheckRunState(run.status, run.conclusion, {
+          name: run.name,
+          description: "",
+          link: run.htmlUrl,
+          workflow: run.name,
+        })
+      );
     }
     let combinedStatusState: NonNullRollupState | null = null;
     let hasCommitStatuses = false;
@@ -997,10 +1057,17 @@ export class GhGitHubReader implements T.GitHubReader {
         page === 1
           ? `repos/${context.owner}/${context.repo}/commits/${sha}/status?per_page=100`
           : `repos/${context.owner}/${context.repo}/commits/${sha}/status?per_page=100&page=${page}`;
-      const statusDoc = record(
-        await this.runJson(["gh", "api", url]),
-        "status"
-      );
+      let statusDoc: Record<string, unknown>;
+      try {
+        statusDoc = record(
+          await this.runJson(["gh", "api", url]),
+          "status"
+        );
+      } catch (error) {
+        if (!isRestPermissionDenial(error)) throw error;
+        this.unobservableExternalCheckPrs.add(context.number);
+        break;
+      }
       combinedStatusState = mergeCombinedStatusState(
         combinedStatusState,
         parseRestCombinedStatusState(statusDoc.state, "status.state")
@@ -1293,13 +1360,8 @@ export class GhGitHubReader implements T.GitHubReader {
   private async restCommitRollups(
     context: T.PrContext
   ): Promise<readonly T.CommitRollup[]> {
-    const rawCommits = list(
-      await this.runJson([
-        "gh",
-        "api",
-        `repos/${context.owner}/${context.repo}/pulls/${context.number}/commits?per_page=50`,
-      ]),
-      "pull.commits"
+    const rawCommits = await this.restListAll(
+      `repos/${context.owner}/${context.repo}/pulls/${context.number}/commits`
     );
     const oids = rawCommits.map((item, index) =>
       string(at(item, ["sha"]), `pull.commits[${index}].sha`)
@@ -1403,8 +1465,13 @@ export class GhGitHubReader implements T.GitHubReader {
     if ([0, 1, 8].includes(result.code) && result.stdout.trim()) {
       try {
         const value = parseJson(result.stdout, "gh pr checks");
-        if (Array.isArray(value))
-          return { kind: "checks", checks: value.map(parseFastCheck) };
+        if (Array.isArray(value)) {
+          const checks = value.map(parseFastCheck);
+          if (checks.length > 0) {
+            this.unobservableExternalCheckPrs.delete(context.number);
+          }
+          return { kind: "checks", checks };
+        }
       } catch (error) {
         if (!(error instanceof WatcherQueryError)) throw error;
       }
@@ -1446,6 +1513,7 @@ export class GhGitHubReader implements T.GitHubReader {
           page.endCursor,
           "contexts.pageInfo.endCursor"
         );
+        this.unobservableExternalCheckPrs.delete(context.number);
         return {
           checks,
           endCursor: page.hasNextPage && cursor ? cursor : null,

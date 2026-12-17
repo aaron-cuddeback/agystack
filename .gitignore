@@ -17,6 +17,7 @@ scratch/
 .env*
 *.env
 *.pem
+!tools/guardrails/ci-signer-pub.pem
 *.key
 *.pfx
 *.p12

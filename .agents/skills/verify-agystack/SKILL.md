@@ -22,6 +22,7 @@ Drive features map to the recipes in [features/README.md](./features/README.md):
 - `runtime-and-model-policy`
 - `cloud-swarm-simulation`
 - `plugin-packaging`
+- `guardrails-core`
 
 ## Proof Contract and Refresh Gate
 

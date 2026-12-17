@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import io
 import json
 import os
 import subprocess
@@ -249,26 +250,31 @@ class TestArchitectureRemediation(unittest.TestCase):
         mock_resp.headers = {}
         mock_urlopen.return_value = mock_resp
 
-        cloud_dispatch.run_preflight(
-            repo_url="https://x-access-token:leaked@github.com/myorg/myrepo.git",
-            gh_token="secret_token_12345",
-            use_vertex=False,
-            gemini_api_key="key",
-            project="test-proj",
-            region="us-central1",
-            model="gemini-2.5-flash",
-            dry_run=False,
-            gcs_bucket="test-bucket",
-        )
+        out_buf = io.StringIO()
+        with patch("sys.stdout", out_buf):
+            cloud_dispatch.run_preflight(
+                repo_url="https://x-access-token:leaked@github.com/myorg/myrepo.git",
+                gh_token="secret_token_12345",
+                use_vertex=False,
+                gemini_api_key="key",
+                project="test-proj",
+                region="us-central1",
+                model="gemini-2.5-flash",
+                dry_run=False,
+                gcs_bucket="test-bucket",
+            )
 
         self.assertTrue(mock_run.called)
         cmd = mock_run.call_args[0][0]
+        call_env = mock_run.call_args.kwargs.get("env") or {}
         self.assertEqual(cmd[0], "git")
-        self.assertEqual(cmd[1], "-c")
-        self.assertIn("credential.helper=!f() { echo password=secret_token_12345; }; f", cmd[2])
-        self.assertEqual(cmd[3], "ls-remote")
-        self.assertEqual(cmd[4], "https://github.com/myorg/myrepo.git")
-        self.assertEqual(cmd[5], "HEAD")
+        self.assertNotIn("secret_token_12345", " ".join(cmd))
+        self.assertEqual(call_env.get("AGYSTACK_GIT_PREFLIGHT_TOKEN"), "secret_token_12345")
+        self.assertIn("AGYSTACK_GIT_PREFLIGHT_TOKEN", " ".join(cmd))
+        self.assertIn("ls-remote", cmd)
+        self.assertEqual(cmd[-2], "https://github.com/myorg/myrepo.git")
+        self.assertEqual(cmd[-1], "HEAD")
+        self.assertNotIn("leaked", out_buf.getvalue())
 
     def test_storage_messenger_raises_in_cloud_run_without_creds(self):
         env_override = {

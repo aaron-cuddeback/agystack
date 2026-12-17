@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "cloud_swarm_allowed": true,
+  "privacy_tier": "zero-pii",
+  "max_tasks": 32,
+  "allowed_repos": [
+    "aaron-cuddeback/agystack"
+  ],
+  "allowed_models": [
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-3.8-flash",
+    "inherit"
+  ]
+}

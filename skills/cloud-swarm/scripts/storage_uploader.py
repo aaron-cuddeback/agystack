@@ -2,6 +2,7 @@
 import fnmatch
 import json
 import os
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -20,18 +21,30 @@ except ImportError:
     CREDENTIAL_PATTERNS = []
 
 
+def _is_junction(path: Path) -> bool:
+    if os.name == "nt":
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc):
+            return bool(is_junc(path))
+    return False
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or _is_junction(path)
+
+
 def is_sensitive_path(path: Path, root: Path) -> bool:
     try:
         p = Path(path)
         root_path = Path(root)
         full_path = p if p.is_absolute() else (root_path / p)
-        if os.path.islink(full_path) or full_path.is_symlink():
+        if _is_link_or_junction(full_path):
             return True
         r = root_path.resolve()
         resolved = full_path.resolve()
         curr = full_path.parent
         while curr != root_path and curr.resolve() != r and curr != curr.parent:
-            if os.path.islink(curr) or curr.is_symlink():
+            if _is_link_or_junction(curr):
                 return True
             curr = curr.parent
         if r != resolved and r not in resolved.parents:
@@ -80,10 +93,43 @@ def file_contains_credentials(path: Path) -> bool:
     return False
 
 
+def get_billing_project(project: Optional[str] = None) -> Optional[str]:
+    if project and str(project).strip():
+        return str(project).strip()
+    for env_key in (
+        "CLOUDSDK_BILLING_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "GCP_PROJECT",
+        "VERTEXAI_PROJECT",
+        "PROJECT_ID",
+        "CLOUDSDK_CORE_PROJECT",
+    ):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return None
+
+
 def get_oauth_token() -> Optional[str]:
-    env_token = os.environ.get("GCS_OAUTH_TOKEN") or os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN")
-    if env_token and env_token.strip():
-        return env_token.strip()
+    for env_key in (
+        "GCS_OAUTH_TOKEN",
+        "GOOGLE_OAUTH_ACCESS_TOKEN",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    ):
+        env_token = os.environ.get(env_key)
+        if env_token and env_token.strip():
+            return env_token.strip()
+
+    token_file = (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+    if token_file:
+        try:
+            tf_path = Path(token_file)
+            if tf_path.is_file():
+                tok = tf_path.read_text(encoding="utf-8").strip()
+                if tok:
+                    return tok
+        except Exception:
+            pass
 
     try:
         req = urllib.request.Request(
@@ -111,8 +157,9 @@ def get_oauth_token() -> Optional[str]:
         pass
 
     try:
+        gcloud_bin = shutil.which("gcloud") or "gcloud"
         res = subprocess.run(
-            ["gcloud", "auth", "print-access-token"],
+            [gcloud_bin, "auth", "print-access-token"],
             capture_output=True,
             text=True,
             timeout=3,
@@ -127,7 +174,12 @@ def get_oauth_token() -> Optional[str]:
     return None
 
 
-def upload_to_gcs(bucket_name: str, object_name: str, local_file_path: Path) -> bool:
+def upload_to_gcs(
+    bucket_name: str,
+    object_name: str,
+    local_file_path: Path,
+    project: Optional[str] = None,
+) -> bool:
     path = Path(local_file_path)
     if not path.is_file():
         return False
@@ -141,10 +193,12 @@ def upload_to_gcs(bucket_name: str, object_name: str, local_file_path: Path) -> 
         shutil.copy2(path, dest)
         return True
 
+    user_project = get_billing_project(project)
+
     try:
         from google.cloud import storage
 
-        client = storage.Client()
+        client = storage.Client(project=user_project) if user_project else storage.Client()
         bucket = client.bucket(bucket_name)
         blob = bucket.blob(object_name)
         blob.upload_from_filename(str(path))
@@ -166,15 +220,19 @@ def upload_to_gcs(bucket_name: str, object_name: str, local_file_path: Path) -> 
     encoded_name = urllib.parse.quote(object_name, safe="")
     url = f"https://storage.googleapis.com/upload/storage/v1/b/{encoded_bucket}/o?uploadType=media&name={encoded_name}"
 
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/octet-stream",
+    }
+    if user_project:
+        headers["X-Goog-User-Project"] = user_project
+
     try:
         data = path.read_bytes()
         req = urllib.request.Request(
             url,
             data=data,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/octet-stream",
-            },
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -192,10 +250,11 @@ def upload_artifact(
     object_name: str,
     content: Union[str, bytes, Path],
     content_type: str = "application/json",
+    project: Optional[str] = None,
 ) -> bool:
     """Uploads an artifact (string content, bytes, or file path) to GCS."""
     if isinstance(content, Path) or (isinstance(content, str) and os.path.isfile(content)):
-        return upload_to_gcs(bucket_name, object_name, Path(content))
+        return upload_to_gcs(bucket_name, object_name, Path(content), project=project)
 
     data_bytes = content.encode("utf-8") if isinstance(content, str) else content
 
@@ -206,10 +265,12 @@ def upload_artifact(
         dest.write_bytes(data_bytes)
         return True
 
+    user_project = get_billing_project(project)
+
     try:
         from google.cloud import storage
 
-        client = storage.Client()
+        client = storage.Client(project=user_project) if user_project else storage.Client()
         bucket = client.bucket(bucket_name)
         blob = bucket.blob(object_name)
         blob.upload_from_string(data_bytes, content_type=content_type)
@@ -222,14 +283,17 @@ def upload_artifact(
         encoded_bucket = urllib.parse.quote(bucket_name, safe="")
         encoded_name = urllib.parse.quote(object_name, safe="")
         url = f"https://storage.googleapis.com/upload/storage/v1/b/{encoded_bucket}/o?uploadType=media&name={encoded_name}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": content_type,
+        }
+        if user_project:
+            headers["X-Goog-User-Project"] = user_project
         try:
             req = urllib.request.Request(
                 url,
                 data=data_bytes,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": content_type,
-                },
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -245,8 +309,18 @@ def upload_artifact(
             tf.write(data_bytes)
             tf_path = Path(tf.name)
         try:
+            gcloud_bin = shutil.which("gcloud") or "gcloud"
+            cp_cmd = [gcloud_bin, "storage", "cp", str(tf_path), f"gs://{bucket_name}/{object_name}"]
+            if (
+                user_project
+                and (
+                    (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or "").strip()
+                    or (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+                )
+            ):
+                cp_cmd.append(f"--billing-project={user_project}")
             res = subprocess.run(
-                ["gcloud", "storage", "cp", str(tf_path), f"gs://{bucket_name}/{object_name}"],
+                cp_cmd,
                 capture_output=True,
                 check=False,
                 timeout=15,

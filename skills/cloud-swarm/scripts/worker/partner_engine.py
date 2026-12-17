@@ -5,6 +5,7 @@ Handles model alias resolution, workspace tool execution with pre-tool safety
 interception, AnthropicVertex client integration, and autonomous turn loops.
 """
 
+import json
 import os
 import sys
 import time
@@ -798,7 +799,10 @@ def execute_deepseek_model_agent(
             "location": resolved_location,
         }
         if hasattr(genai.types, "HttpOptions"):
-            client_kwargs["http_options"] = genai.types.HttpOptions(timeout=120000)
+            http_opts: Dict[str, Any] = {"timeout": 120000}
+            if resolved_project:
+                http_opts["headers"] = {"X-Goog-User-Project": resolved_project}
+            client_kwargs["http_options"] = genai.types.HttpOptions(**http_opts)
 
         client = genai.Client(**client_kwargs)
 
@@ -848,6 +852,20 @@ def execute_deepseek_model_agent(
                         contents=contents,
                         config=config,
                     )
+                    um = getattr(response, "usage_metadata", None)
+                    tlog = (os.environ.get("AGYSTACK_TELEMETRY_LOG") or os.environ.get("ARENA_TELEMETRY_LOG") or "").strip()
+                    if um is not None and tlog:
+                        try:
+                            tpath = Path(tlog)
+                            prev = json.loads(tpath.read_text(encoding="utf-8")) if tpath.is_file() else {}
+                            prev["input_tokens"] = prev.get("input_tokens", 0) + int(getattr(um, "prompt_token_count", 0) or 0)
+                            prev["output_tokens"] = prev.get("output_tokens", 0) + int(getattr(um, "candidates_token_count", 0) or 0)
+                            prev["thinking_tokens"] = prev.get("thinking_tokens", 0) + int(getattr(um, "thoughts_token_count", 0) or 0)
+                            prev["cached_tokens"] = prev.get("cached_tokens", 0) + int(getattr(um, "cached_content_token_count", 0) or 0)
+                            prev["vertex_turns"] = prev.get("vertex_turns", 0) + 1
+                            tpath.write_text(json.dumps(prev), encoding="utf-8")
+                        except (OSError, ValueError, TypeError):
+                            pass
                     break
                 except Exception as call_exc:
                     err_str = str(call_exc).lower()

@@ -17,19 +17,19 @@ class TestContainerSpec(unittest.TestCase):
     def test_base_image(self):
         self.assertRegex(
             self.dockerfile_content,
-            r"FROM\s+python:3\.11-slim",
-            "Base image must be python:3.11-slim",
+            r"FROM\s+python:3\.12-slim",
+            "Base image must be python:3.12-slim",
         )
 
     def test_environment_variables(self):
         required_env_vars = [
-            r"RUSTUP_HOME=/usr/local/rustup",
-            r"CARGO_HOME=/usr/local/cargo",
-            r"PATH=/usr/local/cargo/bin:\$PATH",
             r"PYTHONUNBUFFERED=1",
             r"DEBIAN_FRONTEND=noninteractive",
             r"GEMINI_HOME=/home/worker/\.gemini",
             r"AGYSTACK_PLUGIN_DIR=/home/worker/\.gemini/config/plugins/agystack",
+            r"TLA2TOOLS_JAR=/opt/agystack/tla2tools-1\.7\.4\.jar",
+            r"TLA2TOOLS=/opt/agystack/tla2tools-1\.7\.4\.jar",
+            r'JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=45\.0"',
         ]
         for env_var in required_env_vars:
             self.assertTrue(
@@ -57,14 +57,15 @@ class TestContainerSpec(unittest.TestCase):
             "git",
             "git-lfs",
             "curl",
+            "zip",
+            "unzip",
+            "xz-utils",
             "ca-certificates",
             "gnupg",
-            "build-essential",
-            "pkg-config",
-            "libssl-dev",
             "bubblewrap",
             "util-linux",
-            "nodejs",
+            "procps",
+            "openjdk-21-jdk-headless",
         ]
         for pkg in required_packages:
             pattern = rf"\b{re.escape(pkg)}\b"
@@ -72,17 +73,21 @@ class TestContainerSpec(unittest.TestCase):
                 re.search(pattern, self.dockerfile_content),
                 f"Missing required system package in Dockerfile: {pkg}",
             )
-        self.assertIn("setup_20.x", self.dockerfile_content)
+        self.assertIn("NODE_VERSION=22.24.0", self.dockerfile_content)
+        self.assertIn("BUN_VERSION=1.3.14", self.dockerfile_content)
 
-    def test_rust_toolchain(self):
-        self.assertIn("https://sh.rustup.rs", self.dockerfile_content)
-        self.assertIn("--default-toolchain stable", self.dockerfile_content)
-        self.assertIn("--profile minimal", self.dockerfile_content)
-        self.assertRegex(
-            self.dockerfile_content,
-            r"chmod\s+-R\s+a\+w\s+/usr/local/cargo",
-            "Cargo directory must be writable by all users",
-        )
+    def test_formal_and_js_toolchain_without_rust_bloat(self):
+        self.assertIn("https://nodejs.org/dist/v${NODE_VERSION}/", self.dockerfile_content)
+        self.assertIn("https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/", self.dockerfile_content)
+        self.assertIn("tla2tools-1.7.4.jar", self.dockerfile_content)
+        self.assertGreaterEqual(self.dockerfile_content.count("sha256sum -c -"), 3)
+        self.assertIn("/home/worker/.cache/agystack-tla/tla2tools-1.7.4.jar", self.dockerfile_content)
+        self.assertIn("--require-hashes -r /app/requirements-tools.txt", self.dockerfile_content)
+        self.assertNotIn("deb.nodesource.com", self.dockerfile_content)
+        self.assertNotIn("bun.sh/install", self.dockerfile_content)
+        self.assertNotIn("| bash", self.dockerfile_content)
+        self.assertNotIn("sh.rustup.rs", self.dockerfile_content)
+        self.assertNotIn("build-essential", self.dockerfile_content)
 
     def test_worker_user(self):
         self.assertRegex(

@@ -23,11 +23,20 @@ FEATURES: tuple[str, ...] = (
     "runtime-and-model-policy",
     "cloud-swarm-simulation",
     "plugin-packaging",
+    "guardrails-core",
 )
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HEAD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 REPO_ROOT = Path(__file__).resolve().parents[4]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.guardrails.win_compat import (  # noqa: E402
+    atomic_replace,
+    is_link_or_junction,
+    rmtree_force,
+)
 
 PY_NET_GUARD_CODE = """\
 from __future__ import annotations
@@ -153,23 +162,26 @@ def _validate_run_id(run_id: str) -> str:
 
 
 def _scratch_dir_for(run_id: str) -> Path:
-    return Path("/tmp") / f"verify-agystack-{run_id}"
+    return Path(tempfile.gettempdir()) / f"verify-agystack-{run_id}"
 
 
 def _default_evidence_dir_for(run_id: str) -> Path:
-    return Path("/tmp") / f"verify-agystack-evidence-{run_id}"
+    return Path(tempfile.gettempdir()) / f"verify-agystack-evidence-{run_id}"
 
 
 def _reject_symlink(path: Path, label: str) -> None:
-    if path.is_symlink():
-        raise RuntimeError(f"{label} must not be a symlink: {path}")
-    tmp_resolved = Path("/tmp").resolve()
+    if is_link_or_junction(path):
+        raise RuntimeError(f"{label} must not be a symlink or junction: {path}")
+    tmp_root = Path(tempfile.gettempdir())
+    tmp_resolved = tmp_root.resolve()
     cur = path
     while cur != cur.parent:
-        if cur == Path("/tmp") or cur == tmp_resolved:
+        if cur == tmp_root or cur == tmp_resolved:
             break
-        if cur.is_symlink():
-            raise RuntimeError(f"{label} must not traverse a symlink ({cur}): {path}")
+        if is_link_or_junction(cur):
+            raise RuntimeError(
+                f"{label} must not traverse a symlink or junction ({cur}): {path}"
+            )
         cur = cur.parent
 
 
@@ -199,7 +211,7 @@ def _atomic_write_text(target: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        atomic_replace(tmp_path, target)
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -248,14 +260,20 @@ def _guarded_env(
     extra: dict[str, str] | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ)
+    for tok_key in (
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+    ):
+        env.pop(tok_key, None)
     existing_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
         f"{guard_dir}{os.pathsep}{existing_pp}" if existing_pp else str(guard_dir)
     )
     env["AGYSTACK_NET_ATTEMPTS_LOG"] = str(net_log)
-    env.setdefault("CLOUDSDK_CORE_DISABLE_USAGE_REPORTING", "true")
-    env.setdefault("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "true")
-    env.setdefault("CLOUDSDK_CORE_CHECK_GCE_METADATA", "false")
+    env["CLOUDSDK_CORE_DISABLE_USAGE_REPORTING"] = "true"
+    env["CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK"] = "true"
+    env["CLOUDSDK_CORE_CHECK_GCE_METADATA"] = "false"
     if extra:
         env.update(extra)
     return env
@@ -289,11 +307,14 @@ def _resolve_pytest_cmd() -> list[str]:
     probe = _run([sys.executable, "-c", "import pytest"], cwd=REPO_ROOT)
     if probe.returncode == 0:
         return [sys.executable, "-m", "pytest"]
-    venv_py = REPO_ROOT / ".venv" / "bin" / "python"
-    if venv_py.is_file():
-        venv_probe = _run([str(venv_py), "-c", "import pytest"], cwd=REPO_ROOT)
-        if venv_probe.returncode == 0:
-            return [str(venv_py), "-m", "pytest"]
+    for venv_py in (
+        REPO_ROOT / ".venv" / "bin" / "python",
+        REPO_ROOT / ".venv" / "Scripts" / "python.exe",
+    ):
+        if venv_py.is_file():
+            venv_probe = _run([str(venv_py), "-c", "import pytest"], cwd=REPO_ROOT)
+            if venv_probe.returncode == 0:
+                return [str(venv_py), "-m", "pytest"]
     pytest_bin = shutil.which("pytest")
     if pytest_bin:
         return [pytest_bin]
@@ -386,11 +407,12 @@ def _load_meta(run_id: str) -> tuple[Path, dict[str, Any]]:
     scratch_dir = _scratch_dir_for(run_id)
     _reject_symlink(scratch_dir, "scratch directory")
     meta_file = scratch_dir / "run-meta.json"
-    if not scratch_dir.is_dir() or not meta_file.is_file() or meta_file.is_symlink():
+    if not scratch_dir.is_dir() or not meta_file.is_file() or is_link_or_junction(meta_file):
         raise RuntimeError(f"missing {meta_file} (run launch --run-id {run_id} first)")
-    mode = stat.S_IMODE(scratch_dir.stat().st_mode)
-    if mode != 0o700:
-        raise RuntimeError(f"scratch directory mode {oct(mode)} != 0o700: {scratch_dir}")
+    if os.name != "nt" and sys.platform != "win32":
+        mode = stat.S_IMODE(scratch_dir.stat().st_mode)
+        if mode != 0o700:
+            raise RuntimeError(f"scratch directory mode {oct(mode)} != 0o700: {scratch_dir}")
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     if not isinstance(meta, dict):
         raise RuntimeError(f"invalid run-meta.json in {meta_file}")
@@ -1151,6 +1173,14 @@ def _drive_plugin_packaging(
         or name == ".agents"
         or name.startswith("formal/")
         or name == "formal"
+        or name.startswith("tools/")
+        or name == "tools"
+        or name.startswith("policy/")
+        or name == "policy"
+        or name.startswith(".githooks/")
+        or name == ".githooks"
+        or name == ".agystack-cloud-policy.json"
+        or name.endswith("/.agystack-cloud-policy.json")
         or name.endswith(".test.ts")
         or name.endswith(".test-helper.ts")
         or "__pycache__" in Path(name).parts
@@ -1164,20 +1194,235 @@ def _drive_plugin_packaging(
     lines.append(f"[zip-inspect] entries={len(names)} forbidden=0")
     passed += 1
 
-    test_res = _run(["bash", pkg_script, "--test"], cwd=REPO_ROOT, env=env)
+    no_agy_path = os.pathsep.join(
+        p for p in env.get("PATH", "").split(os.pathsep) if p and not (Path(p) / "agy").exists()
+    )
+    no_agy_env = dict(env)
+    no_agy_env["PATH"] = no_agy_path
+    fail_closed_res = _run(["bash", pkg_script, "--test"], cwd=REPO_ROOT, env=no_agy_env)
+    assert fail_closed_res.returncode != 0, (
+        "package-plugin.sh --test unexpectedly passed without agy or waiver"
+    )
+    lines.append(f"[package-plugin.sh --test without agy] fail-closed rc={fail_closed_res.returncode}")
+    passed += 1
+
+    now_utc = datetime.now(timezone.utc)
+    temp_exc = scratch_sub / "temp-exceptions.json"
+    _atomic_write_json(
+        temp_exc,
+        {
+            "schema_version": 1,
+            "max_concurrent_open": 2,
+            "exceptions": [
+                {
+                    "id": "TEMP-AGY-001",
+                    "scope": "scripts/package-plugin.sh",
+                    "check": "package-plugin-agy-cli",
+                    "reason": "Offline verification waiver test without agy CLI.",
+                    "owner_notified": True,
+                    "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "expires_at": datetime.fromtimestamp(
+                        now_utc.timestamp() + 7 * 86400, tz=timezone.utc
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "rectification_plan": "Test with stub agy CLI.",
+                    "status": "open",
+                }
+            ],
+        },
+    )
+    waiver_res = _run(
+        [
+            "bash",
+            pkg_script,
+            "--test",
+            "--allow-missing-agy",
+            "--exception-id",
+            "TEMP-AGY-001",
+            "--exceptions-file",
+            str(temp_exc),
+        ],
+        cwd=REPO_ROOT,
+        env=no_agy_env,
+    )
+    assert waiver_res.returncode == 0, waiver_res.stdout + waiver_res.stderr
+    lines.append("[package-plugin.sh --test --allow-missing-agy] rc=0")
+    passed += 1
+
+    fake_bin = scratch_sub / "fake-bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    fake_agy = fake_bin / "agy"
+    _atomic_write_text(fake_agy, "#!/bin/sh\nexit 0\n")
+    if os.name != "nt":
+        os.chmod(fake_agy, 0o755)
+    stub_env = dict(env)
+    stub_env["PATH"] = f"{fake_bin}{os.pathsep}{no_agy_path}"
+    test_res = _run(["bash", pkg_script, "--test"], cwd=REPO_ROOT, env=stub_env)
     assert test_res.returncode == 0, test_res.stdout + test_res.stderr
-    lines.append("[package-plugin.sh --test] rc=0")
+    lines.append("[package-plugin.sh --test with agy] rc=0")
     passed += 1
 
     user_visible = {
         "archive_name": archive.name,
         "archive_entry_count": len(names),
         "forbidden_entries": 0,
+        "fail_closed_missing_agy_rc": fail_closed_res.returncode,
+        "waiver_test_rc": waiver_res.returncode,
         "package_test_rc": test_res.returncode,
     }
     side_effects = {
         "archive_path": str(archive),
         "archive_bytes": archive.stat().st_size,
+    }
+    return passed, user_visible, side_effects, "\n".join(lines) + "\n"
+
+
+def _drive_guardrails_core(
+    scratch_sub: Path,
+    guard_dir: Path,
+    net_log: Path,
+) -> tuple[int, dict[str, Any], dict[str, Any], str]:
+    env = _guarded_env(guard_dir, net_log)
+    lines: list[str] = []
+    passed = 0
+
+    ast_res = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "windows_portability_ast.py"),
+            "--repo-root",
+            str(REPO_ROOT),
+            "--roots",
+            "tools/guardrails",
+            ".agents/skills/verify-agystack/scripts",
+            "--json",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert ast_res.returncode == 0, ast_res.stdout + ast_res.stderr
+    ast_payload = json.loads(ast_res.stdout)
+    assert ast_payload["ok"] is True and ast_payload["elapsed_ms"] < 2000.0
+    lines.append(
+        f"[windows_portability_ast] files={ast_payload['files_scanned']} ms={ast_payload['elapsed_ms']}"
+    )
+    passed += 1
+
+    exc_res = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "policy_exceptions.py"),
+            "--file",
+            str(REPO_ROOT / "policy" / "exceptions.json"),
+            "--now",
+            "2026-12-20T00:00:00Z",
+            "--json",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert exc_res.returncode == 0, exc_res.stdout + exc_res.stderr
+    lines.append("[policy_exceptions] ok=True")
+    passed += 1
+
+    sync_res = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "formal_runner" / "sync_runners.py"),
+            "--target-root",
+            str(REPO_ROOT),
+            "--check",
+            "--json",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert sync_res.returncode == 0, sync_res.stdout + sync_res.stderr
+    lines.append("[sync_runners --check] ok=True")
+    passed += 1
+
+    tsv_path = scratch_sub / "decisions.tsv"
+    _atomic_write_text(
+        tsv_path,
+        "ts\tphase\tdecision\twhy\tevidence\tresult\n"
+        "2026-12-17T00:00:00Z\tguard\tEnforce trail\tAuditability\treceipts/run.json\tpass\n",
+    )
+    trail_res = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "trail_validator.py"),
+            "--tsv",
+            str(tsv_path),
+            "--check-receipts",
+            "--json",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert trail_res.returncode == 0, trail_res.stdout + trail_res.stderr
+    lines.append("[trail_validator] ok=True")
+    passed += 1
+
+    boot_repo = scratch_sub / "boot-repo"
+    boot_repo.mkdir(parents=True, exist_ok=True)
+    for idx in range(2):
+        boot_res = _run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "tools" / "guardrails" / "bootstrap_guardrails.py"),
+                "--repo-root",
+                str(boot_repo),
+                "--no-git-config",
+                "--json",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+        )
+        assert boot_res.returncode == 0, boot_res.stdout + boot_res.stderr
+        boot_data = json.loads(boot_res.stdout)
+        if idx == 1:
+            assert boot_data["created"] == [] and boot_data["updated"] == []
+    lines.append("[bootstrap_guardrails] idempotent=True")
+    passed += 1
+
+    pytest_cmd = _resolve_pytest_cmd()
+    pytest_res = _run(
+        [
+            *pytest_cmd,
+            "-v",
+            str(REPO_ROOT / "tests" / "test_guardrails_tools.py"),
+            str(REPO_ROOT / "tests" / "test_verify_agystack_env.py"),
+            str(REPO_ROOT / "tests" / "test_hooks.py"),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert pytest_res.returncode == 0, pytest_res.stdout + pytest_res.stderr
+    p_passed, p_failed, p_skipped, p_xfail, p_xpass = _parse_pytest_counts(pytest_res.stdout)
+    assert p_passed > 0 and p_failed == 0 and p_skipped == 0 and p_xfail == 0 and p_xpass == 0, (
+        pytest_res.stdout
+    )
+    lines.append(f"[pytest guardrails+hooks] passed={p_passed}")
+    passed += p_passed
+
+    bun_bin = shutil.which("bun")
+    assert bun_bin is not None, "bun executable missing"
+    watch_dir = REPO_ROOT / "skills" / "poteto-mode" / "scripts"
+    tc_res = _run([bun_bin, "run", "typecheck"], cwd=watch_dir, env=env)
+    assert tc_res.returncode == 0, tc_res.stdout + tc_res.stderr
+    bt_res = _run([bun_bin, "test", "watch-pr/"], cwd=watch_dir, env=env)
+    assert bt_res.returncode == 0, bt_res.stdout + bt_res.stderr
+    lines.append("[watch-pr bun typecheck+test] rc=0")
+    passed += 1
+
+    user_visible = {
+        "portability_files_scanned": ast_payload["files_scanned"],
+        "portability_elapsed_ms": ast_payload["elapsed_ms"],
+        "guardrail_pytest_passed": p_passed,
+        "watch_pr_test_rc": bt_res.returncode,
+    }
+    side_effects = {
+        "scratch_dir": str(scratch_sub),
+        "bootstrap_repo": str(boot_repo),
     }
     return passed, user_visible, side_effects, "\n".join(lines) + "\n"
 
@@ -1188,6 +1433,7 @@ FEATURE_DRIVERS = {
     "runtime-and-model-policy": _drive_runtime_and_model_policy,
     "cloud-swarm-simulation": _drive_cloud_swarm_simulation,
     "plugin-packaging": _drive_plugin_packaging,
+    "guardrails-core": _drive_guardrails_core,
 }
 
 
@@ -1207,7 +1453,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
         )
 
     try:
-        os.mkdir(scratch_dir, 0o700)
+        if os.name == "nt" or sys.platform == "win32":
+            os.mkdir(scratch_dir)
+        else:
+            os.mkdir(scratch_dir, 0o700)
     except FileExistsError as exc:
         raise RuntimeError(
             f"scratch workspace already exists at {scratch_dir}; "
@@ -1216,13 +1465,15 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     created_scratch = True
     try:
-        os.chmod(scratch_dir, 0o700)
+        if os.name != "nt" and sys.platform != "win32":
+            os.chmod(scratch_dir, 0o700)
         _ensure_net_guard(scratch_dir)
         evidence_dir.mkdir(parents=True, exist_ok=True)
         _reject_symlink(evidence_dir, "--evidence-dir")
         if not evidence_dir.is_dir():
             raise RuntimeError(f"--evidence-dir is not a directory: {evidence_dir}")
-        os.chmod(evidence_dir, 0o700)
+        if os.name != "nt" and sys.platform != "win32":
+            os.chmod(evidence_dir, 0o700)
 
         head_sha = _live_head_sha(REPO_ROOT)
         branch = _live_branch(REPO_ROOT)
@@ -1240,7 +1491,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         created_scratch = False
     finally:
         if created_scratch and scratch_dir.exists():
-            shutil.rmtree(scratch_dir, ignore_errors=True)
+            rmtree_force(scratch_dir, ignore_errors=True)
 
     sys.stdout.write(
         f"READY run_id={run_id} scratch={scratch_dir} evidence={evidence_dir}\n"
@@ -1341,7 +1592,7 @@ def _write_summary(evidence_dir: Path, run_id: str, head_sha: str) -> None:
     feature_entries: dict[str, Any] = {}
     for slug in FEATURES:
         proof_path = evidence_dir / slug / "proof.json"
-        if proof_path.is_symlink():
+        if is_link_or_junction(proof_path):
             raise RuntimeError(f"summary error: refusing symlinked proof at {proof_path}")
         if not proof_path.is_file():
             continue
@@ -1377,7 +1628,7 @@ def _clear_feature_artifacts(evidence_dir: Path, slug: str) -> tuple[Path, Path,
     proof_file = feature_ev / "proof.json"
     transcript_file = feature_ev / "transcript.txt"
     for fpath in (proof_file, transcript_file):
-        if fpath.is_symlink():
+        if is_link_or_junction(fpath):
             raise RuntimeError(f"drive error: refusing symlink at {fpath}")
         if fpath.exists():
             fpath.unlink()
@@ -1407,7 +1658,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             raise ValueError(f"unknown feature {feat!r}; expected one of {', '.join(FEATURES)}, all")
 
     summary_file = evidence_dir / "summary.json"
-    if summary_file.is_symlink():
+    if is_link_or_junction(summary_file):
         raise RuntimeError(f"drive error: refusing symlink at {summary_file}")
     if summary_file.exists():
         summary_file.unlink()
@@ -1419,7 +1670,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
     for feat in targets:
         scratch_sub = scratch_dir / f"drive-{feat}"
         if scratch_sub.exists():
-            shutil.rmtree(scratch_sub)
+            rmtree_force(scratch_sub)
         scratch_sub.mkdir(parents=True, exist_ok=True)
 
         feature_ev, proof_file, transcript_file = _clear_feature_artifacts(evidence_dir, feat)
@@ -1467,7 +1718,7 @@ def cmd_drive(args: argparse.Namespace) -> int:
             _atomic_write_json(proof_file, proof_payload)
             _atomic_write_text(transcript_file, transcript)
         except Exception:
-            if proof_file.exists() and not proof_file.is_symlink():
+            if proof_file.exists() and not is_link_or_junction(proof_file):
                 proof_file.unlink()
             raise
         sys.stdout.write(
@@ -1485,7 +1736,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
     evidence_dir: Path | None = None
     meta_file = scratch_dir / "run-meta.json"
-    if meta_file.is_file() and not meta_file.is_symlink():
+    if meta_file.is_file() and not is_link_or_junction(meta_file):
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             if isinstance(meta.get("evidence_dir"), str) and meta["evidence_dir"]:
@@ -1504,7 +1755,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         )
 
     if scratch_dir.exists():
-        shutil.rmtree(scratch_dir)
+        rmtree_force(scratch_dir)
     if scratch_dir.exists():
         raise RuntimeError(f"cleanup error: failed to remove {scratch_dir}")
 

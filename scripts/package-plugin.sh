@@ -5,15 +5,21 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 TEST_MODE=false
 OUTPUT_DIR=""
+ALLOW_MISSING_AGY=false
+EXCEPTION_ID=""
+EXCEPTIONS_FILE="${REPO_ROOT}/policy/exceptions.json"
 
 usage() {
   cat <<'EOF'
-Usage: package-plugin.sh [--test] [--output-dir <dir>]
+Usage: package-plugin.sh [--test] [--output-dir <dir>] [--allow-missing-agy --exception-id <id>] [--exceptions-file <path>]
 
 Options:
-  --test               Validate plugin.json, run agy validate if installed, and verify archive invariants
-  --output-dir <dir>   Write archive to <dir> instead of <repo>/dist
-  -h, --help           Show this help message and exit
+  --test                    Validate plugin.json, run agy validate, and verify archive invariants
+  --output-dir <dir>        Write archive to <dir> instead of <repo>/dist
+  --allow-missing-agy       Permit missing agy CLI during --test only with a valid active --exception-id
+  --exception-id <id>       Active open waiver ID in policy/exceptions.json when --allow-missing-agy is used
+  --exceptions-file <path>  Override policy/exceptions.json path (for testing)
+  -h, --help                Show this help message and exit
 EOF
 }
 
@@ -39,6 +45,42 @@ while [[ $# -gt 0 ]]; do
       fi
       shift
       ;;
+    --allow-missing-agy)
+      ALLOW_MISSING_AGY=true
+      shift
+      ;;
+    --exception-id)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --exception-id requires a waiver ID argument" >&2
+        exit 1
+      fi
+      EXCEPTION_ID="$2"
+      shift 2
+      ;;
+    --exception-id=*)
+      EXCEPTION_ID="${1#--exception-id=}"
+      if [[ -z "${EXCEPTION_ID}" ]]; then
+        echo "Error: --exception-id requires a non-empty waiver ID" >&2
+        exit 1
+      fi
+      shift
+      ;;
+    --exceptions-file)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --exceptions-file requires a path argument" >&2
+        exit 1
+      fi
+      EXCEPTIONS_FILE="$2"
+      shift 2
+      ;;
+    --exceptions-file=*)
+      EXCEPTIONS_FILE="${1#--exceptions-file=}"
+      if [[ -z "${EXCEPTIONS_FILE}" ]]; then
+        echo "Error: --exceptions-file requires a non-empty path" >&2
+        exit 1
+      fi
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -53,6 +95,9 @@ done
 
 if [[ -n "${OUTPUT_DIR}" && "${OUTPUT_DIR}" != /* ]]; then
   OUTPUT_DIR="$(pwd)/${OUTPUT_DIR}"
+fi
+if [[ -n "${EXCEPTIONS_FILE}" && "${EXCEPTIONS_FILE}" != /* ]]; then
+  EXCEPTIONS_FILE="$(pwd)/${EXCEPTIONS_FILE}"
 fi
 
 cd "${REPO_ROOT}" || exit 1
@@ -99,14 +144,27 @@ build_archive() {
     hooks.json.example \
     -x "*.DS_Store" \
     -x "*__pycache__*" \
+    -x "*.pyc" \
+    -x "*.pyo" \
     -x "*.pytest_cache*" \
+    -x "*/.pytest_cache/*" \
+    -x "*/.pytest_cache*" \
     -x "*.ruff_cache*" \
+    -x "*/.ruff_cache/*" \
+    -x "*/.ruff_cache*" \
     -x "*.venv*" \
+    -x "*/.venv/*" \
+    -x "*/.venv*" \
     -x "*node_modules*" \
     -x "*.test.ts" \
     -x "*.test-helper.ts" \
     -x "*/scripts/test/*" \
-    -x "*/scripts/test/"
+    -x "*/scripts/test/" \
+    -x "tools/*" \
+    -x "policy/*" \
+    -x ".githooks/*" \
+    -x ".agystack-cloud-policy.json" \
+    -x "*/.agystack-cloud-policy.json"
   printf '%s\n' "${archive}"
 }
 
@@ -140,10 +198,22 @@ def is_forbidden(name: str) -> bool:
         or name == ".agents"
         or name.startswith("formal/")
         or name == "formal"
+        or name.startswith("tools/")
+        or name == "tools"
+        or name.startswith("policy/")
+        or name == "policy"
+        or name.startswith(".githooks/")
+        or name == ".githooks"
+        or name == ".agystack-cloud-policy.json"
+        or name.endswith("/.agystack-cloud-policy.json")
         or name.endswith(".test.ts")
         or name.endswith(".test-helper.ts")
+        or name.endswith((".pyc", ".pyo"))
         or "__pycache__" in parts
         or "node_modules" in parts
+        or ".pytest_cache" in parts
+        or ".ruff_cache" in parts
+        or any(p.startswith(".venv") for p in parts)
         or "/scripts/test/" in f"/{name}"
         or any(parts[i : i + 2] == ["scripts", "test"] for i in range(len(parts) - 1))
     )
@@ -164,9 +234,17 @@ if [[ "${TEST_MODE}" == "true" ]]; then
   if command -v agy >/dev/null 2>&1; then
     agy plugin validate "${REPO_ROOT}" --strict
     echo "Package dry-run verified successfully for ${NAME} v${VERSION}"
+  elif [[ "${ALLOW_MISSING_AGY}" == "true" && -n "${EXCEPTION_ID}" ]]; then
+    python3 "${REPO_ROOT}/tools/guardrails/policy_exceptions.py" \
+      --file "${EXCEPTIONS_FILE}" \
+      --repo-root "${REPO_ROOT}" \
+      --verify-id "${EXCEPTION_ID}" \
+      --expected-check "package-plugin-agy-cli" \
+      --expected-scope "scripts/package-plugin.sh"
+    echo "Package archive dry-run verified for ${NAME} v${VERSION} (agy absent; active waiver ${EXCEPTION_ID})"
   else
-    echo "WARNING: agy CLI not found on PATH; skipping strict CLI validation." >&2
-    echo "Package archive dry-run verified for ${NAME} v${VERSION} (strict CLI validation skipped)"
+    echo "Error: agy CLI not found on PATH; failing closed. Install agy or pass --allow-missing-agy --exception-id <waiver-id>." >&2
+    exit 1
   fi
   exit 0
 fi
@@ -174,6 +252,10 @@ fi
 DIST_DIR="${OUTPUT_DIR:-${REPO_ROOT}/dist}"
 echo "Packaging ${NAME} v${VERSION} into ${DIST_DIR}/${NAME}-${VERSION}.zip..."
 ARCHIVE="$(build_archive "${DIST_DIR}")"
+if ! verify_archive "${ARCHIVE}"; then
+  rm -f "${ARCHIVE}"
+  exit 1
+fi
 
 echo "Archive created: ${ARCHIVE}"
 ls -lh "${ARCHIVE}"

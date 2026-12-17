@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "max_concurrent_open": 2,
+  "exceptions": [
+    {
+      "id": "EXC-AGY-001",
+      "scope": "scripts/package-plugin.sh",
+      "check": "package-plugin-agy-cli",
+      "reason": "agy CLI binary is not installed in offline CI/devbox runner environments; archive contents and manifest structure are still verified strictly.",
+      "owner_notified": true,
+      "created_at": "2026-12-17T00:00:00Z",
+      "expires_at": "2026-12-31T00:00:00Z",
+      "rectification_plan": "Install agy CLI in CI/devbox image or run strict plugin CLI validation on an Antigravity-enabled runner.",
+      "status": "open"
+    },
+    {
+      "id": "EXC-MAILBOX-CHART-001",
+      "scope": "formal/mailbox",
+      "check": "statechart-degenerate-bounds",
+      "reason": "MailboxProtocol.cfg (MaxQ=2, MaxS=2) reaches 1,348 distinct states, exceeding the 500-state statechart rendering cap; MailboxProtocol-chart.cfg uses MaxQ=1, MaxS=1 for rendering while formal/mailbox/check.sh verifies full bounds.",
+      "owner_notified": true,
+      "created_at": "2026-12-17T00:00:00Z",
+      "expires_at": "2026-12-31T00:00:00Z",
+      "rectification_plan": "Keep full multi-slot bounds verified via formal/mailbox/check.sh and review single-slot statechart projection disclosure.",
+      "status": "open"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "portability_roots": [
+    "tools",
+    "scripts",
+    "skills",
+    ".agents"
+  ],
+  "exceptions_file": "policy/exceptions.json",
+  "formal_dir": "formal"
+}

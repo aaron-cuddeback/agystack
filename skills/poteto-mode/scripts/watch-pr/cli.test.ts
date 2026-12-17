@@ -261,4 +261,83 @@ describe("main", () => {
     expect(harness.stdout.join("")).toContain("JSON (NDJSON while polling)");
     expect(reader.calls).toEqual([]);
   });
+
+  it("refuses silent READY exit 0 and flags blocked_unobservable_checks when external checks are unobservable on a BLOCKED or UNKNOWN PR", async () => {
+    for (const mergeStateStatus of ["BLOCKED", "UNKNOWN"] as const) {
+      const base = fakeReader({
+        facts: { mergeStateStatus, reviewDecision: "APPROVED" },
+        fastPath: { kind: "checks", checks: [passingCheck("unit")] },
+        commitRollups: [{ oid: "head", state: "SUCCESS" }],
+      });
+      const reader: GitHubReader & {
+        hasUnobservableExternalChecks(pr: ReturnType<typeof parsePrNumber>): boolean;
+        anyUnobservableExternalChecks(): boolean;
+      } = {
+        ...base,
+        hasUnobservableExternalChecks: () => true,
+        anyUnobservableExternalChecks: () => true,
+      };
+
+      const jsonHarness = testRuntime(reader);
+      const code = await main(
+        ["--owner", "owner", "--repo", "repo", "--pr", "1"],
+        jsonHarness.runtime
+      );
+      expect(code).toBe(4);
+      expect(jsonHarness.stdout).toHaveLength(1);
+      expect(JSON.parse(jsonHarness.stdout[0])).toMatchObject({
+        kind: "READY",
+        exitCode: 4,
+        external_checks_unobservable: true,
+        blocked_unobservable_checks: true,
+      });
+
+      const prettyHarness = testRuntime(reader);
+      const prettyCode = await main(
+        ["--owner", "owner", "--repo", "repo", "--pr", "1", "--pretty"],
+        prettyHarness.runtime
+      );
+      expect(prettyCode).toBe(4);
+      expect(prettyHarness.stdout.join("")).toContain(
+        "BLOCKER: external checks were unobservable"
+      );
+    }
+  });
+
+  it("annotates external_checks_unobservable on confirmed CLEAN PRs without failing exitCode", async () => {
+    const base = fakeReader({
+      facts: { mergeStateStatus: "CLEAN", reviewDecision: "APPROVED" },
+      fastPath: { kind: "checks", checks: [passingCheck("unit")] },
+      commitRollups: [{ oid: "head", state: "SUCCESS" }],
+    });
+    const reader: GitHubReader & {
+      hasUnobservableExternalChecks(pr: ReturnType<typeof parsePrNumber>): boolean;
+      anyUnobservableExternalChecks(): boolean;
+    } = {
+      ...base,
+      hasUnobservableExternalChecks: () => true,
+      anyUnobservableExternalChecks: () => true,
+    };
+
+    const jsonHarness = testRuntime(reader);
+    const code = await main(
+      ["--owner", "owner", "--repo", "repo", "--pr", "1"],
+      jsonHarness.runtime
+    );
+    expect(code).toBe(0);
+    const parsed = JSON.parse(jsonHarness.stdout[0]);
+    expect(parsed.external_checks_unobservable).toBe(true);
+    expect(parsed.blocked_unobservable_checks).toBeUndefined();
+
+    const prettyHarness = testRuntime(reader);
+    expect(
+      await main(
+        ["--owner", "owner", "--repo", "repo", "--pr", "1", "--pretty"],
+        prettyHarness.runtime
+      )
+    ).toBe(0);
+    expect(prettyHarness.stdout.join("")).toContain(
+      "WARNING: external checks were unobservable"
+    );
+  });
 });

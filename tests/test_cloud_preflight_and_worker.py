@@ -396,7 +396,10 @@ class TestTaskExecutionAndValidation(unittest.TestCase):
         self.assertIn("command test output", output)
 
     def test_command_runner_failure(self):
-        task_item = {"type": "command", "command": "echo 'failing command' >&2; exit 1"}
+        task_item = {
+            "type": "command",
+            "command": f'"{sys.executable}" -c "import sys; print(\'failing command\', file=sys.stderr); sys.exit(1)"',
+        }
         status, output = execute_task(
             task_item=task_item,
             task_brief="",
@@ -987,7 +990,17 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
             old_cwd = Path.cwd()
             try:
                 os.chdir(ws)
-                with patch.dict(os.environ, {"HOME": str(ws)}, clear=False), patch(
+                with patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(ws),
+                        "USERPROFILE": str(ws),
+                        "APPDATA": str(ws / ".config"),
+                        "HOMEDRIVE": "",
+                        "HOMEPATH": "",
+                    },
+                    clear=False,
+                ), patch(
                     "sys.argv", ["cloud_dispatch.py", "--dry-run"]
                 ), patch("sys.stderr", stderr_buf):
                     with self.assertRaises(SystemExit) as cm:
@@ -1070,7 +1083,14 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
             "--vertex",
             "--project", "test-project",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True, env=dict(os.environ, GH_TOKEN="test_tok"))
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=str(self.temp_dir),
+            env=dict(os.environ, GH_TOKEN="test_tok"),
+        )
         payload = json.loads(res.stdout)
         env_vars = payload["env_vars"]
 
@@ -1089,7 +1109,14 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
             "--vertex",
             "--project", "test-project",
         ]
-        res_no_bkt = subprocess.run(cmd_no_bkt, capture_output=True, text=True, check=True, env=dict(os.environ, GH_TOKEN="test_tok"))
+        res_no_bkt = subprocess.run(
+            cmd_no_bkt,
+            capture_output=True,
+            text=True,
+            check=True,
+            cwd=str(self.temp_dir),
+            env=dict(os.environ, GH_TOKEN="test_tok"),
+        )
         payload_no_bkt = json.loads(res_no_bkt.stdout)
         env_vars_no_bkt = payload_no_bkt["env_vars"]
 
@@ -1382,6 +1409,7 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            cwd=str(self.temp_dir),
             env=dict(os.environ, GH_TOKEN="secret_gh_tok", GEMINI_API_KEY="secret_gem_key"),
         )
         payload = json.loads(res.stdout)
@@ -1447,6 +1475,82 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
         self.assertIn("--branch", clone_cmd)
         branch_idx = clone_cmd.index("--branch")
         self.assertEqual(clone_cmd[branch_idx + 1], "feature/custom-base")
+
+    def test_clone_from_source_bundle_requires_exact_ref_match(self):
+        src_wip = self.temp_dir / "src_wip"
+        src_wip.mkdir()
+        subprocess.run(["git", "init", "-b", "main-wip", str(src_wip)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src_wip), "config", "user.name", "Test User"], check=True)
+        subprocess.run(["git", "-C", str(src_wip), "config", "user.email", "test@example.test"], check=True)
+        (src_wip / "app.py").write_text("print('wip')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_wip), "add", "app.py"], check=True)
+        subprocess.run(["git", "-C", str(src_wip), "commit", "-m", "wip init"], check=True, capture_output=True)
+
+        wip_bundle = self.temp_dir / "wip.bundle"
+        subprocess.run(
+            ["git", "-C", str(src_wip), "bundle", "create", str(wip_bundle), "HEAD", "main-wip"],
+            check=True,
+            capture_output=True,
+        )
+        wip_bytes = wip_bundle.read_bytes()
+
+        dest_wip = self.temp_dir / "dest_wip"
+        with patch("cloud_worker._download_gcs_bytes", return_value=wip_bytes), patch(
+            "cloud_worker.run_command", wraps=cloud_worker.run_command
+        ) as spy_run:
+            cloud_worker.clone_from_source_bundle(
+                source_bundle_uri="gs://test-bucket/wip.bundle",
+                branch_name="worker-wip",
+                repo_dir=dest_wip,
+                base_branch="main",
+            )
+
+        clone_cmds = [
+            call.args[0]
+            for call in spy_run.call_args_list
+            if len(call.args[0]) > 1 and call.args[0][0] == "git" and call.args[0][1] == "clone"
+        ]
+        self.assertEqual(len(clone_cmds), 1)
+        self.assertNotIn("--branch", clone_cmds[0])
+        self.assertTrue((dest_wip / "app.py").is_file())
+
+        src_main = self.temp_dir / "src_main"
+        src_main.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(src_main)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src_main), "config", "user.name", "Test User"], check=True)
+        subprocess.run(["git", "-C", str(src_main), "config", "user.email", "test@example.test"], check=True)
+        (src_main / "main.py").write_text("print('main')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_main), "add", "main.py"], check=True)
+        subprocess.run(["git", "-C", str(src_main), "commit", "-m", "main init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src_main), "checkout", "-b", "main-wip"], check=True, capture_output=True)
+        (src_main / "wip.py").write_text("print('wip')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_main), "add", "wip.py"], check=True)
+        subprocess.run(["git", "-C", str(src_main), "commit", "-m", "wip branch"], check=True, capture_output=True)
+
+        exact_bundle = self.temp_dir / "exact.bundle"
+        subprocess.run(
+            ["git", "-C", str(src_main), "bundle", "create", str(exact_bundle), "HEAD", "main", "main-wip"],
+            check=True,
+            capture_output=True,
+        )
+        dest_main = self.temp_dir / "dest_main"
+        with patch("cloud_worker._download_gcs_bytes", return_value=exact_bundle.read_bytes()), patch(
+            "cloud_worker.run_command", wraps=cloud_worker.run_command
+        ) as spy_run_exact:
+            cloud_worker.clone_from_source_bundle(
+                source_bundle_uri="gs://test-bucket/exact.bundle",
+                branch_name="worker-main",
+                repo_dir=dest_main,
+                base_branch="main",
+            )
+        exact_clone_cmds = [
+            call.args[0]
+            for call in spy_run_exact.call_args_list
+            if len(call.args[0]) > 1 and call.args[0][0] == "git" and call.args[0][1] == "clone"
+        ]
+        self.assertEqual(len(exact_clone_cmds), 1)
+        self.assertIn("--branch", exact_clone_cmds[0])
+        self.assertEqual(exact_clone_cmds[0][exact_clone_cmds[0].index("--branch") + 1], "main")
 
     @patch("urllib.request.urlopen")
     @patch("subprocess.run")
@@ -1923,7 +2027,10 @@ class TestStagnancyTrackerAndHooks(unittest.TestCase):
             repo_dir = Path(tmp_dir)
             with patch.dict(os.environ, {"COMMAND_TIMEOUT": "1"}):
                 status, output = execute_task(
-                    task_item={"type": "command", "command": "echo started; sleep 2"},
+                    task_item={
+                        "type": "command",
+                        "command": f'"{sys.executable}" -c "import time; print(\'started\', flush=True); time.sleep(2)"',
+                    },
                     task_brief="Run long command",
                     repo_dir=repo_dir,
                     model_override="flash",
@@ -3527,7 +3634,17 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
             old_cwd = Path.cwd()
             try:
                 os.chdir(ws)
-                with patch.dict(os.environ, {"HOME": str(home_path)}, clear=False):
+                with patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(home_path),
+                        "USERPROFILE": str(home_path),
+                        "APPDATA": str(home_path / ".config"),
+                        "HOMEDRIVE": "",
+                        "HOMEPATH": "",
+                    },
+                    clear=False,
+                ):
                     self.assertEqual(resolve_swarm_model(), "gemini-4-neon")
                     ws_cfg.unlink()
                     self.assertEqual(resolve_swarm_model(), "gemini-4-hydrogen")
@@ -3557,7 +3674,14 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
                 os.chdir(ws)
                 with patch.dict(
                     os.environ,
-                    {"HOME": str(root), "STORAGE_MESSENGER_LOCAL_DIR": str(storage_dir)},
+                    {
+                        "HOME": str(root),
+                        "USERPROFILE": str(root),
+                        "APPDATA": str(root / ".config"),
+                        "HOMEDRIVE": "",
+                        "HOMEPATH": "",
+                        "STORAGE_MESSENGER_LOCAL_DIR": str(storage_dir),
+                    },
                     clear=False,
                 ), patch(
                     "sys.argv",
@@ -3611,7 +3735,14 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
                         out = io.StringIO()
                         with patch.dict(
                             os.environ,
-                            {"HOME": str(ws), "GH_TOKEN": "test_tok"},
+                            {
+                                "HOME": str(ws),
+                                "USERPROFILE": str(ws),
+                                "APPDATA": str(ws / ".config"),
+                                "HOMEDRIVE": "",
+                                "HOMEPATH": "",
+                                "GH_TOKEN": "test_tok",
+                            },
                             clear=False,
                         ), patch(
                             "sys.argv",
