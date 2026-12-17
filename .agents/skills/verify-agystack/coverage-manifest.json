@@ -285,6 +285,13 @@
       ],
       "formal_models": []
     },
+    "tools/guardrails/kms_sign_ci.py": {
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
     "tools/guardrails/kms_verify.py": {
       "sha256": "6ab858800c6c2ecf76335ddca67bf63889e08b834cf58f18949779f78b11479f",
       "features": [
