@@ -362,6 +362,47 @@ def test_bootstrap_guardrails_is_idempotent_and_preserves_existing_ledger(tmp_pa
     assert "KEEP-ME" in (repo / "policy" / "exceptions.json").read_text(encoding="utf-8")
 
 
+def test_bootstrap_guardrails_preserves_custom_roots_and_force_uses_detected_roots(tmp_path: Path) -> None:
+    repo = tmp_path / "custom-roots"
+    for d in ("tools", "scripts", "skills", ".agents"):
+        (repo / d).mkdir(parents=True)
+    hook_path = repo / ".githooks" / "pre-commit"
+    hook_path.parent.mkdir(parents=True)
+    custom_hook = "#!/bin/sh\necho custom-hook\n"
+    hook_path.write_text(custom_hook, encoding="utf-8")
+
+    res = bootstrap_guardrails.bootstrap_repository(repo, configure_git_hooks=False, force=False)
+    assert ".githooks/pre-commit" in res.unchanged
+    assert hook_path.read_text(encoding="utf-8") == custom_hook
+
+    forced = bootstrap_guardrails.bootstrap_repository(repo, configure_git_hooks=False, force=True)
+    assert ".githooks/pre-commit" in forced.updated
+    rendered = hook_path.read_text(encoding="utf-8")
+    for expected in ("tools", "scripts", "skills", ".agents"):
+        assert expected in rendered
+
+
+def test_windows_portability_ast_fails_closed_on_missing_or_symlinked_roots(tmp_path: Path) -> None:
+    missing = tmp_path / "missing_dir"
+    rep = windows_portability_ast.scan_paths([missing], repo_root=tmp_path)
+    assert not rep.ok
+    assert any(v.rule == "W000_INVALID_ROOT" for v in rep.violations)
+    assert windows_portability_ast.main(["--repo-root", str(tmp_path), "--roots", "missing_dir"]) == 1
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except OSError:
+        return
+    link_rep = windows_portability_ast.scan_paths([link_dir], repo_root=tmp_path)
+    assert not link_rep.ok
+    assert any(v.rule == "W000_INVALID_ROOT" for v in link_rep.violations)
+    assert windows_portability_ast.main(["--repo-root", str(tmp_path), "--roots", "link_dir"]) == 1
+
+
 def test_kms_verify_round_trip_and_committed_public_key(tmp_path: Path) -> None:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -581,6 +622,8 @@ def test_kms_sign_ci_round_trip_and_tamper_detection(tmp_path: Path, monkeypatch
             return {"access_token": "sts-fed-tok"}
         if ":generateAccessToken" in url:
             assert headers["Authorization"] == "Bearer sts-fed-tok"
+            assert json_body["scope"] == ["https://www.googleapis.com/auth/cloudkms"]
+            assert json_body["lifetime"] == "300s"
             return {"accessToken": "sa-kms-tok"}
         if ":asymmetricSign" in url:
             assert headers["Authorization"] == "Bearer sa-kms-tok"

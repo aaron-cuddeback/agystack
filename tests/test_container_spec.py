@@ -59,13 +59,13 @@ class TestContainerSpec(unittest.TestCase):
             "curl",
             "zip",
             "unzip",
+            "xz-utils",
             "ca-certificates",
             "gnupg",
             "bubblewrap",
             "util-linux",
             "procps",
             "openjdk-21-jdk-headless",
-            "nodejs",
         ]
         for pkg in required_packages:
             pattern = rf"\b{re.escape(pkg)}\b"
@@ -73,14 +73,19 @@ class TestContainerSpec(unittest.TestCase):
                 re.search(pattern, self.dockerfile_content),
                 f"Missing required system package in Dockerfile: {pkg}",
             )
-        self.assertIn("setup_22.x", self.dockerfile_content)
+        self.assertIn("NODE_VERSION=22.24.0", self.dockerfile_content)
+        self.assertIn("BUN_VERSION=1.3.14", self.dockerfile_content)
 
     def test_formal_and_js_toolchain_without_rust_bloat(self):
-        self.assertIn("https://bun.sh/install", self.dockerfile_content)
+        self.assertIn("https://nodejs.org/dist/v${NODE_VERSION}/", self.dockerfile_content)
+        self.assertIn("https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/", self.dockerfile_content)
         self.assertIn("tla2tools-1.7.4.jar", self.dockerfile_content)
-        self.assertIn("sha256sum -c -", self.dockerfile_content)
+        self.assertGreaterEqual(self.dockerfile_content.count("sha256sum -c -"), 3)
         self.assertIn("/home/worker/.cache/agystack-tla/tla2tools-1.7.4.jar", self.dockerfile_content)
-        self.assertIn("ruff pytest", self.dockerfile_content)
+        self.assertIn("--require-hashes -r /app/requirements-tools.txt", self.dockerfile_content)
+        self.assertNotIn("deb.nodesource.com", self.dockerfile_content)
+        self.assertNotIn("bun.sh/install", self.dockerfile_content)
+        self.assertNotIn("| bash", self.dockerfile_content)
         self.assertNotIn("sh.rustup.rs", self.dockerfile_content)
         self.assertNotIn("build-essential", self.dockerfile_content)
 

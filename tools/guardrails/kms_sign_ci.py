@@ -108,7 +108,10 @@ def exchange_wif_for_sa_token(
         sa_url,
         method="POST",
         headers={"Authorization": f"Bearer {fed_tok.strip()}"},
-        json_body={"scope": ["https://www.googleapis.com/auth/cloud-platform"]},
+        json_body={
+            "scope": ["https://www.googleapis.com/auth/cloudkms"],
+            "lifetime": "300s",
+        },
     )
     sa_tok = sa_resp.get("accessToken")
     if not isinstance(sa_tok, str) or not sa_tok.strip():

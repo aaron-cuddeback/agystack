@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -18,7 +19,11 @@ if __package__ in {None, ""}:
 
 from tools.guardrails.win_compat import atomic_write_text, is_link_or_junction
 
-PRE_COMMIT_TEMPLATE = """#!/bin/sh
+
+def _render_pre_commit_hook(portability_roots: Sequence[str]) -> str:
+    cleaned = [str(r).strip() for r in portability_roots if str(r).strip()]
+    roots_args = " ".join(shlex.quote(r) for r in (cleaned or ["tools", "scripts"]))
+    return f"""#!/bin/sh
 set -eu
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"
@@ -27,7 +32,7 @@ if [ -z "$REPO_ROOT" ]; then
     REPO_ROOT="$(CDPATH='' cd -- "$HOOK_DIR/.." && (pwd -W 2>/dev/null || pwd))"
 fi
 
-find_python() {
+find_python() {{
     for cmd in python3 python; do
         if command -v "$cmd" >/dev/null 2>&1 && "$cmd" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
             printf '%s' "$cmd"
@@ -39,7 +44,7 @@ find_python() {
         return 0
     fi
     return 1
-}
+}}
 
 PY_CMD="$(find_python || true)"
 if [ -z "$PY_CMD" ]; then
@@ -47,15 +52,15 @@ if [ -z "$PY_CMD" ]; then
     exit 1
 fi
 
-run_py() {
+run_py() {{
     case "$PY_CMD" in
         "py -3") py -3 -s "$@" ;;
         *) "$PY_CMD" -s "$@" ;;
     esac
-}
+}}
 
 if [ -f "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" ]; then
-    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots tools
+    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots {roots_args}
 fi
 
 if [ -f "$REPO_ROOT/tools/guardrails/policy_exceptions.py" ] && [ -f "$REPO_ROOT/policy/exceptions.json" ]; then
@@ -68,6 +73,9 @@ if [ -f "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" ]; then
     fi
 fi
 """
+
+
+PRE_COMMIT_TEMPLATE = _render_pre_commit_hook(["tools", "scripts"])
 
 EXCEPTIONS_STUB: dict[str, object] = {
     "schema_version": 1,
@@ -105,6 +113,20 @@ def _detect_portability_roots(repo_root: Path) -> list[str]:
     candidates = ("tools", "scripts", "skills", ".agents", "src", "h2f")
     existing = [name for name in candidates if (repo_root / name).is_dir()]
     return existing or ["tools", "scripts"]
+
+
+def _configured_portability_roots(repo_root: Path) -> list[str] | None:
+    guardrails_cfg = repo_root / "policy" / "guardrails.json"
+    if not guardrails_cfg.is_file() or is_link_or_junction(guardrails_cfg):
+        return None
+    try:
+        loaded = json.loads(guardrails_cfg.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    roots = loaded.get("portability_roots") if isinstance(loaded, dict) else None
+    if isinstance(roots, list) and roots and all(isinstance(r, str) and r.strip() for r in roots):
+        return [r.strip() for r in roots]
+    return None
 
 
 def _ensure_executable(path: Path) -> None:
@@ -166,11 +188,17 @@ def bootstrap_repository(
     updated: list[str] = []
     unchanged: list[str] = []
 
+    detected_roots = _detect_portability_roots(root)
+    hook_roots = (
+        detected_roots
+        if force
+        else (_configured_portability_roots(root) or detected_roots)
+    )
     _write_if_needed(
         root,
         ".githooks/pre-commit",
-        PRE_COMMIT_TEMPLATE,
-        overwrite_existing=True,
+        _render_pre_commit_hook(hook_roots),
+        overwrite_existing=force,
         executable=True,
         created=created,
         updated=updated,
@@ -190,7 +218,7 @@ def bootstrap_repository(
 
     starter_cfg = {
         "schema_version": 1,
-        "portability_roots": _detect_portability_roots(root),
+        "portability_roots": detected_roots,
         "exceptions_file": "policy/exceptions.json",
         "formal_dir": _detect_formal_dir(root),
     }

@@ -1507,12 +1507,25 @@ def run_preflight(
             )
 
         clean_url = clean_repo_url(repo_url)
-        cred_helper = f"!f() {{ echo password={gh_token}; }}; f"
-        probe_target = ["git", "-c", f"credential.helper={cred_helper}", "ls-remote"]
+        cred_helper = (
+            '!f() { test "$1" = get || exit 0; '
+            "printf 'username=x-access-token\\npassword=%s\\n' \"$AGYSTACK_GIT_PREFLIGHT_TOKEN\"; }; f"
+        )
+        probe_target = [
+            "git",
+            "-c",
+            "credential.helper=",
+            "-c",
+            f"credential.helper={cred_helper}",
+            "ls-remote",
+        ]
         if base_branch:
             probe_target.extend(["--heads", clean_url, base_branch])
         else:
             probe_target.extend([clean_url, "HEAD"])
+        preflight_env = os.environ.copy()
+        preflight_env["AGYSTACK_GIT_PREFLIGHT_TOKEN"] = gh_token
+        preflight_env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             ls_res = subprocess.run(
                 probe_target,
@@ -1520,23 +1533,24 @@ def run_preflight(
                 text=True,
                 check=True,
                 timeout=15,
+                env=preflight_env,
             )
             if base_branch and not ls_res.stdout.strip():
                 raise RuntimeError(
-                    f"Base branch '{base_branch}' not found on remote origin '{clean_repo_url(repo_url)}'.\n"
+                    f"Base branch '{base_branch}' not found on remote origin '{clean_url}'.\n"
                     f"Please verify the branch name and push it to remote before dispatching cloud swarm workers."
                 )
             target_desc = f"base branch '{base_branch}'" if base_branch else "HEAD"
-            print(f"  [PASS] Git remote authentication & repository accessibility verified ({repo_url}, {target_desc}).")
+            print(f"  [PASS] Git remote authentication & repository accessibility verified ({clean_url}, {target_desc}).")
         except subprocess.CalledProcessError as exc:
             err_msg = exc.stderr.replace(gh_token, "REDACTED") if gh_token in exc.stderr else exc.stderr
             raise RuntimeError(
-                f"Git repository accessibility check failed for '{repo_url}'.\n"
+                f"Git repository accessibility check failed for '{clean_url}'.\n"
                 f"git ls-remote exited with code {exc.returncode}: {err_msg.strip()}\n"
                 "Please verify GH_TOKEN permissions and repository URL."
             ) from exc
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"Timed out connecting to git repository '{repo_url}'.") from exc
+            raise RuntimeError(f"Timed out connecting to git repository '{clean_url}'.") from exc
         except Exception as exc:
             raise RuntimeError(f"Git remote accessibility error: {exc}") from exc
 
@@ -2088,13 +2102,19 @@ def validate_cloud_admission(
                     )
 
         allowed_repos = policy_data.get("allowed_repos")
-        if isinstance(allowed_repos, list) and repo_url and repo_url != "gcs-source-bundle":
-            norm_used_repo = _normalize_repo_id(repo_url)
-            norm_allowed = {_normalize_repo_id(str(r)) for r in allowed_repos}
-            if norm_used_repo and norm_used_repo not in norm_allowed:
+        if isinstance(allowed_repos, list):
+            clean_used = (repo_url or "").strip()
+            if not clean_used or clean_used.lower() == "gcs-source-bundle":
                 violations.append(
-                    f"Repository {repo_url!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
+                    f"Real repository URL is required when {found_policy} enforces allowed_repos={allowed_repos}; 'gcs-source-bundle' cannot bypass the allowlist."
                 )
+            else:
+                norm_used_repo = _normalize_repo_id(clean_used)
+                norm_allowed = {_normalize_repo_id(str(r)) for r in allowed_repos}
+                if not norm_used_repo or norm_used_repo not in norm_allowed:
+                    violations.append(
+                        f"Repository {repo_url!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
+                    )
 
     cost_confirmed = bool(confirm_cloud_cost or _is_truthy(env.get("AGYSTACK_CONFIRM_CLOUD_COST")))
     if live_dispatch and not cost_confirmed:
@@ -2289,11 +2309,23 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             mailbox_parser.print_help()
         return
 
+    harvest_bucket_override = (
+        (args.gcs_bucket or "").strip()
+        or os.environ.get("GCS_BUCKET", "").strip()
+        or os.environ.get("GCS_RESULTS_BUCKET", "").strip()
+    )
     try:
         runtime_cfg = find_runtime_config(raise_on_invalid=True) or {}
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+        if args.harvest_session and harvest_bucket_override:
+            print(
+                f"Warning: Ignoring invalid runtime config during --harvest-session: {exc}",
+                file=sys.stderr,
+            )
+            runtime_cfg = {}
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     job_name = args.job_name or runtime_cfg.get("job_name") or "agystack-swarm-worker"
     region = args.region or runtime_cfg.get("region") or "us-central1"
@@ -2506,9 +2538,14 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         parser.error("--tasks must match the manifest task count")
     manifest_serialized = json.dumps(tasks_list) if tasks_list else ""
 
+    if args.repo and args.repo.strip().lower() == "gcs-source-bundle":
+        print(
+            "Error: 'gcs-source-bundle' is reserved and cannot be passed to --repo.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     repo_url = args.repo or get_git_remote_url()
-    if args.source_bundle_gcs and not repo_url:
-        repo_url = "gcs-source-bundle"
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
     secrets_mapping: Optional[Dict[str, str]] = None

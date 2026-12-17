@@ -1150,17 +1150,45 @@ def _is_test_rel(rel_posix: str) -> bool:
     return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
 
 
-def collect_python_files(
+def _collect_python_files_checked(
     roots: Sequence[Path],
     *,
     repo_root: Path | None = None,
     include_tests: bool = False,
-) -> list[tuple[Path, str]]:
+) -> tuple[list[tuple[Path, str]], list[PortabilityViolation]]:
     found: list[tuple[Path, str]] = []
+    invalid: list[PortabilityViolation] = []
     seen: set[Path] = set()
     base_root = repo_root.resolve() if repo_root is not None else None
     for raw_root in roots:
+        disp = raw_root.as_posix()
+        if base_root is not None and raw_root.is_absolute():
+            try:
+                if raw_root.is_relative_to(base_root):
+                    disp = raw_root.relative_to(base_root).as_posix()
+            except ValueError:
+                pass
         if is_link_or_junction(raw_root):
+            invalid.append(
+                PortabilityViolation(
+                    file=disp,
+                    line=1,
+                    rule="W000_INVALID_ROOT",
+                    symbol=raw_root.name or disp,
+                    message=f"Refusing symlink or junction scan root: {raw_root}",
+                )
+            )
+            continue
+        if not raw_root.exists():
+            invalid.append(
+                PortabilityViolation(
+                    file=disp,
+                    line=1,
+                    rule="W000_INVALID_ROOT",
+                    symbol=raw_root.name or disp,
+                    message=f"Missing portability scan root: {raw_root}",
+                )
+            )
             continue
         if raw_root.is_file():
             if raw_root.suffix in {".py", ".pyw"}:
@@ -1176,6 +1204,15 @@ def collect_python_files(
                         found.append((resolved, rel))
             continue
         if not raw_root.is_dir():
+            invalid.append(
+                PortabilityViolation(
+                    file=disp,
+                    line=1,
+                    rule="W000_INVALID_ROOT",
+                    symbol=raw_root.name or disp,
+                    message=f"Scan root is neither a file nor a directory: {raw_root}",
+                )
+            )
             continue
         root_resolved = raw_root.resolve()
         for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
@@ -1201,6 +1238,20 @@ def collect_python_files(
                 if include_tests or not _is_test_rel(rel):
                     found.append((resolved, rel))
     found.sort(key=lambda item: item[1])
+    return found, invalid
+
+
+def collect_python_files(
+    roots: Sequence[Path],
+    *,
+    repo_root: Path | None = None,
+    include_tests: bool = False,
+) -> list[tuple[Path, str]]:
+    found, _invalid = _collect_python_files_checked(
+        roots,
+        repo_root=repo_root,
+        include_tests=include_tests,
+    )
     return found
 
 
@@ -1211,8 +1262,27 @@ def scan_paths(
     include_tests: bool = False,
 ) -> PortabilityReport:
     started = time.perf_counter()
-    files = collect_python_files(roots, repo_root=repo_root, include_tests=include_tests)
-    all_violations: list[PortabilityViolation] = []
+    if not roots:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return PortabilityReport(
+            files_scanned=0,
+            elapsed_ms=elapsed_ms,
+            violations=(
+                PortabilityViolation(
+                    file=".",
+                    line=1,
+                    rule="W000_INVALID_ROOT",
+                    symbol="roots",
+                    message="No scan roots provided.",
+                ),
+            ),
+        )
+    files, invalid = _collect_python_files_checked(
+        roots,
+        repo_root=repo_root,
+        include_tests=include_tests,
+    )
+    all_violations: list[PortabilityViolation] = list(invalid)
     for full_path, rel_path in files:
         with tokenize.open(full_path) as handle:
             source = handle.read()
@@ -1238,7 +1308,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--roots",
         nargs="+",
-        default=list(DEFAULT_ROOTS),
+        default=None,
         help="Files or directories to scan (relative to --repo-root or absolute).",
     )
     parser.add_argument(
@@ -1253,10 +1323,17 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     repo_root = args.repo_root.resolve()
-    resolved_roots = [
-        p if p.is_absolute() else (repo_root / p)
-        for p in (Path(raw) for raw in args.roots)
-    ]
+    if args.roots is None:
+        resolved_roots = [
+            repo_root / name for name in DEFAULT_ROOTS if (repo_root / name).exists()
+        ]
+        if not resolved_roots:
+            resolved_roots = [repo_root / DEFAULT_ROOTS[0]]
+    else:
+        resolved_roots = [
+            p if p.is_absolute() else (repo_root / p)
+            for p in (Path(raw) for raw in args.roots)
+        ]
     report = scan_paths(
         resolved_roots,
         repo_root=repo_root,

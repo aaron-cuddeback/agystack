@@ -1857,32 +1857,44 @@ def _is_pyenv_shim_path(path_str: str) -> bool:
     )
 
 
+def _norm_path_for_match(path_str: str) -> str:
+    norm = path_str.replace("\\", "/").rstrip("/")
+    return norm.lower() if os.name == "nt" else norm
+
+
 def _effective_caller_path(path_env, which_fn):
     if path_env is not None:
         return path_env, None
     raw_path = os.environ.get("PATH", "")
     if which_fn is not None:
         return raw_path, None
-    install_prefix = os.environ.get("_PYENV_INSTALL_PREFIX", "").strip().rstrip("/\\")
+    install_prefix = _norm_path_for_match(os.environ.get("_PYENV_INSTALL_PREFIX", "").strip())
     pyenv_version = os.environ.get("PYENV_VERSION", "").strip()
     if not install_prefix or not pyenv_version:
         return raw_path, None
     entries = [p for p in raw_path.split(os.pathsep) if p]
+    norm_entries = [_norm_path_for_match(p) for p in entries]
     libexec_dir = f"{install_prefix}/libexec"
-    if libexec_dir not in entries:
+    if libexec_dir not in norm_entries:
         return raw_path, None
-    libexec_idx = entries.index(libexec_dir)
+    libexec_idx = norm_entries.index(libexec_dir)
     if libexec_idx < 1:
         return raw_path, None
     injected_bin = entries[libexec_idx - 1]
-    if not injected_bin.endswith(f"/versions/{pyenv_version}/bin"):
+    version_bin_suffix = f"/versions/{pyenv_version}/bin"
+    if os.name == "nt":
+        version_bin_suffix = version_bin_suffix.lower()
+    if not norm_entries[libexec_idx - 1].endswith(version_bin_suffix):
         return raw_path, None
-    pyenv_root = os.environ.get("PYENV_ROOT", "").strip().rstrip("/\\")
+    pyenv_root = _norm_path_for_match(os.environ.get("PYENV_ROOT", "").strip())
     plugin_prefixes = [f"{install_prefix}/plugins/"]
     if pyenv_root and pyenv_root != install_prefix:
         plugin_prefixes.append(f"{pyenv_root}/plugins/")
     end_idx = libexec_idx + 1
-    while end_idx < len(entries) and any(entries[end_idx].startswith(pfx) for pfx in plugin_prefixes):
+    while end_idx < len(norm_entries) and any(
+        norm_entries[end_idx].startswith(pfx) or norm_entries[end_idx] == pfx.rstrip("/")
+        for pfx in plugin_prefixes
+    ):
         end_idx += 1
     unshimmed = entries[: libexec_idx - 1] + entries[end_idx:]
     return os.pathsep.join(unshimmed), injected_bin

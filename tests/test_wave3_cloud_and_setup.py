@@ -209,6 +209,79 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         self.assertTrue(report["live_ready"])
         self.assertEqual(report["effective_max_tasks"], 12)
 
+    def test_source_bundle_cannot_bypass_allowed_repos(self):
+        self.policy_file.write_text(
+            json.dumps(
+                {
+                    "cloud_swarm_allowed": True,
+                    "max_tasks": 4,
+                    "allowed_models": ["gemini-4-hydrogen"],
+                    "allowed_repos": ["org/allowed-repo"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_sentinel = self._run_dispatch_cli(
+            [
+                "--dry-run",
+                "--model",
+                "gemini-4-hydrogen",
+                "--repo",
+                "gcs-source-bundle",
+                "--manifest",
+                str(self.manifest_file),
+            ]
+        )
+        self.assertNotEqual(res_sentinel.returncode, 0)
+        self.assertIn("reserved", res_sentinel.stderr.lower())
+
+        res_bundle_no_origin = self._run_dispatch_cli(
+            [
+                "--dry-run",
+                "--source-bundle-gcs",
+                "--model",
+                "gemini-4-hydrogen",
+                "--manifest",
+                str(self.manifest_file),
+            ]
+        )
+        self.assertNotEqual(res_bundle_no_origin.returncode, 0)
+        self.assertIn("allowed_repos", res_bundle_no_origin.stderr)
+
+    def test_harvest_session_ignores_malformed_runtime_config_with_explicit_bucket(self):
+        home_dir = self.tmp / "harvest_home"
+        cfg_dir = home_dir / ".gemini" / "config" / "plugins" / "agystack"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "agystack-runtime.json").write_text("{not-valid-json", encoding="utf-8")
+
+        storage_dir = self.tmp / "local_gcs"
+        task_dir = storage_dir / "explicit-bkt" / "swarms" / "sess-bad-rt" / "task-0"
+        task_dir.mkdir(parents=True)
+        (task_dir / "status.json").write_text(json.dumps({"task_index": 0, "status": "PASS"}), encoding="utf-8")
+        (task_dir / "patch.diff").write_text("--- a/x\n+++ b/x\n+ok\n", encoding="utf-8")
+
+        sub_cwd = self.tmp / "harvest_cwd"
+        sub_cwd.mkdir()
+
+        res = self._run_dispatch_cli(
+            [
+                "--harvest-session",
+                "sess-bad-rt",
+                "--tasks",
+                "1",
+                "--gcs-bucket",
+                "explicit-bkt",
+            ],
+            cwd=sub_cwd,
+            env=_clean_remote_env(
+                HOME=str(home_dir),
+                STORAGE_MESSENGER_LOCAL_DIR=str(storage_dir),
+            ),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Winning Candidate #1", res.stdout)
+        self.assertIn("Ignoring invalid runtime config", res.stderr)
+
     def test_hard_task_cap_and_policy_ceiling(self):
         self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": True}), encoding="utf-8")
 
@@ -966,12 +1039,15 @@ class TestWave3ExecutionRedactionAndDockerfile(unittest.TestCase):
     def test_dockerfile_python312_and_node22_with_invariants(self):
         df = (CLOUD_SCRIPTS / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("FROM python:3.12-slim", df)
-        self.assertIn("https://deb.nodesource.com/setup_22.x", df)
+        self.assertIn("https://nodejs.org/dist/v${NODE_VERSION}/", df)
+        self.assertIn("NODE_VERSION=22.24.0", df)
         self.assertIn("requirements.txt", df)
-        self.assertIn("https://bun.sh/install", df)
+        self.assertIn("--require-hashes -r /app/requirements-tools.txt", df)
+        self.assertIn("https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/", df)
+        self.assertGreaterEqual(df.count("sha256sum -c -"), 3)
+        self.assertNotIn("| bash", df)
         self.assertIn("tla2tools-1.7.4.jar", df)
         self.assertIn("zip", df)
-        self.assertIn("ruff pytest", df)
         self.assertNotIn("sh.rustup.rs", df)
         self.assertIn("USER worker", df)
 

@@ -1464,6 +1464,25 @@ class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
                 self.assertFalse(res_direct["shim_detected"])
                 self.assertEqual(Path(res_direct["resolved_python"]).resolve(), direct_exe.resolve())
 
+    def test_effective_caller_path_handles_windows_backslashes(self):
+        fake_root = r"C:\Users\runneradmin\opt\pyenv"
+        fake_direct = rf"{fake_root}\versions\3.12.16\bin"
+        fake_libexec = rf"{fake_root}\libexec"
+        fake_plugin = rf"{fake_root}\plugins\pyenv-virtualenv\bin"
+        fake_shims = rf"{fake_root}\shims"
+        env = {
+            "PYENV_ROOT": fake_root,
+            "_PYENV_INSTALL_PREFIX": r"c:\users\runneradmin\opt\pyenv",
+            "PYENV_VERSION": "3.12.16",
+            "PATH": ";".join([fake_direct, fake_libexec, fake_plugin, fake_shims, r"C:\Windows\System32"]),
+        }
+        with patch("setup_runtime.os.name", "nt"), patch("setup_runtime.os.pathsep", ";"), patch.dict(
+            os.environ, env, clear=True
+        ):
+            unshimmed, injected = setup_runtime._effective_caller_path(None, None)
+            self.assertEqual(injected, fake_direct)
+            self.assertEqual(unshimmed, ";".join([fake_shims, r"C:\Windows\System32"]))
+
     def test_python_shim_precedence_prefers_later_python3_over_earlier_python(self):
         with isolated_home() as tmp_home:
             shim_dir = tmp_home / "opt" / "pyenv" / "shims"
