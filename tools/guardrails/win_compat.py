@@ -13,7 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import IO, Any
+from typing import IO
 
 IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 _UMASK_LOCK = threading.Lock()
@@ -143,7 +143,7 @@ def atomic_write_text(
 
 
 def _make_writable_and_retry(
-    func: Callable[[str], Any],
+    func: Callable[[str], object],
     path_str: str,
     _exc: BaseException,
 ) -> None:
@@ -160,8 +160,12 @@ def _make_writable_and_retry(
         func(path_str)
 
 
-def _legacy_onerror(func: Callable[[str], Any], path_str: str, exc_info: Any) -> None:
-    exc = exc_info[1] if isinstance(exc_info, tuple) and len(exc_info) > 1 else OSError()
+def _legacy_onerror(func: Callable[[str], object], path_str: str, exc_info: object) -> None:
+    exc = (
+        exc_info[1]
+        if isinstance(exc_info, tuple) and len(exc_info) > 1 and isinstance(exc_info[1], BaseException)
+        else OSError()
+    )
     _make_writable_and_retry(func, path_str, exc)
 
 
@@ -199,7 +203,7 @@ def current_uid_or_none() -> int | None:
 
 @contextlib.contextmanager
 def shared_file_lock(
-    file_obj: IO[Any],
+    file_obj: IO[bytes] | IO[str],
     *,
     exclusive: bool = True,
     blocking: bool = True,

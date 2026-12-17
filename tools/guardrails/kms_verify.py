@@ -7,6 +7,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import importlib
 import json
 import shutil
 import subprocess
@@ -155,7 +156,7 @@ def verify_ecdsa_p256_signature(
         use_crypto = True
     elif backend == "auto":
         try:
-            import cryptography  # noqa: F401
+            importlib.import_module("cryptography")
         except ImportError:
             use_crypto = False
         else:

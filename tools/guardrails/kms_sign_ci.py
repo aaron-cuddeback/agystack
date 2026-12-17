@@ -15,7 +15,6 @@ import urllib.request
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -29,10 +28,10 @@ def _http_json(
     *,
     method: str = "GET",
     headers: dict[str, str] | None = None,
-    json_body: dict[str, Any] | None = None,
+    json_body: dict[str, object] | None = None,
     form_body: dict[str, str] | None = None,
     timeout: float = 20.0,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     req_headers = dict(headers or {})
     data: bytes | None = None
     if json_body is not None:
@@ -49,7 +48,10 @@ def _http_json(
     except urllib.error.HTTPError as exc:
         err_detail = exc.read().decode("utf-8", errors="replace")[:500]
         raise RuntimeError(f"HTTP {exc.code} calling {url}: {err_detail}") from exc
-    return json.loads(raw)
+    loaded = json.loads(raw)
+    if not isinstance(loaded, dict):
+        raise RuntimeError(f"Expected JSON object from {url}, got {type(loaded).__name__}")
+    return {str(k): v for k, v in loaded.items()}
 
 
 def fetch_github_oidc_token(
@@ -181,7 +183,7 @@ def sign_ci_attestation(
     proof_path: Path | None = None,
     skipped_checks: Sequence[str] = (),
     pubkey_path: Path = DEFAULT_PUBKEY_PATH,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     if not wif_provider or not service_account or not key_version:
         raise ValueError("wif_provider, service_account, and key_version must all be non-empty")
     if is_link_or_junction(out_dir):
