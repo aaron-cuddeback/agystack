@@ -60,7 +60,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_dispatch.py": {
-      "sha256": "a6913757f52c5c3b01ed5875c75806bd130a7f27af9f70eae222cb7162038ab2",
+      "sha256": "7717576e36cbbafac3d6c93d2813347990aa2055ced9cf3bd55e95e0bad4cc31",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -244,7 +244,7 @@
       "formal_models": []
     },
     "skills/setup-agystack/scripts/setup_runtime.py": {
-      "sha256": "d6ccebdb50ffaa6f6a739f4b8bc81268c8ff9d893ecbdbca9bce9c6fa1acc678",
+      "sha256": "731a5ceee521bc88f88c40fa02f531d33024ed1958eceaa2b7d98ec2889fea6e",
       "features": [
         "runtime-and-model-policy"
       ],
@@ -258,7 +258,7 @@
       "formal_models": []
     },
     "tools/guardrails/bootstrap_guardrails.py": {
-      "sha256": "ff30669efefbf6009221d057240acc64f961a540eea7120a244437e636e6b13c",
+      "sha256": "2fce57cef0b9f38cc97dbc923ae0e507617be7c1a1da36b7a93937fae2884735",
       "features": [
         "guardrails-core"
       ],
@@ -286,7 +286,7 @@
       "formal_models": []
     },
     "tools/guardrails/kms_sign_ci.py": {
-      "sha256": "302bddf936c8740c78aa3eb360cf7ecf444ae92cc0d4f8902c08669ca12bf031",
+      "sha256": "93c0b185c74ab05e40d66f0dad42a1dbd6d56485aad578683ac18f680e30fdf6",
       "features": [
         "guardrails-core"
       ],
@@ -321,7 +321,7 @@
       "formal_models": []
     },
     "tools/guardrails/windows_portability_ast.py": {
-      "sha256": "84e9fb2c4313d75f1ec842b2c470f1aed478e34c187517cda6862abe8e8ed2f5",
+      "sha256": "b68058f1b7fd07034fa0026a7e513cb55d0417e4a1303786c42bbe91a5ce1e1c",
       "features": [
         "guardrails-core"
       ],
