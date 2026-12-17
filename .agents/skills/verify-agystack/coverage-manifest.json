@@ -67,7 +67,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_worker.py": {
-      "sha256": "4270058ecbf8ea49564a2b588efa73c7c47b3d897d6c68954520bc0d24b8ff2c",
+      "sha256": "c742e06daf49ff65793c755697e9166b4047bd7ce04b1b69f0d537da50572630",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -202,7 +202,7 @@
       "formal_models": []
     },
     "skills/poteto-mode/scripts/watch-pr/github.ts": {
-      "sha256": "82a9567af4b57e22c4f1c9ca432089894e3e83b1a129a31188f78402d7db5125",
+      "sha256": "bbff564504c9681027e741d8a82e1b90fa3c5d76589e1f04eeb29ea79fc1d793",
       "features": [
         "guardrails-core"
       ],
@@ -265,7 +265,7 @@
       "formal_models": []
     },
     "tools/guardrails/formal_runner/check_statecharts.py": {
-      "sha256": "5e80190a3b1ec67018503a8c31a20cbf5d3899160ccad01aba805e3dc871569a",
+      "sha256": "994da36ce76c0c8f9d9f841b824c282d82485ac99c3ec537221a967b03ad24c4",
       "features": [
         "guardrails-core"
       ],
@@ -286,7 +286,7 @@
       "formal_models": []
     },
     "tools/guardrails/kms_sign_ci.py": {
-      "sha256": "93c0b185c74ab05e40d66f0dad42a1dbd6d56485aad578683ac18f680e30fdf6",
+      "sha256": "d60d79c7794e8fdf7133466145a8edc3e48b9a4baaf3c293f333351e79ff375e",
       "features": [
         "guardrails-core"
       ],
@@ -300,7 +300,7 @@
       "formal_models": []
     },
     "tools/guardrails/policy_exceptions.py": {
-      "sha256": "c1d1301c8d578da2aa1823eb46f7fb09b20f8ddb71c8dd55adfc291fa6ac71b9",
+      "sha256": "3b25e1b35cbe7b3330bef3bcedfd3136e94193294c417ef2a43dfe995433bab7",
       "features": [
         "guardrails-core"
       ],
@@ -314,14 +314,14 @@
       "formal_models": []
     },
     "tools/guardrails/win_compat.py": {
-      "sha256": "0f22fd09cbc91138c51392160f3702f40d3cb144e1192282ba8a94c2d0ec4cc4",
+      "sha256": "919938f4e129c272e72945494e03291b31678be12c580d44c77215a4a86a6368",
       "features": [
         "guardrails-core"
       ],
       "formal_models": []
     },
     "tools/guardrails/windows_portability_ast.py": {
-      "sha256": "81ddbced855d7161921d11e217d39fa2a81d4dd0e1a3878dfae127527c90ec4f",
+      "sha256": "6f576e6880c75fdf741b716a8a2170997b2d98311daa78a880231538eb96d808",
       "features": [
         "guardrails-core"
       ],
