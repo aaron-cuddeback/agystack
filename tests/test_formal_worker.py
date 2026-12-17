@@ -2140,3 +2140,242 @@ def test_tlc_sh_accepts_high_tlc_exit_codes_and_falls_back_on_crash(tmp_path: Pa
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "breaks SteerSeqUnique, as it must" in proc.stdout
+
+
+@NON_LINUX_SKIP
+def test_tlc_sh_fallback_rejects_bad_worker_outcomes_and_cleans_states(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "fallback-bin"
+    fake_bin.mkdir()
+    for hasher in ("sha256sum", "shasum"):
+        hasher_path = fake_bin / hasher
+        hasher_path.write_text(
+            '#!/bin/sh\necho "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  stub.jar"\n',
+            encoding="utf-8",
+        )
+        os.chmod(hasher_path, 0o755)
+    dummy_jar = tmp_path / "dummy-tla2tools.jar"
+    dummy_jar.write_bytes(b"stub")
+
+    fake_java_ok = fake_bin / "ok-java"
+    fake_java_ok.write_text(
+        '#!/bin/sh\necho "Error: Invariant SteerSeqUnique is violated."\nexit 0\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_java_ok, 0o755)
+
+    base_env = {k: v for k, v in os.environ.items() if k != "CI"}
+    base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
+    base_env["JAVA"] = str(fake_java_ok)
+    base_env["AGYSTACK_TLC_WORKER"] = "1"
+    base_env["AGYSTACK_TLC_WORKER_SOCKET"] = str(tmp_path / "unused.sock")
+    base_env["TLA2TOOLS_JAR"] = str(dummy_jar)
+
+    for worker_rc, worker_stdout in (
+        (126, "worker-only"),
+        (127, "worker-only"),
+        (0, ""),
+        (2, "usage: tlc_worker_client.py"),
+    ):
+        script = (
+            f'#!/bin/sh\nprintf "%s\\n" "{worker_stdout}"\nexit {worker_rc}\n'
+            if worker_stdout
+            else f"#!/bin/sh\nexit {worker_rc}\n"
+        )
+        (fake_bin / "python3").write_text(script, encoding="utf-8")
+        os.chmod(fake_bin / "python3", 0o755)
+
+        proc = subprocess.run(
+            [
+                "sh",
+                str(FORMAL_LIB / "tlc.sh"),
+                str(FORMAL_MAILBOX),
+                "MailboxProtocol",
+                "MailboxProtocol-mut-no-cas.cfg",
+                "breaks:SteerSeqUnique",
+            ],
+            cwd=str(REPO_ROOT),
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"rc={worker_rc} stdout={worker_stdout!r}: {proc.stdout}{proc.stderr}"
+        assert "breaks SteerSeqUnique, as it must" in proc.stdout
+
+    (fake_bin / "python3").write_text(
+        """#!/bin/sh
+tmpdir=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--tmpdir" ] && [ "$#" -ge 2 ]; then
+    tmpdir="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+mkdir -p "${tmpdir}/states/poison"
+echo "Traceback (most recent call last):" >&2
+exit 1
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_bin / "python3", 0o755)
+
+    clean_check_java = fake_bin / "clean-check-java"
+    clean_check_java.write_text(
+        """#!/bin/sh
+metadir=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-metadir" ] && [ "$#" -ge 2 ]; then
+    metadir="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+if [ -n "${metadir}" ] && [ -e "${metadir}" ]; then
+  echo "states-not-cleaned"
+  exit 99
+fi
+echo "Error: Invariant SteerSeqUnique is violated."
+exit 0
+""",
+        encoding="utf-8",
+    )
+    os.chmod(clean_check_java, 0o755)
+
+    clean_env = dict(base_env)
+    clean_env["JAVA"] = str(clean_check_java)
+    clean_proc = subprocess.run(
+        [
+            "sh",
+            str(FORMAL_LIB / "tlc.sh"),
+            str(FORMAL_MAILBOX),
+            "MailboxProtocol",
+            "MailboxProtocol-mut-no-cas.cfg",
+            "breaks:SteerSeqUnique",
+        ],
+        cwd=str(REPO_ROOT),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert clean_proc.returncode == 0, clean_proc.stdout + clean_proc.stderr
+    assert "breaks SteerSeqUnique, as it must" in clean_proc.stdout
+    assert "states-not-cleaned" not in clean_proc.stdout + clean_proc.stderr
+
+
+@NON_LINUX_SKIP
+def test_compile_read_and_mkdtemp_oserrors_fall_back_cleanly(
+    tmp_path: Path,
+    stub_tla_jar: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sock_dir, created_dir = _short_sock_dir(tmp_path, f"agy-oserr-{os.getpid()}-")
+    sock_path = sock_dir / "tlc.sock"
+    cache_dir = tmp_path / "fresh-cache"
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER", "1")
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER_CACHE_DIR", str(cache_dir))
+
+    orig_read_bytes = Path.read_bytes
+
+    def _failing_read_bytes(self: Path) -> bytes:
+        if self == tlc_worker_client.RUNNER_JAVA:
+            raise OSError("simulated read error")
+        return orig_read_bytes(self)
+
+    try:
+        monkeypatch.setattr(Path, "read_bytes", _failing_read_bytes)
+        with pytest.raises(tlc_worker_client.WorkerUnavailableError, match="cannot read runner source"):
+            tlc_worker_client.ensure_runner_compiled(cache_dir=cache_dir)
+        assert (
+            tlc_worker_client.main(["start", "--socket", str(sock_path), "--jar", str(stub_tla_jar)])
+            == tlc_worker_client.FALLBACK_EXIT_CODE
+        )
+        assert _proc_matches_arg(str(sock_path)) == []
+        monkeypatch.undo()
+
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setenv("AGYSTACK_TLC_WORKER", "1")
+        monkeypatch.setenv("AGYSTACK_TLC_WORKER_CACHE_DIR", str(cache_dir))
+
+        def _failing_mkdtemp(*_args: object, **_kwargs: object) -> str:
+            raise OSError("simulated mkdtemp error")
+
+        monkeypatch.setattr(tlc_worker_client.tempfile, "mkdtemp", _failing_mkdtemp)
+        with pytest.raises(tlc_worker_client.WorkerUnavailableError, match="unable to create build dir"):
+            tlc_worker_client.ensure_runner_compiled(cache_dir=cache_dir)
+        assert (
+            tlc_worker_client.main(["start", "--socket", str(sock_path), "--jar", str(stub_tla_jar)])
+            == tlc_worker_client.FALLBACK_EXIT_CODE
+        )
+        assert _proc_matches_arg(str(sock_path)) == []
+    finally:
+        monkeypatch.undo()
+        if created_dir and sock_dir.exists():
+            for child in sock_dir.iterdir():
+                child.unlink(missing_ok=True)
+            sock_dir.rmdir()
+
+
+def test_send_tlc_once_unicode_error_becomes_worker_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _DummySocket:
+        def __init__(self) -> None:
+            self.closed = False
+            self.timeout: float | None = None
+
+        def settimeout(self, value: float | None) -> None:
+            self.timeout = value
+
+        def sendall(self, data: bytes) -> None:
+            raise AssertionError(f"unexpected sendall of {len(data)} bytes")
+
+        def close(self) -> None:
+            self.closed = True
+
+    dummy = _DummySocket()
+
+    def _fake_connect_unix(_socket_path: Path, timeout: float = 5.0) -> _DummySocket:
+        _ = timeout
+        return dummy
+
+    monkeypatch.setattr(tlc_worker_client, "_connect_unix", _fake_connect_unix)
+    with pytest.raises(tlc_worker_client.WorkerUnavailableError, match="worker request failed"):
+        tlc_worker_client._send_tlc_once(
+            socket_path=tmp_path / "dummy.sock",
+            cwd=tmp_path,
+            tmpdir=tmp_path,
+            tlc_args=["\udc80"],
+            tla_lib=None,
+            request_timeout=5.0,
+        )
+    assert dummy.closed is True
+
+
+@NON_LINUX_SKIP
+def test_client_short_socket_dir_oserror_leaves_uninitialized_worker(
+    stub_tla_jar: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CI", raising=False)
+
+    def _failing_socket_dir(*_args: object, **_kwargs: object) -> Path:
+        raise OSError("simulated socket dir error")
+
+    monkeypatch.setattr(tlc_worker_client, "_create_short_socket_dir", _failing_socket_dir)
+    with tlc_worker_client.TlcWorkerClient(
+        jar_path=stub_tla_jar,
+        socket_path=None,
+        env={"AGYSTACK_TLC_WORKER": "1"},
+    ) as client:
+        assert client._owned_dir is None
+        assert client.socket_path is None
+        assert client.pid_file is None
+    assert client.closed is True
