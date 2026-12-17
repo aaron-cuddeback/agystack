@@ -193,7 +193,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: tools/guardrails
-          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Validate checks bundle and sign with Cloud KMS via GitHub OIDC WIF
