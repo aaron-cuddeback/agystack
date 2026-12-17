@@ -45,6 +45,78 @@ fi
 
 sh "${tlc}" --ensure-jar || fail=1
 
+worker_client="${here}/../lib/tlc_worker_client.py"
+worker_dir=""
+worker_socket=""
+worker_pid_file=""
+worker_started=0
+
+cleanup_worker() {
+  if [ "${worker_started}" -eq 1 ] && [ -n "${worker_socket}" ] && [ -f "${worker_client}" ]; then
+    worker_started=0
+    python3 "${worker_client}" stop --socket "${worker_socket}" --pid-file "${worker_pid_file}" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${worker_dir}" ] && [ -d "${worker_dir}" ]; then
+    rm -rf -- "${worker_dir}"
+    worker_dir=""
+  fi
+}
+
+on_signal() {
+  sig=$1
+  trap - EXIT INT TERM
+  cleanup_worker
+  case "${sig}" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    *) exit 1 ;;
+  esac
+}
+
+is_ci=0
+case "${CI:-}" in
+  [Tt][Rr][Uu][Ee]|1|[Yy][Ee][Ss]) is_ci=1 ;;
+  *) ;;
+esac
+
+if [ "${fail}" -eq 0 ] && [ "$(uname -s)" = "Linux" ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ "${is_ci}" -eq 0 ] && [ -z "${AGYSTACK_TLC_WORKER_SOCKET:-}" ] && [ -f "${worker_client}" ] && command -v python3 >/dev/null 2>&1; then
+  base_tmp=${TMPDIR:-}
+  base_tmp=${base_tmp%/}
+  worker_dir=""
+  if [ -n "${base_tmp}" ] && [ -d "${base_tmp}" ]; then
+    case "${#base_tmp}" in
+      [0-9]|[1-6][0-9]|7[0-5])
+        worker_dir=$(mktemp -d "${base_tmp}/agy-tlc.XXXXXX" 2>/dev/null) || worker_dir=""
+        ;;
+      *)
+        worker_dir=$(unset TMPDIR; mktemp -d 2>/dev/null) || worker_dir=""
+        ;;
+    esac
+  else
+    worker_dir=$(unset TMPDIR; mktemp -d 2>/dev/null) || worker_dir=""
+  fi
+  if [ -n "${worker_dir}" ]; then
+    worker_socket="${worker_dir}/tlc.sock"
+    worker_pid_file="${worker_dir}/worker.pid"
+    worker_started=1
+    trap 'cleanup_worker' EXIT
+    trap 'on_signal INT' INT
+    trap 'on_signal TERM' TERM
+    if python3 "${worker_client}" start \
+      --socket "${worker_socket}" \
+      --pid-file "${worker_pid_file}" \
+      --parent-pid "$$" >/dev/null 2>&1; then
+      AGYSTACK_TLC_WORKER_SOCKET="${worker_socket}"
+      AGYSTACK_TLC_WORKER_MANAGED="1"
+      AGYSTACK_TLC_WORKER_PID_FILE="${worker_pid_file}"
+      AGYSTACK_TLC_WORKER_PARENT_PID="$$"
+      export AGYSTACK_TLC_WORKER_SOCKET AGYSTACK_TLC_WORKER_MANAGED AGYSTACK_TLC_WORKER_PID_FILE AGYSTACK_TLC_WORKER_PARENT_PID
+    else
+      cleanup_worker
+    fi
+  fi
+fi
+
 run_tlc() {
   rc=0
   sh "${tlc}" "${here}" "$1" "$2" "$3" || rc=$?

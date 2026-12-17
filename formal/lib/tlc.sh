@@ -108,7 +108,35 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "${tmp}"' EXIT
-out=$(cd "${dir}" && "${JAVA:-java}" -XX:+UseParallelGC -Djava.io.tmpdir="${tmp}" -cp "${jar}" tlc2.TLC -workers 1 -metadir "${tmp}/states" -config "${cfg}" "${module}.tla" 2>&1) || true
+ran_via_worker=0
+out=""
+if [ "$(uname -s)" = "Linux" ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ -n "${AGYSTACK_TLC_WORKER_SOCKET:-}" ]; then
+  is_ci=0
+  case "${CI:-}" in
+    [Tt][Rr][Uu][Ee]|1|[Yy][Ee][Ss]) is_ci=1 ;;
+    *) ;;
+  esac
+  script_dir=$(cd "$(dirname "$0")" && pwd)
+  worker_client="${script_dir}/tlc_worker_client.py"
+  if [ "${is_ci}" -eq 0 ] && [ -f "${worker_client}" ] && command -v python3 >/dev/null 2>&1; then
+    abs_dir=$(cd "${dir}" && pwd)
+    worker_rc=0
+    out=$(python3 "${worker_client}" run \
+      --socket "${AGYSTACK_TLC_WORKER_SOCKET}" \
+      --jar "${jar}" \
+      --cwd "${abs_dir}" \
+      --tmpdir "${tmp}" \
+      -- -workers 1 -metadir "${tmp}/states" -config "${cfg}" "${module}.tla" 2>&1) || worker_rc=$?
+    if [ "${worker_rc}" -ne 125 ] && [ "${worker_rc}" -ne 126 ] && [ "${worker_rc}" -ne 127 ] && [ -n "${out}" ] && ! printf '%s\n' "${out}" | grep -Eq '^(Traceback \(most recent call last\):|usage: )'; then
+      ran_via_worker=1
+    fi
+  fi
+fi
+
+if [ "${ran_via_worker}" -eq 0 ]; then
+  rm -rf "${tmp}/states"
+  out=$(cd "${dir}" && "${JAVA:-java}" -XX:+UseParallelGC -Djava.io.tmpdir="${tmp}" -cp "${jar}" tlc2.TLC -workers 1 -metadir "${tmp}/states" -config "${cfg}" "${module}.tla" 2>&1) || true
+fi
 states=$(printf '%s\n' "${out}" | sed -n 's/.* \([0-9,]*\) distinct states found.*/\1/p' | tail -n 1)
 if printf '%s\n' "${out}" | grep -q 'No error has been found'; then
   got=holds
