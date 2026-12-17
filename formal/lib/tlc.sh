@@ -127,7 +127,7 @@ if [ "$(uname -s)" = "Linux" ] && [ "${AGYSTACK_TLC_WORKER:-0}" = "1" ] && [ -n 
       --cwd "${abs_dir}" \
       --tmpdir "${tmp}" \
       -- -workers 1 -metadir "${tmp}/states" -config "${cfg}" "${module}.tla" 2>&1) || worker_rc=$?
-    if [ "${worker_rc}" -ne 125 ]; then
+    if [ "${worker_rc}" -lt 125 ] && [ -n "${out}" ] && ! printf '%s\n' "${out}" | grep -Eq '^(Traceback \(most recent call last\):|usage: )'; then
       ran_via_worker=1
     fi
   fi

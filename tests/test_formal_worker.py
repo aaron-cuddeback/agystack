@@ -14,7 +14,7 @@ import threading
 import time
 import types
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -370,95 +370,115 @@ def test_policy_flags_default_windows_and_ci_disable_worker(
         raise AssertionError(f"os.kill unexpectedly called: ({pid}, {sig})")
 
     monkeypatch.setattr(tlc_worker_client.os, "kill", _forbid_kill)
-
-    for non_linux in ("win32", "darwin"):
-        monkeypatch.setattr(sys, "platform", non_linux)
-        with pytest.raises(tlc_worker_client.WorkerUnavailableError):
-            tlc_worker_client.start_worker(
-                sock_path,
-                stub_tla_jar,
-                platform="linux",
-                env={"AGYSTACK_TLC_WORKER": "1"},
-            )
-        with pytest.raises(tlc_worker_client.WorkerUnavailableError):
-            tlc_worker_client.run_tlc_via_worker(
-                socket_path=sock_path,
+    lock_file = tmp_path / "should-not-exist.sock.lock"
+    decoy = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdin.read()",
+            "FormalBatchRunner",
+            str(sock_path),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for non_linux in ("win32", "darwin"):
+            monkeypatch.setattr(sys, "platform", non_linux)
+            with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+                tlc_worker_client.start_worker(
+                    sock_path,
+                    stub_tla_jar,
+                    platform="linux",
+                    env={"AGYSTACK_TLC_WORKER": "1"},
+                )
+            with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+                tlc_worker_client.run_tlc_via_worker(
+                    socket_path=sock_path,
+                    jar_path=stub_tla_jar,
+                    cwd=tmp_path,
+                    tmpdir=tmp_path,
+                    tlc_args=["-workers", "1", "Spec.tla"],
+                    platform="linux",
+                    env={"AGYSTACK_TLC_WORKER": "1"},
+                )
+            with tlc_worker_client.TlcWorkerClient(
                 jar_path=stub_tla_jar,
-                cwd=tmp_path,
-                tmpdir=tmp_path,
-                tlc_args=["-workers", "1", "Spec.tla"],
                 platform="linux",
+                socket_path=None,
                 env={"AGYSTACK_TLC_WORKER": "1"},
+            ) as host_blocked_client:
+                assert host_blocked_client.socket_path is None
+                assert host_blocked_client._owned_dir is None
+            assert tlc_worker_client._pid_alive(os.getpid()) is False
+            assert tlc_worker_client._is_worker_process(decoy.pid) is False
+            tlc_worker_client._signal_pid(os.getpid(), signal.SIGTERM)
+            assert tlc_worker_client.ping_worker(sock_path) is None
+            tlc_worker_client.stop_worker(sock_path)
+            assert lock_file.exists() is False
+            assert (
+                tlc_worker_client.main(["stop", "--socket", str(sock_path)])
+                == 0
             )
-        with tlc_worker_client.TlcWorkerClient(
-            jar_path=stub_tla_jar,
-            platform="linux",
-            socket_path=None,
-            env={"AGYSTACK_TLC_WORKER": "1"},
-        ) as host_blocked_client:
-            assert host_blocked_client.socket_path is None
-            assert host_blocked_client._owned_dir is None
-        assert tlc_worker_client._pid_alive(os.getpid()) is False
-        assert tlc_worker_client._is_worker_process(os.getpid() + 1) is False
-        assert tlc_worker_client.ping_worker(sock_path) is None
-        tlc_worker_client.stop_worker(sock_path)
-        assert (
-            tlc_worker_client.main(["stop", "--socket", str(sock_path)])
-            == 0
-        )
-        assert (
-            tlc_worker_client.main(["ping", "--socket", str(sock_path)])
-            == 1
-        )
-        assert (
-            tlc_worker_client.main(
-                [
-                    "run",
-                    "--socket",
-                    str(sock_path),
-                    "--jar",
-                    str(stub_tla_jar),
-                    "--cwd",
-                    str(tmp_path),
-                    "--tmpdir",
-                    str(tmp_path),
-                    "--",
-                    "Spec.tla",
-                ]
+            assert lock_file.exists() is False
+            assert (
+                tlc_worker_client.main(["ping", "--socket", str(sock_path)])
+                == 1
             )
-            == tlc_worker_client.FALLBACK_EXIT_CODE
-        )
-        assert (
-            tlc_worker_client.main(["start", "--socket", str(sock_path), "--jar", str(stub_tla_jar)])
-            == tlc_worker_client.FALLBACK_EXIT_CODE
-        )
-        assert kill_calls == []
-        assert not sock_path.exists()
+            assert (
+                tlc_worker_client.main(
+                    [
+                        "run",
+                        "--socket",
+                        str(sock_path),
+                        "--jar",
+                        str(stub_tla_jar),
+                        "--cwd",
+                        str(tmp_path),
+                        "--tmpdir",
+                        str(tmp_path),
+                        "--",
+                        "Spec.tla",
+                    ]
+                )
+                == tlc_worker_client.FALLBACK_EXIT_CODE
+            )
+            assert (
+                tlc_worker_client.main(["start", "--socket", str(sock_path), "--jar", str(stub_tla_jar)])
+                == tlc_worker_client.FALLBACK_EXIT_CODE
+            )
+            assert kill_calls == []
+            assert sock_path.exists() is False
 
-        long_base = tmp_path / f"long-{non_linux}-" / ("segment_" * 10)
-        long_base.mkdir(parents=True, exist_ok=True)
-        monkeypatch.setattr(tempfile, "gettempdir", lambda b=long_base: str(b))
-        mkdtemp_dirs: list[str | None] = []
-        orig_mkdtemp = tempfile.mkdtemp
+            long_base = tmp_path / f"long-{non_linux}-" / ("segment_" * 10)
+            long_base.mkdir(parents=True, exist_ok=True)
+            monkeypatch.setattr(tempfile, "gettempdir", lambda b=long_base: str(b))
+            mkdtemp_dirs: list[str | None] = []
+            orig_mkdtemp = tempfile.mkdtemp
 
-        def _spy_mkdtemp(
-            prefix: str = "tmp",
-            dir: str | None = None,
-            _orig=orig_mkdtemp,
-            _target=tmp_path,
-            _dirs: list[str | None] = mkdtemp_dirs,
-        ) -> str:
-            _dirs.append(dir)
-            return str(_orig(prefix=prefix, dir=str(_target) if dir is None else dir))
+            def _spy_mkdtemp(
+                prefix: str = "tmp",
+                dir: str | None = None,
+                _orig: Callable[..., str] = orig_mkdtemp,
+                _target: Path = tmp_path,
+                _dirs: list[str | None] = mkdtemp_dirs,
+            ) -> str:
+                _dirs.append(dir)
+                return str(_orig(prefix=prefix, dir=str(_target) if dir is None else dir))
 
-        monkeypatch.setattr(tempfile, "mkdtemp", _spy_mkdtemp)
-        fallback_dir = tlc_worker_client._create_short_socket_dir(env={})
-        try:
-            assert mkdtemp_dirs == [None]
-            assert "/tmp" not in mkdtemp_dirs
-        finally:
-            shutil.rmtree(fallback_dir, ignore_errors=True)
-        monkeypatch.setattr(tempfile, "mkdtemp", orig_mkdtemp)
+            monkeypatch.setattr(tempfile, "mkdtemp", _spy_mkdtemp)
+            fallback_dir = tlc_worker_client._create_short_socket_dir(env={})
+            try:
+                assert mkdtemp_dirs == [None]
+                assert "/tmp" not in mkdtemp_dirs
+            finally:
+                shutil.rmtree(fallback_dir, ignore_errors=True)
+            monkeypatch.setattr(tempfile, "mkdtemp", orig_mkdtemp)
+    finally:
+        if decoy.stdin is not None:
+            decoy.stdin.close()
+        decoy.wait(timeout=5.0)
 
 
 def test_file_lock_uses_msvcrt_without_fcntl_on_win32(
@@ -481,10 +501,16 @@ def test_file_lock_uses_msvcrt_without_fcntl_on_win32(
 
     orig_import = builtins.__import__
 
-    def _forbid_fcntl(name: str, *args: object, **kwargs: object) -> object:
+    def _forbid_fcntl(
+        name: str,
+        globals: Mapping[str, object] | None = None,
+        locals: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> object:
         if name == "fcntl":
             raise AssertionError("fcntl must not be imported on win32")
-        return orig_import(name, *args, **kwargs)
+        return orig_import(name, globals, locals, fromlist, level)
 
     monkeypatch.setattr(builtins, "__import__", _forbid_fcntl)
     lock_path = tmp_path / "win.lock"
@@ -496,6 +522,7 @@ def test_file_lock_uses_msvcrt_without_fcntl_on_win32(
     assert [mode for _, mode, _ in lock_calls] == [1, 0]
 
 
+@NON_LINUX_SKIP
 def test_tla_trace_dispatches_worker_and_falls_back_cold(
     tmp_path: Path,
     stub_tla_jar: Path,
@@ -508,10 +535,10 @@ def test_tla_trace_dispatches_worker_and_falls_back_cold(
     monkeypatch.setenv("AGYSTACK_TLC_WORKER", "1")
     monkeypatch.delenv("CI", raising=False)
 
-    calls: list[str] = []
+    forwarded_calls: list[dict[str, object]] = []
 
     def _fake_run_tlc_via_worker(**kwargs: object) -> tlc_worker_client.TlcRunResult:
-        calls.append("worker")
+        forwarded_calls.append(dict(kwargs))
         return tlc_worker_client.TlcRunResult(
             exit_code=12,
             output="Error: Invariant TraceNotComplete is violated.\n",
@@ -520,7 +547,11 @@ def test_tla_trace_dispatches_worker_and_falls_back_cold(
         )
 
     sock_path = tmp_path / "trace.sock"
+    pid_path = tmp_path / "trace.pid"
     monkeypatch.setenv("AGYSTACK_TLC_WORKER_SOCKET", str(sock_path))
+    monkeypatch.delenv("AGYSTACK_TLC_WORKER_MANAGED", raising=False)
+    monkeypatch.delenv("AGYSTACK_TLC_WORKER_PID_FILE", raising=False)
+    monkeypatch.delenv("AGYSTACK_TLC_WORKER_PARENT_PID", raising=False)
     monkeypatch.setattr(tla_trace.tlc_worker_client, "run_tlc_via_worker", _fake_run_tlc_via_worker)
 
     ok_warm, out_warm = tla_trace.validate_tla_trace(
@@ -531,16 +562,183 @@ def test_tla_trace_dispatches_worker_and_falls_back_cold(
     )
     assert ok_warm is True
     assert "TraceNotComplete" in out_warm
-    assert calls == ["worker"]
+    assert len(forwarded_calls) == 1
+    first_call = forwarded_calls[0]
+    assert first_call["auto_start"] is False
+    assert first_call["pid_file"] is None
+    assert first_call["parent_pid"] is None
 
-    def _unavailable_worker(**kwargs: object) -> tlc_worker_client.TlcRunResult:
-        raise tlc_worker_client.WorkerUnavailableError("socket down")
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER_MANAGED", "1")
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER_PID_FILE", str(pid_path))
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER_PARENT_PID", "4242")
+    tla_trace.validate_tla_trace(
+        model_dir=tmp_path,
+        module_name="Demo",
+        constants={},
+        steps=[{"action": "Init"}],
+    )
+    assert len(forwarded_calls) == 2
+    second_call = forwarded_calls[1]
+    assert second_call["auto_start"] is True
+    assert second_call["pid_file"] == pid_path
+    assert second_call["parent_pid"] == 4242
+    assert second_call["socket_path"] == sock_path
+    assert second_call["jar_path"] == stub_tla_jar.resolve()
+    assert second_call["tla_lib"] == tmp_path
+    assert second_call["request_timeout"] == 180.0
+    tlc_args = second_call["tlc_args"]
+    assert isinstance(tlc_args, list) and tlc_args[:2] == ["-workers", "1"]
 
-    monkeypatch.setattr(tla_trace.tlc_worker_client, "run_tlc_via_worker", _unavailable_worker)
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER_PARENT_PID", "nope")
+    tla_trace.validate_tla_trace(
+        model_dir=tmp_path,
+        module_name="Demo",
+        constants={},
+        steps=[{"action": "Init"}],
+    )
+    assert forwarded_calls[2]["parent_pid"] is None
+
+    for err in (
+        tlc_worker_client.WorkerUnavailableError("socket down"),
+        OSError("io crash"),
+        subprocess.TimeoutExpired(cmd="javac", timeout=60),
+    ):
+        def _failing_worker(*_args: object, _err: BaseException = err, **_kwargs: object) -> tlc_worker_client.TlcRunResult:
+            raise _err
+
+        monkeypatch.setattr(tla_trace.tlc_worker_client, "run_tlc_via_worker", _failing_worker)
+
+        class _FakeProc:
+            returncode = 0
+            stdout = "Model checking completed. No error has been found."
+            stderr = ""
+
+        cold_cmds: list[list[str]] = []
+
+        def _fake_cold_run(
+            cmd: list[str], _cmds: list[list[str]] = cold_cmds, **_kwargs: object
+        ) -> _FakeProc:
+            _cmds.append(cmd)
+            return _FakeProc()
+
+        monkeypatch.setattr(tla_trace.subprocess, "run", _fake_cold_run)
+        ok_cold, _ = tla_trace.validate_tla_trace(
+            model_dir=tmp_path,
+            module_name="Demo",
+            constants={},
+            steps=[{"action": "Init"}],
+        )
+        assert ok_cold is False
+        assert len(cold_cmds) == 1
+        assert "tlc2.TLC" in cold_cmds[0]
+
+    monkeypatch.delenv("AGYSTACK_TLC_WORKER_SOCKET", raising=False)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    recorded_clients: list[tlc_worker_client.TlcWorkerClient] = []
+    recorded_run_kwargs: list[dict[str, object]] = []
+    closed_instances: list[tlc_worker_client.TlcWorkerClient] = []
+
+    class _SpyClient(tlc_worker_client.TlcWorkerClient):
+        def __init__(self, *, jar_path: Path, auto_start: bool = True) -> None:
+            super().__init__(jar_path=jar_path, auto_start=auto_start)
+            recorded_clients.append(self)
+
+        def run_tlc(
+            self,
+            *,
+            cwd: Path,
+            tmpdir: Path,
+            tlc_args: Sequence[str],
+            tla_lib: Path | None = None,
+            fallback_to_cold: bool = True,
+            request_timeout: float = 300.0,
+            platform: str | None = None,
+        ) -> tlc_worker_client.TlcRunResult:
+            recorded_run_kwargs.append(
+                {
+                    "cwd": cwd,
+                    "tmpdir": tmpdir,
+                    "tlc_args": list(tlc_args),
+                    "tla_lib": tla_lib,
+                    "fallback_to_cold": fallback_to_cold,
+                    "request_timeout": request_timeout,
+                    "platform": platform,
+                }
+            )
+            return tlc_worker_client.TlcRunResult(
+                exit_code=12,
+                output="Error: Invariant TraceNotComplete is violated.\n",
+                used_worker=True,
+                worker_pid=4242,
+            )
+
+        def close(self) -> None:
+            closed_instances.append(self)
+            super().close()
+
+    monkeypatch.setattr(tla_trace.tlc_worker_client, "TlcWorkerClient", _SpyClient)
+
+    try:
+        tla_trace._shutdown_standalone_worker()
+        tla_trace.validate_tla_trace(
+            model_dir=tmp_path,
+            module_name="Demo",
+            constants={},
+            steps=[{"action": "Init"}],
+        )
+        tla_trace.validate_tla_trace(
+            model_dir=tmp_path,
+            module_name="Demo",
+            constants={},
+            steps=[{"action": "Init"}],
+        )
+        assert len(recorded_clients) == 1
+        assert recorded_clients[0].closed is False
+        assert recorded_run_kwargs[0]["fallback_to_cold"] is False
+        assert recorded_run_kwargs[0]["tla_lib"] == tmp_path
+        assert recorded_run_kwargs[0]["request_timeout"] == 180.0
+
+        recorded_clients[0]._closed = True
+        tla_trace.validate_tla_trace(
+            model_dir=tmp_path,
+            module_name="Demo",
+            constants={},
+            steps=[{"action": "Init"}],
+        )
+        assert len(recorded_clients) == 2
+        assert closed_instances == [recorded_clients[0]]
+
+        alt_jar = tmp_path / "alt-tla.jar"
+        alt_jar.write_bytes(jar_bytes)
+        monkeypatch.setattr(tla_trace, "resolve_tla_jar", lambda: alt_jar)
+        tla_trace.validate_tla_trace(
+            model_dir=tmp_path,
+            module_name="Demo",
+            constants={},
+            steps=[{"action": "Init"}],
+        )
+        assert len(recorded_clients) == 3
+        assert closed_instances == [recorded_clients[0], recorded_clients[1]]
+    finally:
+        tla_trace._shutdown_standalone_worker()
+
+
+def test_tla_trace_non_linux_always_uses_cold_java(
+    tmp_path: Path,
+    stub_tla_jar: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    jar_bytes = stub_tla_jar.read_bytes()
+    monkeypatch.setattr(tla_trace, "EXPECTED_TLA_SHA256", hashlib.sha256(jar_bytes).hexdigest())
+    monkeypatch.setenv("TLA2TOOLS_JAR", str(stub_tla_jar))
+    monkeypatch.delenv("TLA2TOOLS", raising=False)
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER", "1")
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(sys, "platform", "darwin")
 
     class _FakeProc:
         returncode = 0
-        stdout = "Model checking completed. No error has been found."
+        stdout = "Error: Invariant TraceNotComplete is violated."
         stderr = ""
 
     cold_cmds: list[list[str]] = []
@@ -550,13 +748,13 @@ def test_tla_trace_dispatches_worker_and_falls_back_cold(
         return _FakeProc()
 
     monkeypatch.setattr(tla_trace.subprocess, "run", _fake_cold_run)
-    ok_cold, _ = tla_trace.validate_tla_trace(
+    ok, _ = tla_trace.validate_tla_trace(
         model_dir=tmp_path,
         module_name="Demo",
         constants={},
         steps=[{"action": "Init"}],
     )
-    assert ok_cold is False
+    assert ok is True
     assert len(cold_cmds) == 1
     assert "tlc2.TLC" in cold_cmds[0]
 
@@ -1685,11 +1883,13 @@ def test_acquire_file_lock_releases_thread_lock_when_lockf_fails(
     orig_lockf = fcntl.lockf
     calls = {"count": 0}
 
-    def _fail_first_lockf(fd: object, cmd: int, *args: object) -> None:
+    def _fail_first_lockf(
+        fd: int, cmd: int, length: int = 0, start: int = 0, whence: int = 0
+    ) -> None:
         calls["count"] += 1
         if calls["count"] == 1:
             raise OSError("simulated lockf failure")
-        orig_lockf(fd, cmd, *args)
+        orig_lockf(fd, cmd, length, start, whence)
 
     monkeypatch.setattr(fcntl, "lockf", _fail_first_lockf)
     with pytest.raises(OSError, match="simulated lockf failure"):
@@ -1765,3 +1965,142 @@ def test_start_worker_rejects_invalid_socket_parent_and_blank_java_tmpdir(
     assert "Missing java.io.tmpdir" in bad_tmp_proc.stderr
     assert sock_path.exists() is False
 
+
+@NON_LINUX_SKIP
+def test_client_crash_and_timeout_always_fall_back_to_cold(
+    tmp_path: Path,
+    stub_tla_jar: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sock_dir, created_dir = _short_sock_dir(tmp_path, f"agy-fb-{os.getpid()}-")
+    sock_path = sock_dir / "tlc.sock"
+    pid_path = sock_dir / "worker.pid"
+    cache_dir = tmp_path / "runner-cache"
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER", "1")
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER_CACHE_DIR", str(cache_dir))
+
+    def _timeout_javac(cmd: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd and Path(cmd[0]).name.startswith("javac"):
+            raise subprocess.TimeoutExpired(cmd=list(cmd), timeout=60)
+        raise AssertionError(f"unexpected subprocess.run call: {cmd!r}")
+
+    monkeypatch.setattr(tlc_worker_client.subprocess, "run", _timeout_javac)
+    with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+        tlc_worker_client.ensure_runner_compiled(cache_dir=cache_dir)
+    assert (
+        tlc_worker_client.main(["start", "--socket", str(sock_path), "--jar", str(stub_tla_jar)])
+        == tlc_worker_client.FALLBACK_EXIT_CODE
+    )
+    assert (
+        tlc_worker_client.main(
+            [
+                "run",
+                "--managed",
+                "--socket",
+                str(sock_path),
+                "--jar",
+                str(stub_tla_jar),
+                "--cwd",
+                str(tmp_path),
+                "--tmpdir",
+                str(tmp_path),
+                "--",
+                "Spec.tla",
+            ]
+        )
+        == tlc_worker_client.FALLBACK_EXIT_CODE
+    )
+    monkeypatch.undo()
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER", "1")
+    monkeypatch.setenv("AGYSTACK_TLC_WORKER_CACHE_DIR", str(cache_dir))
+
+    cold_res = tlc_worker_client.run_tlc(
+        jar_path=stub_tla_jar,
+        cwd=tmp_path,
+        tmpdir=tmp_path,
+        tlc_args=["-workers", "1", "Spec.tla"],
+        socket_path=sock_path,
+        auto_start=True,
+        cache_dir=cache_dir,
+        javac_bin=str(tmp_path / "missing-javac"),
+        env={"AGYSTACK_TLC_WORKER": "1"},
+    )
+    assert cold_res.used_worker is False
+    assert cold_res.exit_code == 0
+
+    def _oserror_replace(_src: object, _dst: object) -> None:
+        raise OSError("simulated pid-file write failure")
+
+    monkeypatch.setattr(tlc_worker_client.os, "replace", _oserror_replace)
+    try:
+        with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+            tlc_worker_client._write_pid_file(pid_path, 12345)
+        with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+            tlc_worker_client.start_worker(
+                sock_path,
+                stub_tla_jar,
+                pid_file=pid_path,
+                cache_dir=cache_dir,
+            )
+        assert _proc_matches_arg(str(sock_path)) == []
+        assert (
+            tlc_worker_client.main(
+                [
+                    "start",
+                    "--socket",
+                    str(sock_path),
+                    "--jar",
+                    str(stub_tla_jar),
+                    "--pid-file",
+                    str(pid_path),
+                ]
+            )
+            == tlc_worker_client.FALLBACK_EXIT_CODE
+        )
+        assert _proc_matches_arg(str(sock_path)) == []
+    finally:
+        monkeypatch.undo()
+        tlc_worker_client.stop_worker(sock_path, pid_file=pid_path)
+        if created_dir and sock_dir.exists():
+            for child in sock_dir.iterdir():
+                child.unlink(missing_ok=True)
+            sock_dir.rmdir()
+
+
+@NON_LINUX_SKIP
+@pytest.mark.skipif(CACHED_TLA_JAR is None, reason="tla2tools-1.7.4.jar not cached locally")
+def test_tlc_sh_falls_back_cold_on_client_traceback(tmp_path: Path) -> None:
+    assert CACHED_TLA_JAR is not None
+    fake_bin = tmp_path / "crash-bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").write_text(
+        '#!/bin/sh\necho "Traceback (most recent call last):" >&2\necho "RuntimeError: boom" >&2\nexit 1\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_bin / "python3", 0o755)
+
+    env = {k: v for k, v in os.environ.items() if k != "CI"}
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["AGYSTACK_TLC_WORKER"] = "1"
+    env["AGYSTACK_TLC_WORKER_SOCKET"] = str(tmp_path / "unused.sock")
+    env["TLA2TOOLS_JAR"] = str(CACHED_TLA_JAR)
+
+    proc = subprocess.run(
+        [
+            "sh",
+            str(FORMAL_LIB / "tlc.sh"),
+            str(FORMAL_MAILBOX),
+            "MailboxProtocol",
+            "MailboxProtocol-mut-no-cas.cfg",
+            "breaks:SteerSeqUnique",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "breaks SteerSeqUnique, as it must" in proc.stdout

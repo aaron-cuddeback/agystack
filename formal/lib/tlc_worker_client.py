@@ -411,7 +411,10 @@ def ensure_runner_compiled(
     cache_root = cache_dir if cache_dir is not None else resolve_compile_cache_dir(env)
     _ensure_secure_cache_root(cache_root)
 
-    source_bytes = RUNNER_JAVA.read_bytes()
+    try:
+        source_bytes = RUNNER_JAVA.read_bytes()
+    except OSError as exc:
+        raise WorkerUnavailableError(f"cannot read runner source {RUNNER_JAVA}: {exc}") from exc
     source_sha256 = hashlib.sha256(source_bytes).hexdigest()
 
     javac_exe = resolve_javac_executable(override=javac_bin, java_bin=java_bin, env=env)
@@ -422,7 +425,10 @@ def ensure_runner_compiled(
     if _check_compiled_dir(target_dir, source_sha256):
         return target_dir
 
-    build_dir = Path(tempfile.mkdtemp(prefix=".build-", dir=str(cache_root)))
+    try:
+        build_dir = Path(tempfile.mkdtemp(prefix=".build-", dir=str(cache_root)))
+    except OSError as exc:
+        raise WorkerUnavailableError(f"unable to create build dir in {cache_root}: {exc}") from exc
     try:
         if os.name == "posix":
             os.chmod(build_dir, 0o700)
@@ -466,6 +472,12 @@ def ensure_runner_compiled(
         if not _check_compiled_dir(target_dir, source_sha256):
             raise WorkerUnavailableError(f"compiled cache verification failed for {target_dir}")
         return target_dir
+    except WorkerUnavailableError:
+        shutil.rmtree(build_dir, ignore_errors=True)
+        raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        shutil.rmtree(build_dir, ignore_errors=True)
+        raise WorkerUnavailableError(f"runner compilation failed: {exc}") from exc
     except Exception:
         shutil.rmtree(build_dir, ignore_errors=True)
         raise
@@ -543,9 +555,9 @@ def ping_worker(socket_path: Path, *, timeout: float = 2.0) -> tuple[int, int, i
 
 
 def _write_pid_file(pid_file: Path, pid: int) -> None:
-    pid_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -559,6 +571,8 @@ def _write_pid_file(pid_file: Path, pid: int) -> None:
             handle.flush()
         os.replace(tmp_path, pid_file)
         tmp_path = None
+    except OSError as exc:
+        raise WorkerUnavailableError(f"cannot write pid file {pid_file}: {exc}") from exc
     finally:
         if tmp_path is not None and tmp_path.exists():
             try:
@@ -894,10 +908,22 @@ def start_worker(
             if ready_path.is_file():
                 pong = ping_worker(socket_path, timeout=1.0)
                 if pong is not None:
-                    _ACTIVE_PROCS.append(proc)
                     worker_pid = pong[0]
                     if pid_file is not None:
-                        _write_pid_file(pid_file, worker_pid)
+                        try:
+                            _write_pid_file(pid_file, worker_pid)
+                        except WorkerUnavailableError:
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=2.0)
+                            except (OSError, subprocess.SubprocessError):
+                                try:
+                                    proc.kill()
+                                    proc.wait(timeout=1.0)
+                                except (OSError, subprocess.SubprocessError):
+                                    pass
+                            raise
+                    _ACTIVE_PROCS.append(proc)
                     return worker_pid
             time.sleep(0.015)
 
@@ -1012,7 +1038,7 @@ def _send_tlc_once(
             worker_pid=worker_pid,
             recycled=bool(flags & FLAG_RECYCLING),
         )
-    except (OSError, EOFError, struct.error) as exc:
+    except (OSError, EOFError, struct.error, UnicodeError) as exc:
         raise WorkerUnavailableError(f"worker request failed on {socket_path}: {exc}") from exc
     finally:
         sock.close()
@@ -1195,7 +1221,7 @@ def run_tlc(
                     platform=platform,
                     env=source,
                 )
-            except WorkerUnavailableError:
+            except (WorkerUnavailableError, OSError, subprocess.SubprocessError):
                 pass
     return run_tlc_cold(
         jar_path=jar_path,
@@ -1256,9 +1282,14 @@ class TlcWorkerClient:
         self._owned_dir: Path | None = None
         if socket_path is None:
             if sys.platform.startswith("linux") and is_worker_supported(platform=platform, env=env):
-                self._owned_dir = _create_short_socket_dir(env=env)
-                self.socket_path: Path | None = self._owned_dir / "tlc.sock"
-                self.pid_file: Path | None = self._owned_dir / "worker.pid"
+                try:
+                    self._owned_dir = _create_short_socket_dir(env=env)
+                    self.socket_path: Path | None = self._owned_dir / "tlc.sock"
+                    self.pid_file: Path | None = self._owned_dir / "worker.pid"
+                except OSError:
+                    self._owned_dir = None
+                    self.socket_path = None
+                    self.pid_file = None
             else:
                 self.socket_path = None
                 self.pid_file = None
@@ -1320,7 +1351,7 @@ class TlcWorkerClient:
                 platform=effective_platform,
                 env=self.env,
             )
-        except WorkerUnavailableError:
+        except (WorkerUnavailableError, OSError, subprocess.SubprocessError):
             if not fallback_to_cold:
                 raise
             return run_tlc_cold(
@@ -1394,7 +1425,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 idle_seconds=args.idle_seconds,
                 pid_file=args.pid_file,
             )
-        except WorkerUnavailableError:
+        except (WorkerUnavailableError, OSError, subprocess.SubprocessError):
             return FALLBACK_EXIT_CODE
         sys.stdout.write(f"{pid}\n")
         return 0
@@ -1442,7 +1473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pid_file=pid_file,
                 parent_pid=parent_pid,
             )
-        except WorkerUnavailableError:
+        except (WorkerUnavailableError, OSError, subprocess.SubprocessError):
             return FALLBACK_EXIT_CODE
         sys.stdout.write(result.output)
         sys.stdout.flush()

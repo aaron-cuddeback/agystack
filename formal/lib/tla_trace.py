@@ -16,7 +16,7 @@ _LIB_DIR = Path(__file__).resolve().parent
 if str(_LIB_DIR) not in sys.path:
     sys.path.insert(0, str(_LIB_DIR))
 
-import tlc_worker_client  # noqa: E402
+import tlc_worker_client
 
 EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
@@ -90,7 +90,7 @@ def _try_run_via_worker(
             request_timeout=float(TLA_TRACE_TIMEOUT_SECONDS),
         )
         return res.output
-    except tlc_worker_client.WorkerUnavailableError:
+    except (tlc_worker_client.WorkerUnavailableError, OSError, subprocess.SubprocessError):
         return None
 
 
