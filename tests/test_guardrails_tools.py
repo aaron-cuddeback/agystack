@@ -509,6 +509,7 @@ def test_verification_manifest_discovers_watch_pr_hooks_and_guardrails() -> None
         "tools/guardrails/trail_validator.py",
         "tools/guardrails/bootstrap_guardrails.py",
         "tools/guardrails/kms_verify.py",
+        "tools/guardrails/kms_sign_ci.py",
         "tools/guardrails/formal_runner/tlc.sh",
         "tools/guardrails/formal_runner/check_statecharts.py",
         "tools/guardrails/formal_runner/sync_runners.py",
@@ -540,4 +541,72 @@ def test_check_upstream_purity_scans_tools_for_pii_and_local_paths(tmp_path: Pat
     assert len(hits) == 2
     assert any("gmail.com" in h for h in hits)
     assert any("/Users/alice" in h for h in hits)
+
+
+def test_kms_sign_ci_round_trip_and_tamper_detection(tmp_path: Path, monkeypatch) -> None:
+    import base64
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
+
+    from tools.guardrails import kms_sign_ci, kms_verify
+
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_pem = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    pub_file = tmp_path / "test-pub.pem"
+    pub_file.write_bytes(pub_pem)
+    proof_file = tmp_path / "proof.json"
+    proof_file.write_text('{"status":"PASS"}\n', encoding="utf-8")
+
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://oidc.example.test/tok")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "oidc-bearer-req")
+
+    calls: list[str] = []
+
+    def fake_http_json(url, *, method="GET", headers=None, json_body=None, form_body=None, timeout=20.0):
+        calls.append(url)
+        if url.startswith("https://oidc.example.test/tok"):
+            return {"value": "jwt-oidc-123"}
+        if url == "https://sts.googleapis.com/v1/token":
+            assert json_body["subjectToken"] == "jwt-oidc-123"
+            return {"access_token": "sts-fed-tok"}
+        if ":generateAccessToken" in url:
+            assert headers["Authorization"] == "Bearer sts-fed-tok"
+            return {"accessToken": "sa-kms-tok"}
+        if ":asymmetricSign" in url:
+            assert headers["Authorization"] == "Bearer sa-kms-tok"
+            digest_raw = base64.b64decode(json_body["digest"]["sha256"])
+            sig_der = priv.sign(digest_raw, ec.ECDSA(Prehashed(hashes.SHA256())))
+            return {"signature": base64.b64encode(sig_der).decode("ascii")}
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr(kms_sign_ci, "_http_json", fake_http_json)
+
+    out_dir = tmp_path / "out"
+    res = kms_sign_ci.sign_ci_attestation(
+        out_dir=out_dir,
+        repo="example/repo",
+        head_sha="a" * 40,
+        run_id="999",
+        workflow_ref="example/repo/.github/workflows/ci.yml@refs/heads/main",
+        wif_provider="projects/123456/locations/global/workloadIdentityPools/p/providers/g",
+        service_account="signer@example.test",
+        key_version="projects/p/locations/global/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1",
+        proof_path=proof_file,
+        pubkey_path=pub_file,
+    )
+    assert res["ok"] is True
+    assert len(calls) == 4
+
+    att_file = Path(res["attestation_file"])
+    sig_file = Path(res["signature_file"])
+    verified = kms_verify.verify_files(att_file, sig_file, pub_file, force_base64=True)
+    assert verified.ok is True
+
+    att_file.write_text(att_file.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    tampered = kms_verify.verify_files(att_file, sig_file, pub_file, force_base64=True)
+    assert tampered.ok is False
 
