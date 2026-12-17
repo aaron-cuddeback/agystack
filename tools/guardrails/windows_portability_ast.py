@@ -494,15 +494,113 @@ def _scope_has_win32_guard(stmts: Sequence[ast.stmt], aliases: _ImportAliases) -
     return False
 
 
-def _scope_has_junction_check(stmts: Sequence[ast.stmt]) -> bool:
-    for stmt in _iter_scope_stmts(stmts):
-        for node in ast.walk(stmt):
-            if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in {"is_junction", "_is_junction", "is_link_or_junction"}:
-                    return True
-                if isinstance(node.func, ast.Attribute) and node.func.attr in {"isjunction", "is_junction"}:
-                    return True
-    return False
+def _norm_junction_target(expr: ast.expr, aliases: _ImportAliases) -> str:
+    cur = expr
+    if (
+        isinstance(cur, ast.Call)
+        and _is_path_class_ref(cur.func, aliases)
+        and len(cur.args) == 1
+        and not cur.keywords
+    ):
+        cur = cur.args[0]
+    return ast.dump(cur, include_attributes=False)
+
+
+def _extract_junction_targets_from_expr(
+    expr: ast.expr,
+    aliases: _ImportAliases,
+    *,
+    include_combined: bool = False,
+) -> frozenset[str]:
+    targets: set[str] = set()
+
+    def _walk_bool(node: ast.AST) -> None:
+        if isinstance(node, ast.BoolOp):
+            for val in node.values:
+                _walk_bool(val)
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            _walk_bool(node.operand)
+            return
+        if not isinstance(node, ast.Call):
+            return
+        func = node.func
+        target_expr: ast.expr | None = None
+        if isinstance(func, ast.Name):
+            if func.id in {"is_junction", "_is_junction"} and node.args:
+                target_expr = node.args[0]
+            elif include_combined and func.id in {"is_link_or_junction", "_is_link_or_junction"} and node.args:
+                target_expr = node.args[0]
+        elif isinstance(func, ast.Attribute):
+            if func.attr in {"isjunction", "is_junction", "_is_junction"}:
+                target_expr = node.args[0] if node.args else func.value
+            elif include_combined and func.attr in {"is_link_or_junction", "_is_link_or_junction"} and node.args:
+                target_expr = node.args[0]
+        if target_expr is not None:
+            targets.add(_norm_junction_target(target_expr, aliases))
+
+    _walk_bool(expr)
+    return frozenset(targets)
+
+
+def _symlink_call_info(
+    call: ast.Call,
+    aliases: _ImportAliases,
+) -> tuple[str, str] | None:
+    func = call.func
+    if isinstance(func, ast.Attribute):
+        if func.attr == "is_symlink":
+            target_expr = call.args[0] if call.args else func.value
+            return "Path.is_symlink()", _norm_junction_target(target_expr, aliases)
+        is_os_path_islink = (
+            func.attr == "islink"
+            and (
+                (
+                    isinstance(func.value, ast.Attribute)
+                    and func.value.attr == "path"
+                    and isinstance(func.value.value, ast.Name)
+                    and func.value.value.id in aliases.os_modules
+                )
+                or (isinstance(func.value, ast.Name) and func.value.id in aliases.os_path_modules)
+            )
+        )
+        if is_os_path_islink:
+            target_expr = call.args[0] if call.args else next(
+                (kw.value for kw in call.keywords if kw.arg == "path"),
+                None,
+            )
+            return (
+                "os.path.islink()",
+                _norm_junction_target(target_expr, aliases) if target_expr is not None else "",
+            )
+    elif isinstance(func, ast.Name) and func.id in aliases.os_path_islinks:
+        target_expr = call.args[0] if call.args else next(
+            (kw.value for kw in call.keywords if kw.arg == "path"),
+            None,
+        )
+        return (
+            f"{func.id}()",
+            _norm_junction_target(target_expr, aliases) if target_expr is not None else "",
+        )
+    return None
+
+
+def _stmt_pure_junction_targets(stmt: ast.stmt, aliases: _ImportAliases) -> frozenset[str]:
+    if isinstance(stmt, ast.If):
+        return _extract_junction_targets_from_expr(stmt.test, aliases, include_combined=False)
+    if isinstance(stmt, ast.Return) and stmt.value is not None:
+        return _extract_junction_targets_from_expr(stmt.value, aliases, include_combined=False)
+    return frozenset()
+
+
+def _elif_chain_pure_junction_targets(if_stmt: ast.If, aliases: _ImportAliases) -> frozenset[str]:
+    targets: set[str] = set()
+    cur_orelse = if_stmt.orelse
+    while len(cur_orelse) == 1 and isinstance(cur_orelse[0], ast.If):
+        branch = cur_orelse[0]
+        targets.update(_extract_junction_targets_from_expr(branch.test, aliases, include_combined=False))
+        cur_orelse = branch.orelse
+    return frozenset(targets)
 
 
 def _is_valid_retry_loop(node: ast.For | ast.AsyncFor | ast.While) -> bool:
@@ -719,7 +817,6 @@ def _scan_scope(
     inherited_posix_guard: bool = False,
 ) -> None:
     has_win32 = _scope_has_win32_guard(stmts, aliases)
-    has_junction = _scope_has_junction_check(stmts)
     has_msvcrt = aliases.msvcrt_present
 
     def visit_expr(
@@ -728,31 +825,64 @@ def _scan_scope(
         in_loop: bool,
         in_perm_try: bool,
         posix_guarded: bool,
+        junction_targets: frozenset[str] = frozenset(),
     ) -> None:
         if isinstance(node, ast.Lambda):
             visit_expr(node.body, in_loop=False, in_perm_try=False, posix_guarded=posix_guarded)
             return
         if isinstance(node, ast.IfExp):
             guard_kind = _is_win32_check_expr(node.test, aliases)
-            visit_expr(node.test, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
+            if_junc = (
+                _extract_junction_targets_from_expr(node.test, aliases, include_combined=False)
+                | _extract_junction_targets_from_expr(node.body, aliases, include_combined=False)
+                | _extract_junction_targets_from_expr(node.orelse, aliases, include_combined=False)
+            )
+            child_junc = junction_targets | if_junc
+            visit_expr(
+                node.test,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                junction_targets=child_junc,
+            )
             visit_expr(
                 node.body,
                 in_loop=in_loop,
                 in_perm_try=in_perm_try,
                 posix_guarded=posix_guarded or guard_kind == "posix",
+                junction_targets=child_junc,
             )
             visit_expr(
                 node.orelse,
                 in_loop=in_loop,
                 in_perm_try=in_perm_try,
                 posix_guarded=posix_guarded or guard_kind == "nt",
+                junction_targets=child_junc,
             )
             return
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            visit_expr(
+                node.operand,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                junction_targets=junction_targets,
+            )
+            return
+        if isinstance(node, ast.BoolOp):
+            bool_junc = junction_targets | _extract_junction_targets_from_expr(
+                node, aliases, include_combined=True
+            )
             cur_guard = posix_guarded
             for val in node.values:
-                visit_expr(val, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=cur_guard)
-                if _is_win32_check_expr(val, aliases) == "posix":
+                visit_expr(
+                    val,
+                    in_loop=in_loop,
+                    in_perm_try=in_perm_try,
+                    posix_guarded=cur_guard,
+                    junction_targets=bool_junc,
+                )
+                if isinstance(node.op, ast.And) and _is_win32_check_expr(val, aliases) == "posix":
                     cur_guard = True
             return
 
@@ -790,49 +920,26 @@ def _scan_scope(
             if sub_name is not None:
                 _check_subprocess_call(node, sub_name, rel_path, string_vars, posix_guarded, violations)
 
+            symlink_info = _symlink_call_info(node, aliases)
+            if symlink_info is not None:
+                sym_label, target_key = symlink_info
+                if not is_win_compat and (not target_key or target_key not in junction_targets):
+                    violations.append(
+                        PortabilityViolation(
+                            rule="bare_symlink_check",
+                            file=rel_path,
+                            line=node.lineno,
+                            symbol=sym_label,
+                            message=(
+                                f"Use win_compat.is_link_or_junction(path) instead of bare {sym_label} "
+                                "so Windows NTFS junctions are handled"
+                            ),
+                        )
+                    )
+
             func = node.func
             if isinstance(func, ast.Attribute):
-                if func.attr == "is_symlink" and not is_win_compat and not has_junction:
-                    violations.append(
-                        PortabilityViolation(
-                            rule="bare_symlink_check",
-                            file=rel_path,
-                            line=node.lineno,
-                            symbol="Path.is_symlink()",
-                            message=(
-                                "Use win_compat.is_link_or_junction(path) instead of bare Path.is_symlink() "
-                                "so Windows NTFS junctions are handled"
-                            ),
-                        )
-                    )
-                elif (
-                    func.attr == "islink"
-                    and isinstance(func.value, ast.Attribute)
-                    and func.value.attr == "path"
-                    and isinstance(func.value.value, ast.Name)
-                    and func.value.value.id in aliases.os_modules
-                    and not is_win_compat
-                    and not has_junction
-                ) or (
-                    func.attr == "islink"
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id in aliases.os_path_modules
-                    and not is_win_compat
-                    and not has_junction
-                ):
-                    violations.append(
-                        PortabilityViolation(
-                            rule="bare_symlink_check",
-                            file=rel_path,
-                            line=node.lineno,
-                            symbol="os.path.islink()",
-                            message=(
-                                "Use win_compat.is_link_or_junction(path) instead of bare os.path.islink() "
-                                "so Windows NTFS junctions are handled"
-                            ),
-                        )
-                    )
-                elif (
+                if (
                     func.attr in {"flock", "lockf"}
                     and isinstance(func.value, ast.Name)
                     and func.value.id in aliases.fcntl_modules
@@ -851,20 +958,7 @@ def _scan_scope(
                         )
                     )
             elif isinstance(func, ast.Name):
-                if func.id in aliases.os_path_islinks and not is_win_compat and not has_junction:
-                    violations.append(
-                        PortabilityViolation(
-                            rule="bare_symlink_check",
-                            file=rel_path,
-                            line=node.lineno,
-                            symbol=f"{func.id}()",
-                            message=(
-                                f"Use win_compat.is_link_or_junction(path) instead of bare {func.id}() "
-                                "so Windows NTFS junctions are handled"
-                            ),
-                        )
-                    )
-                elif func.id in aliases.fcntl_locks and not has_msvcrt:
+                if func.id in aliases.fcntl_locks and not has_msvcrt:
                     violations.append(
                         PortabilityViolation(
                             rule="unguarded_fcntl_flock",
@@ -952,10 +1046,27 @@ def _scan_scope(
         in_loop: bool,
         in_perm_try: bool,
         posix_guarded: bool,
+        trailing_junction_targets: frozenset[str] = frozenset(),
     ) -> None:
         cur_posix = posix_guarded
-        for stmt in block:
-            visit_stmt(stmt, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=cur_posix)
+        for idx, stmt in enumerate(block):
+            paired_junc: frozenset[str] = frozenset()
+            next_junc = _stmt_pure_junction_targets(block[idx + 1], aliases) if idx + 1 < len(block) else frozenset()
+            if isinstance(stmt, ast.If):
+                prev_junc = _stmt_pure_junction_targets(block[idx - 1], aliases) if idx > 0 else frozenset()
+                elif_junc = _elif_chain_pure_junction_targets(stmt, aliases)
+                paired_junc = prev_junc | next_junc | elif_junc
+                if trailing_junction_targets and _stmts_always_exit(stmt.body):
+                    paired_junc = paired_junc | trailing_junction_targets
+            elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                paired_junc = next_junc
+            visit_stmt(
+                stmt,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=cur_posix,
+                paired_junction_targets=paired_junc,
+            )
             if isinstance(stmt, ast.If) and _is_win32_check_expr(stmt.test, aliases) == "nt":
                 if _stmts_always_exit(stmt.body) and not stmt.orelse:
                     cur_posix = True
@@ -966,6 +1077,7 @@ def _scan_scope(
         in_loop: bool,
         in_perm_try: bool,
         posix_guarded: bool,
+        paired_junction_targets: frozenset[str] = frozenset(),
     ) -> None:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in stmt.decorator_list:
@@ -1055,7 +1167,13 @@ def _scan_scope(
             return
 
         if isinstance(stmt, ast.If):
-            visit_expr(stmt.test, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)
+            visit_expr(
+                stmt.test,
+                in_loop=in_loop,
+                in_perm_try=in_perm_try,
+                posix_guarded=posix_guarded,
+                junction_targets=paired_junction_targets,
+            )
             guard_kind = _is_win32_check_expr(stmt.test, aliases)
             body_posix = posix_guarded or guard_kind == "posix"
             else_posix = posix_guarded or guard_kind == "nt"
@@ -1085,7 +1203,13 @@ def _scan_scope(
         if isinstance(stmt, (ast.Try, ast.TryStar)):
             catches_perm = any(_catches_permission_error(h) for h in stmt.handlers)
             body_in_perm = in_perm_try or (in_loop and catches_perm)
-            visit_block(stmt.body, in_loop=in_loop, in_perm_try=body_in_perm, posix_guarded=posix_guarded)
+            visit_block(
+                stmt.body,
+                in_loop=in_loop,
+                in_perm_try=body_in_perm,
+                posix_guarded=posix_guarded,
+                trailing_junction_targets=paired_junction_targets,
+            )
             for handler in stmt.handlers:
                 if handler.type is not None:
                     visit_expr(handler.type, in_loop=in_loop, in_perm_try=in_perm_try, posix_guarded=posix_guarded)

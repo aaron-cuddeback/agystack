@@ -1000,7 +1000,7 @@ describe("scoped-token REST fallbacks", () => {
         },
         {
           match: (argv) =>
-            restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+            restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
           reply: () => ({
             stdout: [{ sha: "sha-prev" }, { sha: "sha-head" }],
           }),
@@ -1326,7 +1326,7 @@ describe("Bugbot REST fallback fixes", () => {
       },
       {
         match: (argv) =>
-          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
         reply: () => ({ stdout: [{ sha: "sha-bug1" }] }),
       },
       {
@@ -1856,7 +1856,7 @@ describe("Bugbot REST fallback fixes", () => {
       },
       {
         match: (argv) =>
-          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
         reply: () => ({ stdout: [{ sha: "sha-bug5" }] }),
       },
       {
@@ -1986,7 +1986,7 @@ describe("Bugbot REST fallback fixes", () => {
       },
       {
         match: (argv) =>
-          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
         reply: () => ({ stdout: [{ sha: "sha-combined" }] }),
       },
       {
@@ -2291,7 +2291,7 @@ describe("Bugbot REST fallback fixes", () => {
       },
       {
         match: (argv) =>
-          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
         reply: () => ({ stdout: [{ sha: "sha-rerun" }] }),
       },
       {
@@ -2410,7 +2410,7 @@ describe("Bugbot REST fallback fixes", () => {
       },
       {
         match: (argv) =>
-          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
         reply: () => ({ stdout: [{ sha: "sha-queued" }] }),
       },
       {
@@ -2794,7 +2794,7 @@ describe("interrogate hardening fixes", () => {
       },
       {
         match: (argv) =>
-          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=50",
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
         reply: () => ({ stdout: [{ sha: "sha-1" }, { sha: "sha-2" }, { sha: "sha-3" }] }),
       },
       {
@@ -3394,6 +3394,65 @@ describe("interrogate hardening fixes", () => {
     const reader = new GhGitHubReader(runner);
     await expect(resolveChecks(reader, context)).rejects.toBeInstanceOf(ChecksUnavailable);
     expect(reader.hasUnobservableExternalChecks(context.number)).toBe(true);
+  });
+
+  it("paginates REST PR commits beyond 100 commits so headSha on page 2 is included", async () => {
+    const page1Commits = Array.from({ length: 100 }, (_, idx) => ({
+      sha: `sha-p1-${idx + 1}`,
+    }));
+    const { runner } = createFakeRunner([
+      {
+        match: (argv) => isGraphqlQuery(argv, "PrCommitStatuses"),
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-p2-head" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/commits?per_page=100",
+        reply: () => ({ stdout: page1Commits }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/pulls/42/commits?per_page=100&page=2",
+        reply: () => ({
+          stdout: [{ sha: "sha-p2-prev" }, { sha: "sha-p2-head" }],
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-p2-head/check-runs?per_page=100&page=1",
+        reply: () => ({
+          stdout: {
+            check_runs: [
+              { name: "ci", status: "completed", conclusion: "success" },
+            ],
+          },
+        }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/actions/runs?head_sha=sha-p2-head&per_page=100&page=1",
+        reply: () => ({ stdout: { workflow_runs: [] } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) ===
+          "repos/owner/repo/commits/sha-p2-head/status?per_page=100",
+        reply: () => ({ stdout: { state: "success", statuses: [] } }),
+      },
+    ]);
+
+    const rollups = await new GhGitHubReader(runner).commitRollups(context);
+    expect(rollups).toHaveLength(102);
+    expect(rollups[0]).toEqual({ oid: "sha-p1-1", state: null });
+    expect(rollups[100]).toEqual({ oid: "sha-p2-prev", state: null });
+    expect(rollups[101]).toEqual({ oid: "sha-p2-head", state: "SUCCESS" });
   });
 });
 

@@ -144,9 +144,17 @@ build_archive() {
     hooks.json.example \
     -x "*.DS_Store" \
     -x "*__pycache__*" \
+    -x "*.pyc" \
+    -x "*.pyo" \
     -x "*.pytest_cache*" \
+    -x "*/.pytest_cache/*" \
+    -x "*/.pytest_cache*" \
     -x "*.ruff_cache*" \
+    -x "*/.ruff_cache/*" \
+    -x "*/.ruff_cache*" \
     -x "*.venv*" \
+    -x "*/.venv/*" \
+    -x "*/.venv*" \
     -x "*node_modules*" \
     -x "*.test.ts" \
     -x "*.test-helper.ts" \
@@ -200,8 +208,12 @@ def is_forbidden(name: str) -> bool:
         or name.endswith("/.agystack-cloud-policy.json")
         or name.endswith(".test.ts")
         or name.endswith(".test-helper.ts")
+        or name.endswith((".pyc", ".pyo"))
         or "__pycache__" in parts
         or "node_modules" in parts
+        or ".pytest_cache" in parts
+        or ".ruff_cache" in parts
+        or any(p.startswith(".venv") for p in parts)
         or "/scripts/test/" in f"/{name}"
         or any(parts[i : i + 2] == ["scripts", "test"] for i in range(len(parts) - 1))
     )
@@ -240,6 +252,10 @@ fi
 DIST_DIR="${OUTPUT_DIR:-${REPO_ROOT}/dist}"
 echo "Packaging ${NAME} v${VERSION} into ${DIST_DIR}/${NAME}-${VERSION}.zip..."
 ARCHIVE="$(build_archive "${DIST_DIR}")"
+if ! verify_archive "${ARCHIVE}"; then
+  rm -f "${ARCHIVE}"
+  exit 1
+fi
 
 echo "Archive created: ${ARCHIVE}"
 ls -lh "${ARCHIVE}"

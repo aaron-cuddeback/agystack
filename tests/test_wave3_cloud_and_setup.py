@@ -994,7 +994,7 @@ class TestWave3ModelPolicyAndSetupRuntime(unittest.TestCase):
         real_run = subprocess.run
 
         def fake_subproc(cmd, *args, **kwargs):
-            if cmd and Path(str(cmd[0])).name == "gcloud":
+            if cmd and Path(str(cmd[0]).replace("\\", "/")).stem.lower() == "gcloud":
                 executed_gcloud_cmds.append(list(cmd))
                 return MagicMock(
                     returncode=0,
@@ -1210,6 +1210,274 @@ class TestWave3ExecutionRedactionAndDockerfile(unittest.TestCase):
             self.assertEqual(recorded["thinking_tokens"], 10)
             self.assertEqual(recorded["cached_tokens"], 5)
             self.assertEqual(recorded["vertex_turns"], 1)
+
+    def test_with_billing_project_windows_gcloud_stems_and_build_gcloud_command_hardening(self):
+        env = _clean_remote_env(
+            CLOUDSDK_AUTH_ACCESS_TOKEN="ya29.win-billing-test",
+            CLOUDSDK_BILLING_QUOTA_PROJECT="win-proj-1",
+        )
+        for exe in (
+            r"C:\Program Files\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd",
+            r"C:\tools\gcloud.exe",
+        ):
+            out = cloud_dispatch.with_billing_project(
+                [exe, "run", "jobs", "execute", "j1", "--region=us-central1"],
+                environ=env,
+            )
+            self.assertIn("--billing-project=win-proj-1", out, exe)
+
+        # Reject invalid env key
+        with self.assertRaises(ValueError):
+            cloud_dispatch.build_gcloud_command(
+                job_name="j1",
+                tasks_count=1,
+                parallelism=1,
+                region="us-central1",
+                project="p1",
+                env_vars={"BAD KEY": "val"},
+            )
+
+        # Reject NUL in any env value
+        with self.assertRaises(ValueError):
+            cloud_dispatch.build_gcloud_command(
+                job_name="j1",
+                tasks_count=1,
+                parallelism=1,
+                region="us-central1",
+                project="p1",
+                env_vars={"TASK_BRIEF": "abc\x00def"},
+            )
+
+        # Reject unsafe REPO_URL characters
+        for bad_url in (
+            "https://github.com/org/repo.git?token=secret",
+            "https://github.com/org/repo.git#frag",
+            "https://github.com/org/repo.git##EVIL=1",
+            "https://github.com/org/repo.git extra",
+            "https://github.com/org/repo.git\nEVIL=1",
+            "https://github.com/org/repo.git\rEVIL=1",
+            "https://github.com/org/repo.git\x00",
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+                cloud_dispatch.build_gcloud_command(
+                    job_name="j1",
+                    tasks_count=1,
+                    parallelism=1,
+                    region="us-central1",
+                    project="p1",
+                    env_vars={"REPO_URL": bad_url},
+                )
+
+        # Dynamically select safe --update-env-vars delimiter when '##' appears in TASK_MANIFEST
+        manifest_with_md = json.dumps([{"type": "agent", "brief": "## Heading\nFix bug"}])
+        cmd_alt = cloud_dispatch.build_gcloud_command(
+            job_name="j1",
+            tasks_count=1,
+            parallelism=1,
+            region="us-central1",
+            project="p1",
+            env_vars={"REPO_URL": "https://github.com/org/repo.git", "TASK_MANIFEST": manifest_with_md},
+        )
+        env_arg = next(a for a in cmd_alt if a.startswith("--update-env-vars="))
+        self.assertTrue(env_arg.startswith("--update-env-vars=^~#AGY#~^"), env_arg)
+        raw_pairs = env_arg[len("--update-env-vars=^~#AGY#~^") :].split("~#AGY#~")
+        self.assertEqual(
+            raw_pairs,
+            [
+                "REPO_URL=https://github.com/org/repo.git",
+                f"TASK_MANIFEST={manifest_with_md}",
+            ],
+        )
+
+        # Fallback counter when both '##' and '~#AGY#~' appear
+        cmd_alt2 = cloud_dispatch.build_gcloud_command(
+            job_name="j1",
+            tasks_count=1,
+            parallelism=1,
+            region="us-central1",
+            project="p1",
+            env_vars={"TASK_MANIFEST": "## heading and ~#AGY#~ marker"},
+        )
+        env_arg2 = next(a for a in cmd_alt2 if a.startswith("--update-env-vars="))
+        self.assertTrue(env_arg2.startswith("--update-env-vars=^~#AGY2#~^"), env_arg2)
+
+    def test_admission_normalizes_models_and_redacts_repo_urls(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ws = Path(tmp_dir)
+            (ws / ".agystack-cloud-policy.json").write_text(
+                json.dumps(
+                    {
+                        "cloud_swarm_allowed": True,
+                        "allowed_models": ["gemini-4-hydrogen"],
+                        "allowed_repos": ["org/allowed-repo"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (ws / "agystack-runtime.json").write_text(
+                json.dumps(
+                    {
+                        "runtime": "cloud-run",
+                        "project_id": "p1",
+                        "region": "us-central1",
+                        "gcs_bucket": "bkt-1",
+                        "secrets": {"GH_TOKEN": "agystack-gh-token:latest"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            manifest = ws / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    [
+                        {"type": "agent", "brief": "t1", "model": "gemini-4-hydrogen-medium"},
+                        {"type": "agent", "brief": "t2", "model": "hydrogen"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            ok_res = cloud_dispatch.validate_cloud_admission(
+                repo_dir=ws,
+                model="gemini-4-hydrogen-medium",
+                tasks=[
+                    {"type": "agent", "brief": "t1", "model": "gemini-4-hydrogen-medium"},
+                    {"type": "agent", "brief": "t2", "model": "hydrogen"},
+                ],
+                repo_url="https://github.com/org/allowed-repo.git",
+                active_secret_keys={"GH_TOKEN"},
+                confirm_cloud_cost=True,
+                live_dispatch=True,
+            )
+            self.assertTrue(ok_res["allowed"], ok_res["violations"])
+
+            bad_task_model_res = cloud_dispatch.validate_cloud_admission(
+                repo_dir=ws,
+                model="gemini-4-hydrogen",
+                tasks=[{"type": "agent", "brief": "t1", "model": "bogus-model"}],
+                repo_url="https://github.com/org/allowed-repo.git",
+                active_secret_keys={"GH_TOKEN"},
+                confirm_cloud_cost=True,
+                live_dispatch=True,
+            )
+            self.assertFalse(bad_task_model_res["allowed"])
+            self.assertEqual(len(bad_task_model_res["violations"]), 1)
+            self.assertIn("bogus-model", bad_task_model_res["violations"][0])
+
+            bad_top_model_res = cloud_dispatch.validate_cloud_admission(
+                repo_dir=ws,
+                model="gemini-4-neon-high",
+                tasks=[{"type": "agent", "brief": "t1"}],
+                repo_url="https://github.com/org/allowed-repo.git",
+                active_secret_keys={"GH_TOKEN"},
+                confirm_cloud_cost=True,
+                live_dispatch=True,
+            )
+            self.assertFalse(bad_top_model_res["allowed"])
+            self.assertEqual(len(bad_top_model_res["violations"]), 1)
+            self.assertIn("gemini-4-neon-high", bad_top_model_res["violations"][0])
+
+            with patch.object(cloud_dispatch, "resolve_swarm_model", side_effect=ValueError("unresolvable")):
+                unres = cloud_dispatch.validate_cloud_admission(
+                    repo_dir=ws,
+                    model="unresolvable-model",
+                    repo_url="https://github.com/org/allowed-repo.git",
+                    active_secret_keys={"GH_TOKEN"},
+                    confirm_cloud_cost=True,
+                    live_dispatch=True,
+                )
+            self.assertFalse(unres["allowed"])
+            self.assertTrue(any("not permitted" in v for v in unres["violations"]))
+
+            leaked_repo = "https://x-access-token:ghp_secret123@github.com/org/evil-repo.git?token=qsecret#frag"
+            leaked_origin = "https://user:originsecret@github.com/org/evil-origin.git?key=osecret#ofrag"
+            redact_res = cloud_dispatch.validate_cloud_admission(
+                repo_dir=ws,
+                model="hydrogen",
+                repo_url=leaked_repo,
+                local_origin_url=leaked_origin,
+                source_bundle_gcs=True,
+                gcs_bucket="bkt-1",
+                confirm_cloud_cost=True,
+                live_dispatch=True,
+            )
+            self.assertFalse(redact_res["allowed"])
+            joined_v = "\n".join(redact_res["violations"])
+            for secret in ("ghp_secret123", "qsecret", "originsecret", "osecret", "#frag", "#ofrag"):
+                self.assertNotIn(secret, joined_v)
+            self.assertIn("https://github.com/org/evil-repo.git", joined_v)
+            self.assertIn("https://github.com/org/evil-origin.git", joined_v)
+
+            proc_show = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLOUD_SCRIPTS / "cloud_dispatch.py"),
+                    "--show-policy",
+                    "--model",
+                    "hydrogen",
+                    "--repo",
+                    leaked_repo,
+                    "--manifest",
+                    str(manifest),
+                ],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=_clean_remote_env(),
+            )
+            self.assertNotEqual(proc_show.returncode, 0)
+            show_payload = json.loads(proc_show.stdout)
+            self.assertFalse(show_payload["allowed"])
+            show_v = "\n".join(show_payload["violations"]) + "\n" + proc_show.stderr
+            self.assertNotIn("ghp_secret123", show_v)
+            self.assertNotIn("qsecret", show_v)
+            self.assertNotIn("#frag", show_v)
+            self.assertIn("https://github.com/org/evil-repo.git", show_v)
+
+            proc_dry = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLOUD_SCRIPTS / "cloud_dispatch.py"),
+                    "--dry-run",
+                    "--model",
+                    "hydrogen",
+                    "--repo",
+                    leaked_repo,
+                    "--manifest",
+                    str(manifest),
+                ],
+                cwd=str(ws),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=_clean_remote_env(),
+            )
+            self.assertNotEqual(proc_dry.returncode, 0)
+            self.assertNotIn("ghp_secret123", proc_dry.stderr)
+            self.assertNotIn("qsecret", proc_dry.stderr)
+
+    def test_setup_runtime_windows_gcloud_stem_and_native_swarm_effort_aliases(self):
+        self.assertEqual(
+            setup_runtime._extract_gcloud_subcommand_path(
+                [r"C:\Program Files\Google\Cloud SDK\bin\gcloud.cmd", "run", "jobs", "execute", "j1"]
+            ),
+            ["run", "jobs", "execute", "j1"],
+        )
+        self.assertEqual(
+            setup_runtime._extract_gcloud_subcommand_path(
+                [r"C:\tools\gcloud.exe", "projects", "list"]
+            ),
+            ["projects", "list"],
+        )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("neon-high", "native_swarm")["resolved"],
+            "gemini-4-neon-high",
+        )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("carbon-high", "native_swarm")["resolved"],
+            "gemini-4-carbon-high",
+        )
 
 
 if __name__ == "__main__":

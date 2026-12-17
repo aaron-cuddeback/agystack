@@ -498,6 +498,32 @@ def _parse_utc_ts(raw: object) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _load_policy_exceptions():
+    try:
+        from tools.guardrails import policy_exceptions
+
+        return policy_exceptions
+    except ImportError:
+        pass
+    here_parents = Path(__file__).resolve().parents
+    candidates = [REPO_ROOT]
+    if len(here_parents) > 3:
+        candidates.append(here_parents[3])
+    for cand_root in candidates:
+        pe_rel = "tools/guardrails/policy_exceptions.py"
+        pe_path = cand_root / pe_rel
+        if pe_path.is_file() and not _has_symlink_component(cand_root, pe_rel):
+            if str(cand_root) not in sys.path:
+                sys.path.insert(0, str(cand_root))
+            try:
+                from tools.guardrails import policy_exceptions
+
+                return policy_exceptions
+            except ImportError:
+                continue
+    return None
+
+
 def _find_active_chart_waiver(
     root: Path,
     *,
@@ -512,6 +538,25 @@ def _find_active_chart_waiver(
     exc_path = root / exc_rel
     if not exc_path.is_file():
         return None, None
+
+    cur_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    allowed_scopes = {slug, f"{formal_rel}/{slug}", cfg_rel, f"{formal_rel}/*"}
+    expected_check = "statechart-degenerate-bounds"
+
+    policy_mod = _load_policy_exceptions()
+    if policy_mod is not None:
+        evaluation = policy_mod.evaluate_ledger(exc_path, now=cur_now)
+        if not evaluation.ok:
+            return None, f"{exc_rel}: {'; '.join(evaluation.violations)}"
+        for item in evaluation.open_exceptions:
+            if (
+                item.scope in allowed_scopes
+                and item.check == expected_check
+                and "500" in item.reason
+            ):
+                return item.id, None
+        return None, None
+
     try:
         raw_doc: JsonValue = json.loads(exc_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -528,45 +573,69 @@ def _find_active_chart_waiver(
     if not isinstance(entries, list):
         return None, f"{exc_rel} exceptions must be a list"
 
-    cur_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    valid_statuses = {"open", "closed", "resolved", "expired", "revoked"}
+    required_fields = (
+        "id",
+        "scope",
+        "check",
+        "reason",
+        "owner_notified",
+        "created_at",
+        "expires_at",
+        "rectification_plan",
+        "status",
+    )
+    seen_ids: set[str] = set()
     open_count = 0
     matched_id: str | None = None
-    allowed_scopes = {slug, f"{formal_rel}/{slug}", cfg_rel, f"{formal_rel}/*"}
-    allowed_checks = {"statechart-degenerate-bounds", "degenerate-bounds", "statechart"}
 
-    for item in entries:
+    for idx, item in enumerate(entries):
         if not isinstance(item, dict):
-            return None, f"{exc_rel} contains non-object exception entry"
-        if item.get("status") != "open":
-            continue
-        open_count += 1
+            return None, f"{exc_rel} exceptions[{idx}] must be an object"
+        missing = [f for f in required_fields if f not in item]
+        if missing:
+            return None, f"{exc_rel} exceptions[{idx}] missing field(s): {', '.join(missing)}"
         exc_id = item.get("id")
-        scope = item.get("scope")
-        check = item.get("check")
-        reason = item.get("reason")
-        plan = item.get("rectification_plan")
+        if not isinstance(exc_id, str) or not exc_id.strip():
+            return None, f"{exc_rel} exceptions[{idx}].id must be a non-empty string"
+        exc_id_s = exc_id.strip()
+        if exc_id_s in seen_ids:
+            return None, f"{exc_rel} duplicate exception id {exc_id_s!r}"
+        seen_ids.add(exc_id_s)
+
+        for str_field in ("scope", "check", "reason", "rectification_plan"):
+            val = item.get(str_field)
+            if not isinstance(val, str) or not val.strip():
+                return None, f"{exc_rel} {exc_id_s}: {str_field} must be a non-empty string"
+
+        status = item.get("status")
+        if not isinstance(status, str) or status not in valid_statuses:
+            return None, f"{exc_rel} {exc_id_s}: invalid status {status!r}"
+
         notified = item.get("owner_notified")
+        if type(notified) is not bool:
+            return None, f"{exc_rel} {exc_id_s}: owner_notified must be a boolean"
+        if status == "open" and notified is not True:
+            return None, f"{exc_rel} {exc_id_s}: open exception requires owner_notified == true"
+
         created_dt = _parse_utc_ts(item.get("created_at"))
         expires_dt = _parse_utc_ts(item.get("expires_at"))
-        if (
-            not isinstance(exc_id, str)
-            or not exc_id.strip()
-            or not isinstance(scope, str)
-            or not isinstance(check, str)
-            or not isinstance(reason, str)
-            or not isinstance(plan, str)
-            or not plan.strip()
-            or notified is not True
-            or created_dt is None
-            or expires_dt is None
-        ):
-            continue
+        if created_dt is None or expires_dt is None:
+            return None, f"{exc_rel} {exc_id_s}: created_at and expires_at must be UTC ISO-8601 timestamps"
         if expires_dt < created_dt or (expires_dt - created_dt) > timedelta(days=14):
+            return None, f"{exc_rel} {exc_id_s}: duration invalid or exceeds 14 days"
+
+        if status != "open":
             continue
+        open_count += 1
         if cur_now > expires_dt:
-            continue
-        if scope.strip() in allowed_scopes and check.strip() in allowed_checks and "500" in reason:
-            matched_id = exc_id.strip()
+            return None, f"{exc_rel} {exc_id_s}: open exception expired"
+
+        scope_s = str(item["scope"]).strip()
+        check_s = str(item["check"]).strip()
+        reason_s = str(item["reason"]).strip()
+        if scope_s in allowed_scopes and check_s == expected_check and "500" in reason_s and matched_id is None:
+            matched_id = exc_id_s
 
     if open_count > raw_cap:
         return None, f"{exc_rel} open count {open_count} exceeds max_concurrent_open ({raw_cap})"

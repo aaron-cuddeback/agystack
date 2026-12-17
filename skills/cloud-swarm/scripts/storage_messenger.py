@@ -11,8 +11,9 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Set, Union
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -167,11 +168,19 @@ def _resolve_user_project(project: Optional[str] = None) -> Optional[str]:
 
 
 class _GcsRestBlob:
-    def __init__(self, bucket_name: str, name: str, token: str, user_project: Optional[str] = None):
+    def __init__(
+        self,
+        bucket_name: str,
+        name: str,
+        token: str,
+        user_project: Optional[str] = None,
+        generation: Optional[int] = None,
+    ):
         self.bucket_name = bucket_name
         self.name = name.replace("\\", "/")
         self.token = token
         self.user_project = user_project
+        self.generation: Optional[int] = generation
 
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         headers = {"Authorization": f"Bearer {self.token}"}
@@ -189,7 +198,17 @@ class _GcsRestBlob:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
-                return resp.status == 200
+                if resp.status == 200:
+                    try:
+                        meta = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(meta, dict) and meta.get("generation") is not None:
+                            raw_gen = str(meta["generation"]).strip()
+                            if raw_gen.isdigit():
+                                self.generation = int(raw_gen)
+                    except Exception:
+                        pass
+                    return True
+                return False
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return False
@@ -255,23 +274,47 @@ class _GcsRestBucket:
 
     def list_blobs(self, prefix: str = "") -> List[_GcsRestBlob]:
         encoded_bkt = urllib.parse.quote(self.name, safe="")
-        url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o"
-        if prefix:
-            encoded_prefix = urllib.parse.quote(prefix, safe="")
-            url += f"?prefix={encoded_prefix}"
+        base_url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o"
         headers = {"Authorization": f"Bearer {self.token}"}
         proj = _resolve_user_project(self.user_project)
         if proj:
             headers["X-Goog-User-Project"] = proj
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            items = data.get("items", [])
-            blobs = []
-            for it in items:
+
+        blobs: List[_GcsRestBlob] = []
+        page_token: Optional[str] = None
+        seen_tokens: Set[str] = set()
+        while True:
+            query_parts: List[str] = []
+            if prefix:
+                query_parts.append(f"prefix={urllib.parse.quote(prefix, safe='')}")
+            if page_token:
+                query_parts.append(f"pageToken={urllib.parse.quote(page_token, safe='')}")
+            url = f"{base_url}?{'&'.join(query_parts)}" if query_parts else base_url
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for it in data.get("items", []):
                 name = it.get("name", "")
-                blobs.append(_GcsRestBlob(self.name, name, self.token, user_project=self.user_project))
-            return sorted(blobs, key=lambda b: b.name)
+                raw_gen = it.get("generation")
+                gen_val = int(str(raw_gen).strip()) if raw_gen is not None and str(raw_gen).strip().isdigit() else None
+                blobs.append(
+                    _GcsRestBlob(
+                        self.name,
+                        name,
+                        self.token,
+                        user_project=self.user_project,
+                        generation=gen_val,
+                    )
+                )
+            next_token = data.get("nextPageToken")
+            if not next_token:
+                break
+            next_token_str = str(next_token)
+            if next_token_str in seen_tokens:
+                break
+            seen_tokens.add(next_token_str)
+            page_token = next_token_str
+        return sorted(blobs, key=lambda b: b.name)
 
 
 class _GcsRestClient:
@@ -578,9 +621,18 @@ class StorageMessenger:
                             status=MessageStatus.ACKNOWLEDGED,
                             reply_to_seq=envelope.reply_to_seq,
                         )
-                        blob.upload_from_string(ack_env.to_json(), content_type="application/json")
-                    except Exception:
-                        pass
+                        ack_kwargs: Dict[str, Any] = {"content_type": "application/json"}
+                        raw_gen = getattr(blob, "generation", None)
+                        if isinstance(raw_gen, int) and not isinstance(raw_gen, bool):
+                            ack_kwargs["if_generation_match"] = raw_gen
+                        elif isinstance(raw_gen, str) and raw_gen.strip().isdigit():
+                            ack_kwargs["if_generation_match"] = int(raw_gen.strip())
+                        blob.upload_from_string(ack_env.to_json(), **ack_kwargs)
+                    except Exception as exc:
+                        print(
+                            f"Warning: Failed to acknowledge reply {obj_path}: {exc}",
+                            file=sys.stderr,
+                        )
                     return str(reply_text)
             except Exception:
                 pass

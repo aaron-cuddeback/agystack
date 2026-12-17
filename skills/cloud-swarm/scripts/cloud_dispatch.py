@@ -109,6 +109,7 @@ _GCLOUD_VALUE_FLAGS = frozenset({
     "--location",
     "--order",
 })
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def _is_truthy(val: Optional[str]) -> bool:
@@ -148,6 +149,12 @@ def _resolve_billing_project(
     return None
 
 
+def _gcloud_bin_for_subprocess(*, preserve_posix_name: bool = False) -> str:
+    if preserve_posix_name and os.name != "nt":
+        return "gcloud"
+    return shutil.which("gcloud") or "gcloud"
+
+
 def with_billing_project(
     cmd: Sequence[str],
     project: Optional[str] = None,
@@ -155,7 +162,9 @@ def with_billing_project(
     runtime_cfg: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     cmd_list = list(cmd)
-    if not cmd_list or Path(str(cmd_list[0])).name != "gcloud":
+    if not cmd_list or not cmd_list[0]:
+        return cmd_list
+    if Path(str(cmd_list[0]).replace("\\", "/")).stem.lower() != "gcloud":
         return cmd_list
     env = os.environ if environ is None else environ
     if not _is_remote_env_auth_active(env):
@@ -447,8 +456,9 @@ def stage_manifest(
             tf.write(manifest_json)
             temp_path = Path(tf.name)
         try:
+            gcloud_bin = _gcloud_bin_for_subprocess()
             cp_cmd = with_billing_project(
-                ["gcloud", "storage", "cp", str(temp_path), manifest_uri],
+                [gcloud_bin, "storage", "cp", str(temp_path), manifest_uri],
                 project=user_project,
             )
             res = subprocess.run(
@@ -542,8 +552,9 @@ def stage_source_bundle(
         except Exception:
             pass
 
+        gcloud_bin = _gcloud_bin_for_subprocess()
         cp_cmd = with_billing_project(
-            ["gcloud", "storage", "cp", str(bundle_path), bundle_uri],
+            [gcloud_bin, "storage", "cp", str(bundle_path), bundle_uri],
             project=user_project,
         )
         res = subprocess.run(cp_cmd, capture_output=True, text=True, check=False, timeout=30)
@@ -640,9 +651,34 @@ def build_gcloud_command(
 
     env_pairs = []
     for k, v in clean_env_vars.items():
-        env_pairs.append(f"{k}={v}")
+        if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+            raise ValueError(f"Invalid Cloud Run environment variable name: {k!r}")
+        v_str = str(v)
+        if "\x00" in v_str:
+            raise ValueError(f"Environment variable {k!r} must not contain NUL bytes")
+        if k == "REPO_URL":
+            if (
+                "##" in v_str
+                or "?" in v_str
+                or "#" in v_str
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in v_str)
+            ):
+                raise ValueError("REPO_URL contains disallowed delimiter, query, fragment, whitespace, or control characters")
+        env_pairs.append(f"{k}={v_str}")
     if env_pairs:
-        cmd.append(f"--update-env-vars=^##^{ '##'.join(env_pairs) }")
+        delim = None
+        if all("##" not in pair for pair in env_pairs) and "##".join(env_pairs).split("##") == env_pairs:
+            delim = "##"
+        else:
+            candidates = ["~#AGY#~"]
+            counter = 2
+            while delim is None:
+                cand = candidates.pop(0) if candidates else f"~#AGY{counter}#~"
+                if not candidates and cand != "~#AGY#~":
+                    counter += 1
+                if all(cand not in pair for pair in env_pairs) and cand.join(env_pairs).split(cand) == env_pairs:
+                    delim = cand
+        cmd.append(f"--update-env-vars=^{delim}^{delim.join(env_pairs)}")
 
     return with_billing_project(cmd, project=project)
 
@@ -805,7 +841,7 @@ def recover_session_id_from_execution(
     try:
         cmd = with_billing_project(
             [
-                "gcloud",
+                _gcloud_bin_for_subprocess(preserve_posix_name=True),
                 "run",
                 "jobs",
                 "executions",
@@ -929,7 +965,7 @@ def monitor_execution(
             break
         try:
             describe_cmd = [
-                "gcloud",
+                _gcloud_bin_for_subprocess(preserve_posix_name=True),
                 "run",
                 "jobs",
                 "executions",
@@ -960,7 +996,7 @@ def monitor_execution(
             if last_seen_timestamp:
                 log_filter += f' AND timestamp > "{last_seen_timestamp}"'
             log_cmd = [
-                "gcloud",
+                _gcloud_bin_for_subprocess(preserve_posix_name=True),
                 "logging",
                 "read",
                 log_filter,
@@ -1037,7 +1073,7 @@ def monitor_execution(
                 if last_seen_timestamp:
                     log_filter += f' AND timestamp > "{last_seen_timestamp}"'
                 log_cmd = [
-                    "gcloud",
+                    _gcloud_bin_for_subprocess(preserve_posix_name=True),
                     "logging",
                     "read",
                     log_filter,
@@ -1942,6 +1978,14 @@ def _normalize_repo_id(repo_url: str) -> str:
     return cleaned.removesuffix(".git")
 
 
+def _sanitize_repo_url_for_error(url: str) -> str:
+    cleaned = clean_repo_url(url or "")
+    if "://" in cleaned:
+        parsed = urllib.parse.urlsplit(cleaned)
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    return cleaned
+
+
 def load_cloud_policy(
     repo_dir: Optional[Path] = None,
     policy_path: Optional[Union[str, Path]] = None,
@@ -2089,37 +2133,49 @@ def validate_cloud_admission(
                 except Exception:
                     pass
 
-            models_to_check: List[str] = []
-            if model and (not tasks or not _all_tasks_specify_concrete_model(tasks)):
-                models_to_check.append(model)
+            models_to_check: List[Tuple[str, Optional[str]]] = []
+            resolved_top_model: Optional[str] = None
+            if model and str(model).strip():
+                raw_top = str(model).strip()
+                try:
+                    resolved_top_model = resolve_swarm_model(cli_model=raw_top)
+                except Exception:
+                    resolved_top_model = None
+                if not tasks or not _all_tasks_specify_concrete_model(tasks):
+                    models_to_check.append((raw_top, resolved_top_model))
             for t in tasks:
                 if isinstance(t, dict) and isinstance(t.get("model"), str) and t["model"].strip():
                     tm = t["model"].strip()
-                    models_to_check.append(tm)
                     try:
-                        models_to_check.append(resolve_swarm_model(cli_model=tm, parent_model=model))
+                        resolved_tm = resolve_swarm_model(
+                            cli_model=tm,
+                            parent_model=resolved_top_model or model,
+                        )
                     except Exception:
-                        pass
-            for used_m in models_to_check:
-                if used_m.lower() not in allowed_norm:
+                        resolved_tm = None
+                    models_to_check.append((tm, resolved_tm))
+            for raw_m, resolved_m in models_to_check:
+                if not resolved_m or resolved_m.lower() not in allowed_norm:
                     violations.append(
-                        f"Model {used_m!r} is not permitted by {found_policy} allowed_models={allowed_models}"
+                        f"Model {raw_m!r} is not permitted by {found_policy} allowed_models={allowed_models}"
                     )
 
         allowed_repos = policy_data.get("allowed_repos")
         clean_used = (repo_url or "").strip()
+        safe_repo = _sanitize_repo_url_for_error(clean_used)
         if source_bundle_gcs:
             resolved_origin = (
                 local_origin_url
                 if local_origin_url is not None
                 else get_git_remote_url(_find_repo_root(repo_dir))
             ).strip()
+            safe_origin = _sanitize_repo_url_for_error(resolved_origin)
             if clean_used and resolved_origin:
                 norm_arg = _normalize_repo_id(clean_used)
                 norm_origin = _normalize_repo_id(resolved_origin)
                 if norm_arg != norm_origin:
                     violations.append(
-                        f"Explicit --repo ({repo_url!r}) disagrees with local repository remote.origin.url ({resolved_origin!r}) during --source-bundle-gcs staging."
+                        f"Explicit --repo ({safe_repo!r}) disagrees with local repository remote.origin.url ({safe_origin!r}) during --source-bundle-gcs staging."
                     )
             if isinstance(allowed_repos, list):
                 if not resolved_origin or resolved_origin.lower() == "gcs-source-bundle":
@@ -2131,7 +2187,7 @@ def validate_cloud_admission(
                     norm_allowed = {_normalize_repo_id(str(r)) for r in allowed_repos}
                     if not norm_origin or norm_origin not in norm_allowed:
                         violations.append(
-                            f"Local repository origin {resolved_origin!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
+                            f"Local repository origin {safe_origin!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
                         )
         elif isinstance(allowed_repos, list):
             if not clean_used or clean_used.lower() == "gcs-source-bundle":
@@ -2143,7 +2199,7 @@ def validate_cloud_admission(
                 norm_allowed = {_normalize_repo_id(str(r)) for r in allowed_repos}
                 if not norm_used_repo or norm_used_repo not in norm_allowed:
                     violations.append(
-                        f"Repository {repo_url!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
+                        f"Repository {safe_repo!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
                     )
 
     cost_confirmed = bool(confirm_cloud_cost or _is_truthy(env.get("AGYSTACK_CONFIRM_CLOUD_COST")))
@@ -2781,19 +2837,23 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         env_vars["MODEL_OVERRIDE"] = resolved_override
         env_vars["DEFAULT_SWARM_MODEL"] = resolved_override
 
-    dispatch_cmd = build_gcloud_command(
-        job_name=job_name,
-        tasks_count=task_count,
-        parallelism=parallelism,
-        region=region,
-        project=project,
-        env_vars=env_vars,
-        wait=False,
-        max_retries=args.max_retries,
-        secrets_mapping=secrets_mapping,
-        set_secrets=getattr(args, "set_secrets", None),
-        auth_mode="vertex" if use_vertex else "api_key",
-    )
+    try:
+        dispatch_cmd = build_gcloud_command(
+            job_name=job_name,
+            tasks_count=task_count,
+            parallelism=parallelism,
+            region=region,
+            project=project,
+            env_vars=env_vars,
+            wait=False,
+            max_retries=args.max_retries,
+            secrets_mapping=secrets_mapping,
+            set_secrets=getattr(args, "set_secrets", None),
+            auth_mode="vertex" if use_vertex else "api_key",
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if args.dry_run:
         display_env = dict(env_vars)
@@ -2830,7 +2890,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
 
     if getattr(args, "set_secrets", None) and not args.dry_run:
         update_cmd = [
-            "gcloud", "run", "jobs", "update", job_name,
+            _gcloud_bin_for_subprocess(), "run", "jobs", "update", job_name,
             f"--region={region}",
             f"--set-secrets={args.set_secrets}",
         ]
@@ -2872,8 +2932,11 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
 
     print(f"Launching Cloud Run Job '{job_name}' with {task_count} tasks (parallelism: {parallelism})...")
     try:
+        exec_cmd = list(dispatch_cmd)
+        if exec_cmd and os.name == "nt" and Path(str(exec_cmd[0]).replace("\\", "/")).stem.lower() == "gcloud":
+            exec_cmd[0] = _gcloud_bin_for_subprocess()
         proc = subprocess.run(
-            dispatch_cmd,
+            exec_cmd,
             capture_output=True,
             text=True,
             check=True,
@@ -2932,7 +2995,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             time.sleep(5)
             log_filter = f'resource.type="cloud_run_job" AND labels."run.googleapis.com/execution_name"="{execution_name}"'
             log_read_args = [
-                "gcloud",
+                _gcloud_bin_for_subprocess(),
                 "logging",
                 "read",
                 log_filter,

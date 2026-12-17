@@ -96,7 +96,7 @@ def is_remote_gcloud_auth_active(environ=None):
 
 
 def _extract_gcloud_subcommand_path(cmd):
-    if not cmd or Path(str(cmd[0])).name != "gcloud":
+    if not cmd or not cmd[0] or Path(str(cmd[0]).replace("\\", "/")).stem.lower() != "gcloud":
         return []
     subpath = []
     skip_next = False
@@ -173,6 +173,15 @@ def apply_gcloud_billing_project(cmd, project_id=None, environ=None):
 
 def run_cmd(cmd, check=True, capture_output=True, input=None):
     effective_cmd = apply_gcloud_billing_project(cmd)
+    if (
+        effective_cmd
+        and os.name == "nt"
+        and effective_cmd[0]
+        and Path(str(effective_cmd[0]).replace("\\", "/")).stem.lower() == "gcloud"
+    ):
+        resolved_gcloud = shutil.which("gcloud")
+        if resolved_gcloud:
+            effective_cmd[0] = resolved_gcloud
     try:
         res = subprocess.run(
             effective_cmd,
@@ -664,8 +673,10 @@ def normalize_model_for_surface(
         else:
             resolved = base_model
     elif surface == "native_swarm":
-        if thought_level is not None or norm_raw == "gemini-pro-orchestrator" or norm_raw.startswith("gemini-pro-orchestrator-"):
+        if norm_raw == "gemini-pro-orchestrator" or norm_raw.startswith("gemini-pro-orchestrator-"):
             resolved = norm_raw
+        elif thought_level is not None:
+            resolved = f"{base_model}-{thought_level}" if base_model and base_model != "inherit" else norm_raw
         elif base_model == "gemini-4-neon":
             resolved = "gemini-4-neon-high"
         elif base_model == "gemini-4-carbon":

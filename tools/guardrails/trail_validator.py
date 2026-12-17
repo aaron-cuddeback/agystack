@@ -98,7 +98,9 @@ def _read_lf_lines(path: Path, label: str) -> tuple[list[str] | None, str | None
         return None, f"{label} is not valid UTF-8: {exc}"
     if not text:
         return None, f"{label} is empty"
-    return text.splitlines(), None
+    if not text.endswith("\n"):
+        return None, f"{label} must end with a trailing LF newline: {path}"
+    return text[:-1].split("\n"), None
 
 
 def validate_trail(

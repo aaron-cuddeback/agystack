@@ -1038,3 +1038,85 @@ def test_item10_degenerate_bound_detection_and_formal_dir_autodetect(
     )
     assert STATECHARTS_MAIN(["--root", str(h2f_repo), "--write"]) == 0
     assert STATECHARTS_MAIN(["--root", str(h2f_repo), "--check"]) == 0
+
+    # 6. Mismatched check name or invalid policy/exceptions.json waiver fails instead of justifying degenerate bounds
+    for bad_check in ("degenerate-bounds", "statechart", "other-check"):
+        (tree / "policy" / "exceptions.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "max_concurrent_open": 2,
+                    "exceptions": [
+                        {
+                            "id": "EXC-TOY-BAD-CHECK",
+                            "scope": "formal/toy",
+                            "check": bad_check,
+                            "reason": "Full model exceeds 500 states for chart rendering.",
+                            "owner_notified": True,
+                            "created_at": "2026-12-10T00:00:00Z",
+                            "expires_at": "2026-12-24T00:00:00Z",
+                            "rectification_plan": "Keep full check.sh verification.",
+                            "status": "open",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        ok_mismatch, _msgs_mismatch = CHECK_OR_WRITE(tree, write=False, now=active_now)
+        assert not ok_mismatch, f"mismatched check {bad_check!r} must not justify degenerate bounds"
+
+    # Invalid ledger entry (e.g. >14d duration) fails instead of being skipped
+    (tree / "policy" / "exceptions.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "max_concurrent_open": 2,
+                "exceptions": [
+                    {
+                        "id": "EXC-TOY-TOO-LONG",
+                        "scope": "formal/toy",
+                        "check": "statechart-degenerate-bounds",
+                        "reason": "Full model exceeds 500 states for chart rendering.",
+                        "owner_notified": True,
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "expires_at": "2026-12-24T00:00:00Z",
+                        "rectification_plan": "Keep full check.sh verification.",
+                        "status": "open",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_invalid_ledger, msgs_invalid_ledger = CHECK_OR_WRITE(tree, write=False, now=active_now)
+    assert not ok_invalid_ledger
+    assert any("14" in m for m in msgs_invalid_ledger)
+
+
+def test_tla_trace_rejects_symlinked_explicit_jar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX symlink test")
+    real_dir = tmp_path / "real-jars"
+    real_jar = real_dir / "tla2tools-1.7.4.jar"
+    fake_sha = _write_fake_jar(real_jar)
+    monkeypatch.setattr(TLA_TRACE_MOD, "EXPECTED_TLA_SHA256", fake_sha)
+
+    sym_jar = tmp_path / "sym-tla.jar"
+    sym_jar.symlink_to(real_jar)
+    monkeypatch.setenv("TLA2TOOLS_JAR", str(sym_jar))
+    monkeypatch.delenv("TLA2TOOLS", raising=False)
+    with pytest.raises(RuntimeError, match="symlink"):
+        TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha)
+
+    sym_dir = tmp_path / "sym-dir"
+    sym_dir.symlink_to(real_dir)
+    monkeypatch.delenv("TLA2TOOLS_JAR", raising=False)
+    monkeypatch.setenv("TLA2TOOLS", str(sym_dir / "tla2tools-1.7.4.jar"))
+    with pytest.raises(RuntimeError, match="symlink"):
+        TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha)
+
+    monkeypatch.setenv("TLA2TOOLS_JAR", str(real_jar))
+    assert TLA_TRACE_MOD.resolve_tla_jar(expected_sha256=fake_sha) == real_jar.resolve()

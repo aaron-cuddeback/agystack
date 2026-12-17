@@ -129,6 +129,48 @@ def safe(p: Path) -> None:
     assert report.ok, report.violations
     assert report.elapsed_ms < 2000.0
 
+    # Paired junction checks pass while unrelated is_symlink/islink in the same function is still flagged
+    paired_ok = """
+import os
+from pathlib import Path
+
+def is_junction(p: Path) -> bool:
+    return False
+
+def is_link_or_junction(p: Path) -> bool:
+    return p.is_symlink() or is_junction(p)
+
+def split_branches(p: Path) -> None:
+    if p.is_symlink():
+        p.unlink()
+    elif is_junction(p):
+        os.rmdir(p)
+"""
+    assert windows_portability_ast.scan_source(paired_ok, filename="paired.py") == []
+
+    unrelated_bad = """
+import os
+from pathlib import Path
+
+def is_junction(p: Path) -> bool:
+    return False
+
+def is_link_or_junction(p: Path) -> bool:
+    return False
+
+def mixed_unrelated(p: Path, q: Path) -> bool:
+    if is_link_or_junction(p):
+        return True
+    a = p.is_symlink() or is_junction(p)
+    b = q.is_symlink()
+    c = os.path.islink(str(p))
+    return a or b or c
+"""
+    mixed_violations = windows_portability_ast.scan_source(unrelated_bad, filename="mixed.py")
+    symlink_lines = sorted(v.line for v in mixed_violations if v.rule == "bare_symlink_check")
+    assert len(symlink_lines) == 2
+    assert symlink_lines == [15, 16]
+
 
 def test_policy_exceptions_schema_duration_cap_and_base_ref_diff(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
@@ -308,6 +350,24 @@ def test_trail_validator_enforces_header_timestamps_formulas_append_only_and_rec
     )
     draft_errs = trail_validator.validate_trail(draft_tsv, check_receipts=True).violations
     assert len(draft_errs) == 2
+
+    no_trailing_lf = tmp_path / "no_lf.tsv"
+    no_trailing_lf.write_bytes(
+        b"ts\tphase\tdecision\twhy\tevidence\tresult\n"
+        b"2026-12-17T00:00:00Z\tinit\tUse ledger\tAudit trail\treceipts/run1.json\tok"
+    )
+    no_lf_report = trail_validator.validate_trail(no_trailing_lf)
+    assert not no_lf_report.ok
+    assert any("trailing LF newline" in v for v in no_lf_report.violations)
+
+    trailing_blank = tmp_path / "trailing_blank.tsv"
+    trailing_blank.write_bytes(
+        b"ts\tphase\tdecision\twhy\tevidence\tresult\n"
+        b"2026-12-17T00:00:00Z\tinit\tUse ledger\tAudit trail\treceipts/run1.json\tok\n\n"
+    )
+    blank_report = trail_validator.validate_trail(trailing_blank)
+    assert not blank_report.ok
+    assert any("blank row" in v for v in blank_report.violations)
 
 
 def test_bootstrap_guardrails_is_idempotent_and_preserves_existing_ledger(tmp_path: Path) -> None:
@@ -588,6 +648,94 @@ def test_check_upstream_purity_scans_tools_for_pii_and_local_paths(tmp_path: Pat
     assert len(hits) == 2
     assert any("gmail.com" in h for h in hits)
     assert any("/Users/alice" in h for h in hits)
+
+    # Also scans .github/workflows/*.yml for personal emails and machine-local user paths (WT and git ref)
+    wf_repo = tmp_path / "wf-pii-repo"
+    (wf_repo / ".github" / "workflows").mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main", str(wf_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wf_repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wf_repo), "config", "user.email", "test@example.test"], check=True, capture_output=True)
+    wf_file = wf_repo / ".github" / "workflows" / "ci.yml"
+    wf_file.write_text(
+        "name: Bad\nenv:\n  EMAIL: bob@yahoo.com\n  LOCAL: /home/bob/src\n  WIN: C:\\Users\\bob\\work\n",
+        encoding="utf-8",
+    )
+    wf_hits = check_upstream_purity._scan_tools_public_safety(wf_repo, None)
+    assert len(wf_hits) == 3
+    assert any("yahoo.com" in h and ".github/workflows/" in h for h in wf_hits)
+    assert any("/home/bob" in h for h in wf_hits)
+    assert any("C:\\\\Users\\\\bob" in h for h in wf_hits)
+
+    subprocess.run(["git", "-C", str(wf_repo), "add", ".github/workflows/ci.yml"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(wf_repo), "commit", "-m", "wf"], check=True, capture_output=True)
+    wf_git_hits = check_upstream_purity._scan_tools_public_safety(wf_repo, "HEAD")
+    assert len(wf_git_hits) == 3
+
+
+def test_package_plugin_sh_non_test_verifies_archive_and_excludes_nested_caches(tmp_path: Path) -> None:
+    import zipfile
+
+    fake_repo = tmp_path / "pkg-repo"
+    (fake_repo / "scripts").mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "scripts" / "package-plugin.sh", fake_repo / "scripts" / "package-plugin.sh")
+    (fake_repo / "plugin.json").write_text(json.dumps({"name": "agystack", "version": "0.1.0"}), encoding="utf-8")
+    (fake_repo / "README.md").write_text("# readme\n", encoding="utf-8")
+    (fake_repo / "LICENSE").write_text("MIT\n", encoding="utf-8")
+    (fake_repo / "agystack-models.md").write_text("swarm workers: flash\n", encoding="utf-8")
+    (fake_repo / "agystack-runtime.json.example").write_text("{}\n", encoding="utf-8")
+    (fake_repo / "hooks.json.example").write_text("{}\n", encoding="utf-8")
+    (fake_repo / "assets").mkdir()
+    (fake_repo / "assets" / "logo.txt").write_text("logo\n", encoding="utf-8")
+    (fake_repo / "rules").mkdir()
+    (fake_repo / "rules" / "r.md").write_text("rule\n", encoding="utf-8")
+    (fake_repo / "agents").mkdir()
+    (fake_repo / "agents" / "a.md").write_text("agent\n", encoding="utf-8")
+
+    sc_dir = fake_repo / "skills" / "statechart" / "scripts"
+    sc_dir.mkdir(parents=True)
+    for name in ("statechart", "statechart.ts", "pipeline.ts"):
+        (sc_dir / name).write_text("// ok\n", encoding="utf-8")
+
+    # Nested caches/venv/pyc under skills/ that must be excluded from archive
+    demo_dir = fake_repo / "skills" / "demo"
+    (demo_dir / ".venv" / "lib").mkdir(parents=True)
+    (demo_dir / ".venv" / "lib" / "site.py").write_text("x = 1\n", encoding="utf-8")
+    (demo_dir / ".pytest_cache" / "v").mkdir(parents=True)
+    (demo_dir / ".pytest_cache" / "v" / "nodeids").write_text("[]\n", encoding="utf-8")
+    (demo_dir / ".ruff_cache" / "0.1").mkdir(parents=True)
+    (demo_dir / ".ruff_cache" / "0.1" / "cache").write_text("c\n", encoding="utf-8")
+    (demo_dir / "compiled.pyc").write_bytes(b"\x00\x01")
+    (demo_dir / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out-ok"
+    res_ok = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "package-plugin.sh"), "--output-dir", str(out_dir)],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    archive = out_dir / "agystack-0.1.0.zip"
+    assert archive.is_file()
+    with zipfile.ZipFile(archive) as zf:
+        names = zf.namelist()
+    assert "skills/demo/SKILL.md" in names
+    assert not any(".venv" in n or ".pytest_cache" in n or ".ruff_cache" in n or n.endswith(".pyc") for n in names)
+
+    # Non---test build must fail closed and remove archive if verify_archive fails (e.g. missing required file)
+    (sc_dir / "pipeline.ts").unlink()
+    out_bad = tmp_path / "out-bad"
+    res_bad = subprocess.run(
+        ["bash", str(fake_repo / "scripts" / "package-plugin.sh"), "--output-dir", str(out_bad)],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad.returncode != 0
+    assert "missing required files" in res_bad.stderr
+    assert not (out_bad / "agystack-0.1.0.zip").exists()
 
 
 def test_kms_sign_ci_round_trip_and_tamper_detection(tmp_path: Path, monkeypatch) -> None:

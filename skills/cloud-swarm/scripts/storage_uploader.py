@@ -309,7 +309,8 @@ def upload_artifact(
             tf.write(data_bytes)
             tf_path = Path(tf.name)
         try:
-            cp_cmd = ["gcloud", "storage", "cp", str(tf_path), f"gs://{bucket_name}/{object_name}"]
+            gcloud_bin = shutil.which("gcloud") or "gcloud"
+            cp_cmd = [gcloud_bin, "storage", "cp", str(tf_path), f"gs://{bucket_name}/{object_name}"]
             if (
                 user_project
                 and (

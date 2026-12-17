@@ -1360,13 +1360,8 @@ export class GhGitHubReader implements T.GitHubReader {
   private async restCommitRollups(
     context: T.PrContext
   ): Promise<readonly T.CommitRollup[]> {
-    const rawCommits = list(
-      await this.runJson([
-        "gh",
-        "api",
-        `repos/${context.owner}/${context.repo}/pulls/${context.number}/commits?per_page=50`,
-      ]),
-      "pull.commits"
+    const rawCommits = await this.restListAll(
+      `repos/${context.owner}/${context.repo}/pulls/${context.number}/commits`
     );
     const oids = rawCommits.map((item, index) =>
       string(at(item, ["sha"]), `pull.commits[${index}].sha`)
