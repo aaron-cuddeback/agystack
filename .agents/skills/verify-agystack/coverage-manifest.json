@@ -300,7 +300,7 @@
       "formal_models": []
     },
     "tools/guardrails/policy_exceptions.py": {
-      "sha256": "3b25e1b35cbe7b3330bef3bcedfd3136e94193294c417ef2a43dfe995433bab7",
+      "sha256": "2fb815a7c57d803a613a8af50ade453d1c40e156df735a553263afc69467375a",
       "features": [
         "guardrails-core"
       ],
