@@ -1281,3 +1281,182 @@ def test_policy_exceptions_fails_closed_when_git_show_or_ls_tree_fails_on_base_r
     )
     assert not eval_ls_fail.ok
     assert any("failed inspecting base ref" in v for v in eval_ls_fail.violations)
+
+
+def test_policy_exceptions_rejects_symlinked_parent_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo-symlink-parent"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.test"], check=True, capture_output=True)
+
+    ledger_path = repo / "policy" / "exceptions.json"
+    ledger_path.parent.mkdir(parents=True)
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": []}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "policy/exceptions.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base ledger"], check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    now = datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc)
+    waiver_doc = {
+        "schema_version": 1,
+        "max_concurrent_open": 2,
+        "exceptions": [
+            {
+                "id": "EXC-BYPASS-1",
+                "scope": "scripts/package-plugin.sh",
+                "check": "package-plugin-agy-cli",
+                "reason": "Symlinked parent dir must never bypass --approved.",
+                "owner_notified": True,
+                "created_at": "2026-12-01T00:00:00Z",
+                "expires_at": "2026-12-14T00:00:00Z",
+                "rectification_plan": "Reject symlinked parents.",
+                "status": "open",
+            }
+        ],
+    }
+
+    alt_dir = tmp_path / "alt_dir"
+    alt_dir.mkdir()
+    alt_ledger = alt_dir / "exceptions.json"
+    alt_ledger.write_text(json.dumps(waiver_doc, indent=2) + "\n", encoding="utf-8")
+
+    alt_in_repo = repo / "alt_policy"
+    alt_in_repo.mkdir()
+    (alt_in_repo / "exceptions.json").write_text(json.dumps(waiver_doc, indent=2) + "\n", encoding="utf-8")
+
+    shutil.rmtree(ledger_path.parent)
+    try:
+        ledger_path.parent.symlink_to(alt_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation requires elevated privilege on this platform")
+
+    eval_bypass = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        repo_root=repo,
+        base_ref=base_sha,
+        allow_initial_ledger=True,
+    )
+    assert not eval_bypass.ok
+    assert eval_bypass.exceptions == ()
+    assert any("symlink or junction" in v for v in eval_bypass.violations)
+
+    assert (
+        policy_exceptions.main(
+            [
+                "--file",
+                str(ledger_path),
+                "--repo-root",
+                str(repo),
+                "--base-ref",
+                base_sha,
+                "--allow-initial-ledger",
+                "--now",
+                "2026-12-10T00:00:00Z",
+            ]
+        )
+        == 1
+    )
+
+    eval_no_base_with_root = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, repo_root=repo
+    )
+    assert not eval_no_base_with_root.ok
+    assert any("symlink or junction" in v for v in eval_no_base_with_root.violations)
+
+    eval_no_base_no_root = policy_exceptions.evaluate_ledger(ledger_path, now=now)
+    assert not eval_no_base_no_root.ok
+    assert any("symlink or junction" in v for v in eval_no_base_no_root.violations)
+
+    with pytest.raises(ValueError, match="symlink or junction"):
+        policy_exceptions.load_ledger_file(ledger_path)
+
+    ledger_path.parent.unlink()
+    ledger_path.parent.symlink_to(alt_in_repo, target_is_directory=True)
+    eval_in_repo_link = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        repo_root=repo,
+        base_ref=base_sha,
+        allow_initial_ledger=True,
+    )
+    assert not eval_in_repo_link.ok
+    assert any("symlink or junction" in v for v in eval_in_repo_link.violations)
+
+    eval_dotdot = policy_exceptions.evaluate_ledger(
+        repo / "policy" / ".." / "alt_policy" / "exceptions.json",
+        now=now,
+        repo_root=repo,
+        base_ref=base_sha,
+        allow_initial_ledger=True,
+    )
+    assert not eval_dotdot.ok
+    assert any(".." in v for v in eval_dotdot.violations)
+
+    monkeypatch.chdir(repo)
+    with pytest.raises(ValueError, match="symlink or junction"):
+        policy_exceptions.load_ledger_file(Path("policy/exceptions.json"))
+    eval_rel = policy_exceptions.evaluate_ledger(
+        Path("policy/exceptions.json"),
+        now=now,
+        repo_root=Path("."),
+        base_ref=base_sha,
+        allow_initial_ledger=True,
+    )
+    assert not eval_rel.ok
+    assert any("symlink or junction" in v for v in eval_rel.violations)
+
+    assert isinstance(policy_exceptions.load_ledger_file(alt_ledger), dict)
+    eval_outside_no_base = policy_exceptions.evaluate_ledger(
+        alt_ledger, now=now, repo_root=repo
+    )
+    assert eval_outside_no_base.ok, eval_outside_no_base.violations
+
+    eval_outside_with_base = policy_exceptions.evaluate_ledger(
+        alt_ledger, now=now, repo_root=repo, base_ref=base_sha
+    )
+    assert not eval_outside_with_base.ok
+    assert any("must reside inside --repo-root" in v for v in eval_outside_with_base.violations)
+
+    # Symlinked ancestor above tempfile.gettempdir() (like macOS /var -> /private/var) must not false-positive
+    fake_private_var = tmp_path / "fake-private-var"
+    fake_tmp = fake_private_var / "T"
+    fake_tmp.mkdir(parents=True)
+    fake_var = tmp_path / "fake-var"
+    fake_var.symlink_to(fake_private_var, target_is_directory=True)
+    logical_tmp = fake_var / "T"
+    monkeypatch.setattr(policy_exceptions.tempfile, "gettempdir", lambda: str(logical_tmp))
+
+    logical_ledger = logical_tmp / "valid-ledger.json"
+    logical_ledger.write_text(json.dumps(waiver_doc, indent=2) + "\n", encoding="utf-8")
+    assert isinstance(policy_exceptions.load_ledger_file(logical_ledger), dict)
+    assert isinstance(policy_exceptions.load_ledger_file(fake_tmp / "valid-ledger.json"), dict)
+
+    mac_repo = logical_tmp / "mac-repo"
+    (mac_repo / "policy").mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main", str(mac_repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(mac_repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(mac_repo), "config", "user.email", "test@example.test"], check=True, capture_output=True)
+    (mac_repo / "policy" / "exceptions.json").write_text(
+        json.dumps(waiver_doc, indent=2) + "\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(mac_repo), "add", "policy/exceptions.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(mac_repo), "commit", "-m", "mac base"], check=True, capture_output=True)
+    mac_sha = subprocess.run(
+        ["git", "-C", str(mac_repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    eval_mac = policy_exceptions.evaluate_ledger(
+        mac_repo / "policy" / "exceptions.json",
+        now=now,
+        repo_root=mac_repo.resolve(),
+        base_ref=mac_sha,
+    )
+    assert eval_mac.ok, eval_mac.violations

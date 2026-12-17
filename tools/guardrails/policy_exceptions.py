@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -267,9 +269,106 @@ def validate_ledger_data(
     return effective_cap, tuple(parsed), violations
 
 
-def load_ledger_file(path: Path) -> object:
+def _find_symlink_component(anchor: Path, rel_path: Path) -> Path | None:
+    cur = anchor
+    for part in rel_path.parts:
+        if part in {"", "."}:
+            continue
+        cur = cur / part
+        if is_link_or_junction(cur):
+            return cur
+    return None
+
+
+def _match_repo_root(abs_ledger: Path, repo_root: Path) -> tuple[Path, Path, Path] | None:
+    logical_root = Path(os.path.abspath(repo_root))
+    try:
+        resolved_root = repo_root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"unable to resolve --repo-root {repo_root}: {exc}") from exc
+
+    if abs_ledger.is_relative_to(logical_root):
+        return resolved_root, logical_root, abs_ledger.relative_to(logical_root)
+    if abs_ledger.is_relative_to(resolved_root):
+        return resolved_root, resolved_root, abs_ledger.relative_to(resolved_root)
+    for cand in reversed(abs_ledger.parents):
+        if is_link_or_junction(cand):
+            continue
+        try:
+            cand_resolved = cand.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if cand_resolved == resolved_root:
+            return resolved_root, cand, abs_ledger.relative_to(cand)
+    return None
+
+
+def _resolve_repo_relative_ledger(ledger_path: Path, repo_root: Path) -> tuple[Path, str]:
+    if ".." in ledger_path.parts:
+        raise ValueError(f"exceptions ledger path must not contain '..': {ledger_path}")
+    abs_ledger = Path(os.path.abspath(ledger_path))
+    matched = _match_repo_root(abs_ledger, repo_root)
+    if matched is None:
+        try:
+            resolved_root = repo_root.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"unable to resolve --repo-root {repo_root}: {exc}") from exc
+        raise ValueError(f"ledger {ledger_path} must reside inside --repo-root {resolved_root}")
+    resolved_root, base, rel = matched
+    if not rel.parts:
+        raise ValueError(f"ledger {ledger_path} must reside inside --repo-root {resolved_root}")
+    bad = _find_symlink_component(base, rel)
+    if bad is not None:
+        raise ValueError(
+            f"exceptions ledger must not traverse a symlink or junction ({bad}): {ledger_path}"
+        )
+    try:
+        resolved_ledger = ledger_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"unable to resolve ledger path {ledger_path}: {exc}") from exc
+    if not resolved_ledger.is_relative_to(resolved_root):
+        raise ValueError(f"ledger {ledger_path} must reside inside --repo-root {resolved_root}")
+    return resolved_root, rel.as_posix()
+
+
+def _check_ledger_path_symlinks(path: Path) -> None:
+    if ".." in path.parts:
+        raise ValueError(f"exceptions ledger path must not contain '..': {path}")
     if is_link_or_junction(path):
         raise ValueError(f"exceptions ledger must not be a symlink or junction: {path}")
+
+    abs_path = Path(os.path.abspath(path if path.is_absolute() else (Path.cwd() / path)))
+    if is_link_or_junction(abs_path):
+        raise ValueError(f"exceptions ledger must not be a symlink or junction: {path}")
+
+    anchors: list[Path] = []
+    for base_dir in (Path.cwd(), Path(tempfile.gettempdir()), Path(__file__).resolve().parents[2]):
+        logical_base = Path(os.path.abspath(base_dir))
+        try:
+            resolved_base = base_dir.resolve()
+        except (OSError, RuntimeError):
+            resolved_base = logical_base
+        for cand in (logical_base, resolved_base):
+            if cand.parent != cand and cand not in anchors:
+                anchors.append(cand)
+
+    check_base: Path | None = None
+    for anchor in sorted(anchors, key=lambda p: len(p.parts), reverse=True):
+        if abs_path == anchor or abs_path.is_relative_to(anchor):
+            check_base = anchor
+            break
+
+    if check_base is not None:
+        rel_path = abs_path.relative_to(check_base)
+        bad = _find_symlink_component(check_base, rel_path)
+        if bad is not None:
+            raise ValueError(
+                f"exceptions ledger must not traverse a symlink or junction ({bad}): {path}"
+            )
+
+
+def load_ledger_file(path: Path) -> object:
+    _check_ledger_path_symlinks(path)
     if not path.is_file():
         raise FileNotFoundError(f"missing exceptions ledger: {path}")
     try:
@@ -390,6 +489,31 @@ def evaluate_ledger(
     current_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     violations: list[str] = []
 
+    resolved_root: Path | None = None
+    rel_posix: str | None = None
+    effective_root = (
+        repo_root
+        if repo_root is not None
+        else (Path(__file__).resolve().parents[2] if base_ref is not None else None)
+    )
+    if effective_root is not None:
+        try:
+            abs_ledger = Path(os.path.abspath(ledger_path))
+            if base_ref is not None or _match_repo_root(abs_ledger, effective_root) is not None:
+                resolved_root, rel_posix = _resolve_repo_relative_ledger(
+                    ledger_path, effective_root
+                )
+        except ValueError as exc:
+            return LedgerEvaluation(
+                now=current_now,
+                max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                exceptions=(),
+                open_exceptions=(),
+                violations=(str(exc),),
+                diff=None,
+                operator_notices=(),
+            )
+
     try:
         raw_doc = load_ledger_file(ledger_path)
     except (FileNotFoundError, ValueError) as exc:
@@ -410,62 +534,55 @@ def evaluate_ledger(
 
     diff_result: ExceptionDiffResult | None = None
     if base_ref is not None:
-        resolved_root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
-        resolved_ledger = ledger_path.resolve()
-        if not resolved_ledger.is_relative_to(resolved_root):
-            violations.append(
-                f"ledger {resolved_ledger} must reside inside --repo-root {resolved_root} for --base-ref"
-            )
+        assert resolved_root is not None and rel_posix is not None
+        try:
+            base_raw = _read_git_base_ledger(resolved_root, base_ref, rel_posix)
+        except ValueError as exc:
+            violations.append(str(exc))
         else:
-            rel_posix = resolved_ledger.relative_to(resolved_root).as_posix()
-            try:
-                base_raw = _read_git_base_ledger(resolved_root, base_ref, rel_posix)
-            except ValueError as exc:
-                violations.append(str(exc))
+            is_initial_ledger = base_raw is None
+            if base_raw is None:
+                base_items: tuple[PolicyException, ...] = ()
             else:
-                is_initial_ledger = base_raw is None
-                if base_raw is None:
-                    base_items: tuple[PolicyException, ...] = ()
-                else:
-                    _, base_items, base_errs = validate_ledger_data(
-                        base_raw,
-                        now=current_now,
-                        enforce_expiry=False,
+                _, base_items, base_errs = validate_ledger_data(
+                    base_raw,
+                    now=current_now,
+                    enforce_expiry=False,
+                )
+                if base_errs:
+                    notices.extend(
+                        f"[BASE LEDGER CORRUPT] base({base_ref}): {err}" for err in base_errs
                     )
-                    if base_errs:
-                        notices.extend(
-                            f"[BASE LEDGER CORRUPT] base({base_ref}): {err}" for err in base_errs
+                    base_items = ()
+            diff_result = diff_exceptions(base_items, items)
+            if diff_result.requires_human_approval:
+                for item in diff_result.added_open:
+                    notices.append(format_operator_notice(item, kind="NEW OPEN WAIVER"))
+                for item in diff_result.reopened:
+                    notices.append(format_operator_notice(item, kind="REOPENED WAIVER"))
+                for item, prev_exp in diff_result.extended:
+                    notices.append(
+                        format_operator_notice(
+                            item,
+                            kind="EXTENDED WAIVER",
+                            previous_expires_at=prev_exp,
                         )
-                        base_items = ()
-                diff_result = diff_exceptions(base_items, items)
-                if diff_result.requires_human_approval:
-                    for item in diff_result.added_open:
-                        notices.append(format_operator_notice(item, kind="NEW OPEN WAIVER"))
-                    for item in diff_result.reopened:
-                        notices.append(format_operator_notice(item, kind="REOPENED WAIVER"))
-                    for item, prev_exp in diff_result.extended:
-                        notices.append(
-                            format_operator_notice(
-                                item,
-                                kind="EXTENDED WAIVER",
-                                previous_expires_at=prev_exp,
-                            )
-                        )
-                    for item in diff_result.broadened:
-                        notices.append(format_operator_notice(item, kind="BROADENED WAIVER"))
-                    if not approved and not (allow_initial_ledger and is_initial_ledger):
-                        changed_ids = sorted(
-                            {
-                                *(e.id for e in diff_result.added_open),
-                                *(e.id for e in diff_result.reopened),
-                                *(e.id for e, _ in diff_result.extended),
-                                *(e.id for e in diff_result.broadened),
-                            }
-                        )
-                        violations.append(
-                            f"new or extended open waiver(s) require explicit human approval (--approved): "
-                            f"{', '.join(changed_ids)}"
-                        )
+                    )
+                for item in diff_result.broadened:
+                    notices.append(format_operator_notice(item, kind="BROADENED WAIVER"))
+                if not approved and not (allow_initial_ledger and is_initial_ledger):
+                    changed_ids = sorted(
+                        {
+                            *(e.id for e in diff_result.added_open),
+                            *(e.id for e in diff_result.reopened),
+                            *(e.id for e, _ in diff_result.extended),
+                            *(e.id for e in diff_result.broadened),
+                        }
+                    )
+                    violations.append(
+                        f"new or extended open waiver(s) require explicit human approval (--approved): "
+                        f"{', '.join(changed_ids)}"
+                    )
 
     if verify_id is not None:
         matched = next((item for item in open_items if item.id == verify_id), None)
