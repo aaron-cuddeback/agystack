@@ -1379,7 +1379,7 @@ def test_policy_exceptions_rejects_symlinked_parent_directory(
     with pytest.raises(ValueError, match="symlink or junction"):
         policy_exceptions.load_ledger_file(ledger_path)
 
-    ledger_path.parent.unlink()
+    win_compat.rmtree_force(ledger_path.parent)
     ledger_path.parent.symlink_to(alt_in_repo, target_is_directory=True)
     eval_in_repo_link = policy_exceptions.evaluate_ledger(
         ledger_path,

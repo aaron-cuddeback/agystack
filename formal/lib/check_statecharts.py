@@ -14,11 +14,12 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TypeAlias
+from typing import Protocol, TypeAlias
+
 
 def _find_repo_root() -> Path:
     here = Path(__file__).resolve()
@@ -35,23 +36,42 @@ def _find_repo_root() -> Path:
 
 REPO_ROOT = _find_repo_root()
 
-for _lib_cand in (
-    Path(__file__).resolve().parent,
-    REPO_ROOT / "formal" / "lib",
-    REPO_ROOT / "h2f" / "formal" / "lib",
-):
-    if (_lib_cand / "tla_trace.py").is_file() and str(_lib_cand) not in sys.path:
-        sys.path.insert(0, str(_lib_cand))
-        break
 
-from tla_trace import (  # noqa: E402
+class _ResolveTlaJar(Protocol):
+    def __call__(self, *, expected_sha256: str | None = None) -> Path: ...
+
+
+def _load_tla_trace() -> tuple[
+    str,
+    Callable[[Path, str], bool],
+    Callable[[Path], bool],
+    _ResolveTlaJar,
+]:
+    for lib_cand in (
+        Path(__file__).resolve().parent,
+        REPO_ROOT / "formal" / "lib",
+        REPO_ROOT / "h2f" / "formal" / "lib",
+    ):
+        if (lib_cand / "tla_trace.py").is_file() and str(lib_cand) not in sys.path:
+            sys.path.insert(0, str(lib_cand))
+            break
+
+    from tla_trace import (
+        EXPECTED_TLA_SHA256 as expected_sha256,
+        _has_symlink_component as has_symlink_component,
+        _is_link_or_junction as is_link_or_junction,
+        resolve_tla_jar,
+    )
+
+    return expected_sha256, has_symlink_component, is_link_or_junction, resolve_tla_jar
+
+
+(
     EXPECTED_TLA_SHA256,
     _has_symlink_component,
     _is_link_or_junction,
-)
-from tla_trace import (  # noqa: E402
-    resolve_tla_jar as _resolve_shared_tla_jar,
-)
+    _resolve_shared_tla_jar,
+) = _load_tla_trace()
 
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
@@ -380,11 +400,10 @@ def _replace_atomic(src: str | Path, dst: Path) -> None:
 
 
 _UMASK_LOCK = threading.Lock()
-_CACHED_UMASK: int | None = None
+_umask_cache: list[int] = []
 
 
 def _current_umask() -> int:
-    global _CACHED_UMASK
     if sys.platform.startswith("linux"):
         try:
             for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
@@ -393,11 +412,11 @@ def _current_umask() -> int:
         except (OSError, ValueError):
             pass
     with _UMASK_LOCK:
-        if _CACHED_UMASK is None:
+        if not _umask_cache:
             umask = os.umask(0o022)
             os.umask(umask)
-            _CACHED_UMASK = umask
-        return _CACHED_UMASK
+            _umask_cache.append(umask)
+        return _umask_cache[0]
 
 
 def _atomic_write_text(target: Path, text: str) -> None:
@@ -519,30 +538,65 @@ def _parse_utc_ts(raw: object) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _load_policy_exceptions():
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_exceptions_with_cli(
+    cand_root: Path,
+    pe_rel: str,
+    exc_path: Path,
+    cur_now: datetime,
+) -> tuple[bool, str | None]:
+    pe_path = cand_root / pe_rel
+    if not pe_path.is_file() or _has_symlink_component(cand_root, pe_rel):
+        return False, None
     try:
-        from tools.guardrails import policy_exceptions
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-s",
+                str(pe_path),
+                "--file",
+                str(exc_path),
+                "--now",
+                _format_utc(cur_now),
+                "--json",
+            ],
+            cwd=cand_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=STATECHART_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return True, f"policy/exceptions.json: failed running {pe_rel}: {exc}"
 
-        return policy_exceptions
-    except ImportError:
-        pass
-    here_parents = Path(__file__).resolve().parents
-    candidates = [REPO_ROOT]
-    if len(here_parents) > 3:
-        candidates.append(here_parents[3])
-    for cand_root in candidates:
-        pe_rel = "tools/guardrails/policy_exceptions.py"
-        pe_path = cand_root / pe_rel
-        if pe_path.is_file() and not _has_symlink_component(cand_root, pe_rel):
-            if str(cand_root) not in sys.path:
-                sys.path.insert(0, str(cand_root))
-            try:
-                from tools.guardrails import policy_exceptions
+    try:
+        raw_payload: JsonValue = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}: {exc}"
+        return True, f"policy/exceptions.json: {detail}"
 
-                return policy_exceptions
-            except ImportError:
-                continue
-    return None
+    if not isinstance(raw_payload, dict):
+        return True, f"policy/exceptions.json: invalid JSON output from {pe_rel}"
+    ok_val = raw_payload.get("ok")
+    if not isinstance(ok_val, bool):
+        return True, f"policy/exceptions.json: missing boolean 'ok' from {pe_rel}"
+    if ok_val and proc.returncode == 0:
+        return True, None
+
+    violations_val = raw_payload.get("violations")
+    violations: list[str] = []
+    if isinstance(violations_val, list):
+        for entry in violations_val:
+            if isinstance(entry, str) and entry.strip():
+                violations.append(entry)
+    detail = "; ".join(violations) if violations else (
+        proc.stderr.strip() or f"exit {proc.returncode}"
+    )
+    return True, f"policy/exceptions.json: {detail}"
 
 
 def _find_active_chart_waiver(
@@ -564,19 +618,17 @@ def _find_active_chart_waiver(
     allowed_scopes = {slug, f"{formal_rel}/{slug}", cfg_rel, f"{formal_rel}/*"}
     expected_check = "statechart-degenerate-bounds"
 
-    policy_mod = _load_policy_exceptions()
-    if policy_mod is not None:
-        evaluation = policy_mod.evaluate_ledger(exc_path, now=cur_now)
-        if not evaluation.ok:
-            return None, f"{exc_rel}: {'; '.join(evaluation.violations)}"
-        for item in evaluation.open_exceptions:
-            if (
-                item.scope in allowed_scopes
-                and item.check == expected_check
-                and "500" in item.reason
-            ):
-                return item.id, None
-        return None, None
+    here_parents = Path(__file__).resolve().parents
+    candidates = [REPO_ROOT]
+    if len(here_parents) > 3 and here_parents[3] not in candidates:
+        candidates.append(here_parents[3])
+    pe_rel = "tools/guardrails/policy_exceptions.py"
+    for cand_root in candidates:
+        handled, cli_err = _validate_exceptions_with_cli(cand_root, pe_rel, exc_path, cur_now)
+        if handled:
+            if cli_err is not None:
+                return None, cli_err
+            break
 
     try:
         raw_doc: JsonValue = json.loads(exc_path.read_text(encoding="utf-8"))
