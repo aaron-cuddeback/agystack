@@ -46,6 +46,8 @@ def evaluate_model_policy(payload: dict) -> dict:
     if not isinstance(args, dict):
         return {}
     subagents = args.get("Subagents")
+    if subagents is None and any(k in args for k in ("TypeName", "Model", "Role", "Prompt")):
+        subagents = [args]
     if not isinstance(subagents, list) or not subagents or not all(isinstance(entry, dict) for entry in subagents):
         return {}
 
@@ -99,6 +101,19 @@ def evaluate_model_policy(payload: dict) -> dict:
                                 f"resolves to {expected_list}, got {actual_model!r}. Pick one of "
                                 f"{expected_list} or set AGYSTACK_ALLOW_INHERIT_FALLBACK=1 on HTTP 429 / "
                                 "single-tier fallback."
+                            ),
+                        }
+                elif panel_role == "arena runners" and len(non_browser) >= 2:
+                    allowed_models = set(expected_list)
+                    if any(m not in allowed_models for m in actual_models) and not all(
+                        m == "inherit" for m in actual_models
+                    ):
+                        return {
+                            "decision": "deny",
+                            "reason": (
+                                f"Panel Model mismatch for {panel_role!r}: active agystack-models.md "
+                                f"resolves to {expected_list}, got {actual_models}. Choose models from "
+                                f"{sorted(allowed_models)} or set AGYSTACK_ALLOW_INHERIT_FALLBACK=1 on HTTP 429 / single-tier fallback."
                             ),
                         }
                 elif len(non_browser) >= 2:

@@ -283,58 +283,68 @@ def get_env_var(name: str, default: Optional[str] = None, required: bool = False
     return val if val is not None else ""
 
 
-def download_manifest(manifest_uri: str) -> str:
-    """
-    Downloads manifest JSON content from a storage URI (e.g. gs://<bucket>/swarms/<session_id>/manifest.json)
-    or local path.
-    """
-    uri = manifest_uri.strip()
+def _resolve_worker_billing_project() -> Optional[str]:
+    for env_key in (
+        "CLOUDSDK_BILLING_QUOTA_PROJECT",
+        "VERTEXAI_PROJECT",
+        "GCP_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "PROJECT_ID",
+        "CLOUDSDK_CORE_PROJECT",
+    ):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return None
+
+
+def _download_gcs_bytes(uri_str: str, *, allow_text_messenger: bool = False) -> bytes:
+    uri = uri_str.strip()
     if uri.startswith("file://"):
-        return Path(uri[7:]).read_text(encoding="utf-8")
+        return Path(uri[7:]).read_bytes()
     if os.path.isfile(uri):
-        return Path(uri).read_text(encoding="utf-8")
+        return Path(uri).read_bytes()
 
     if not uri.startswith("gs://"):
-        raise ValueError(f"Unsupported manifest URI scheme: {manifest_uri}")
+        raise ValueError(f"Unsupported GCS URI scheme: {uri_str}")
 
     path_part = uri[5:]
     if "/" not in path_part:
-        raise ValueError(f"Invalid GCS URI: {manifest_uri}")
+        raise ValueError(f"Invalid GCS URI: {uri_str}")
     bucket_name, object_name = path_part.split("/", 1)
 
-    # 1. Check local testing mock directory
     local_dir = os.environ.get("STORAGE_MESSENGER_LOCAL_DIR")
     if local_dir:
         local_file = Path(local_dir) / bucket_name / object_name
         if local_file.is_file():
-            return local_file.read_text(encoding="utf-8")
+            return local_file.read_bytes()
 
-    # 2. Try google.cloud.storage
+    user_project = _resolve_worker_billing_project()
+
     try:
         from google.cloud import storage
 
-        client = storage.Client()
+        client = storage.Client(project=user_project) if user_project else storage.Client()
         bucket = client.bucket(bucket_name)
         blob = bucket.blob(object_name)
-        return blob.download_as_text()
+        return blob.download_as_bytes()
     except Exception:
         pass
 
-    # 3. Try StorageMessenger client if available
-    if StorageMessenger is not None:
+    if allow_text_messenger and StorageMessenger is not None:
         try:
             messenger = StorageMessenger(
                 bucket_name=bucket_name,
                 session_id="manifest-loader",
                 is_worker=False,
+                project=user_project,
             )
             blob = messenger.bucket.blob(object_name)
             if blob.exists():
-                return blob.download_as_text()
+                return blob.download_as_text().encode("utf-8")
         except Exception:
             pass
 
-    # 4. Try REST with oauth token from storage_uploader
     token = None
     try:
         import storage_uploader
@@ -347,33 +357,62 @@ def download_manifest(manifest_uri: str) -> str:
         encoded_bucket = urllib.parse.quote(bucket_name, safe="")
         encoded_name = urllib.parse.quote(object_name, safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bucket}/o/{encoded_name}?alt=media"
-        req = urllib.request.Request(
-            url,
-            headers={"Authorization": f"Bearer {token}"},
-            method="GET",
-        )
+        headers = {"Authorization": f"Bearer {token}"}
+        if user_project:
+            headers["X-Goog-User-Project"] = user_project
+        req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 if 200 <= resp.status < 300:
-                    return resp.read().decode("utf-8")
+                    return resp.read()
         except Exception:
             pass
 
-    # 5. Try gcloud storage cp
     try:
-        res = subprocess.run(
-            ["gcloud", "storage", "cp", uri, "-"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        if res.returncode == 0 and res.stdout:
-            return res.stdout
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tmp_target = Path(tf.name)
+        try:
+            cp_cmd = ["gcloud", "storage", "cp", uri, str(tmp_target)]
+            if (
+                user_project
+                and (
+                    (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or "").strip()
+                    or (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+                )
+            ):
+                cp_cmd.append(f"--billing-project={user_project}")
+            res = subprocess.run(
+                cp_cmd,
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+            if res.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+                return tmp_target.read_bytes()
+        finally:
+            tmp_target.unlink(missing_ok=True)
     except Exception:
         pass
 
-    raise RuntimeError(f"Failed to download manifest from {manifest_uri}")
+    raise RuntimeError(f"Failed to download GCS object from {uri_str}")
+
+
+def download_manifest(manifest_uri: str) -> str:
+    """
+    Downloads manifest JSON content from a storage URI (e.g. gs://<bucket>/swarms/<session_id>/manifest.json)
+    or local path.
+    """
+    uri = manifest_uri.strip()
+    if uri.startswith("file://"):
+        return Path(uri[7:]).read_text(encoding="utf-8")
+    if os.path.isfile(uri):
+        return Path(uri).read_text(encoding="utf-8")
+    if not uri.startswith("gs://"):
+        raise ValueError(f"Unsupported manifest URI scheme: {manifest_uri}")
+    try:
+        return _download_gcs_bytes(uri, allow_text_messenger=True).decode("utf-8")
+    except RuntimeError as exc:
+        raise RuntimeError(f"Failed to download manifest from {manifest_uri}") from exc
 
 
 def parse_task_manifest(
@@ -535,6 +574,39 @@ def clone_and_checkout_task(
     run_command(["git", "config", "user.name", "Antigravity Cloud Worker"], cwd=repo_path, check=False)
     run_command(["git", "config", "user.email", "bot@antigravity.google"], cwd=repo_path, check=False)
     run_command(["git", "checkout", "-B", branch_name], cwd=repo_path, check=True)
+
+
+def clone_from_source_bundle(
+    source_bundle_uri: str,
+    branch_name: str,
+    repo_dir: Path,
+    base_branch: Optional[str] = None,
+    clean_origin_url: Optional[str] = None,
+) -> None:
+    """Clones from a staged git bundle in GCS without requiring GH_TOKEN."""
+    repo_path = Path(repo_dir)
+    bundle_bytes = _download_gcs_bytes(source_bundle_uri)
+    with tempfile.NamedTemporaryFile(suffix=".bundle", delete=False) as tf:
+        tf.write(bundle_bytes)
+        bundle_path = Path(tf.name)
+    try:
+        clone_cmd = ["git", "clone"]
+        if base_branch:
+            heads_res = run_command(["git", "bundle", "list-heads", str(bundle_path)], check=False)
+            target_ref = f"refs/heads/{base_branch}"
+            if heads_res.returncode == 0 and target_ref in (heads_res.stdout or ""):
+                clone_cmd.extend(["--branch", base_branch])
+        clone_cmd.extend([str(bundle_path), str(repo_path)])
+        run_command(clone_cmd, check=True)
+        if clean_origin_url and clean_origin_url != "gcs-source-bundle":
+            run_command(["git", "remote", "set-url", "origin", clean_origin_url], cwd=repo_path, check=False)
+        else:
+            run_command(["git", "remote", "remove", "origin"], cwd=repo_path, check=False)
+        run_command(["git", "config", "user.name", "Antigravity Cloud Worker"], cwd=repo_path, check=False)
+        run_command(["git", "config", "user.email", "bot@antigravity.google"], cwd=repo_path, check=False)
+        run_command(["git", "checkout", "-B", branch_name], cwd=repo_path, check=True)
+    finally:
+        bundle_path.unlink(missing_ok=True)
 
 
 def run_command(
@@ -1073,9 +1145,10 @@ def main() -> None:
 
     manifest_uri = os.environ.get("MANIFEST_URI", "").strip()
     manifest_raw = os.environ.get("TASK_MANIFEST", "")
-    repo_url = get_env_var("REPO_URL", required=True)
+    source_bundle_uri = os.environ.get("SOURCE_BUNDLE_URI", "").strip()
+    repo_url = get_env_var("REPO_URL", default="", required=not bool(source_bundle_uri))
     gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-    if not gh_token:
+    if not gh_token and not source_bundle_uri:
         print("Warning: Missing GH_TOKEN. Proceeding with unauthenticated git operations.", file=sys.stderr)
 
     project = os.environ.get("VERTEXAI_PROJECT") or os.environ.get("GCP_PROJECT") or os.environ.get("PROJECT_ID")
@@ -1129,18 +1202,29 @@ def main() -> None:
 
     emit_milestone(task_index, "CLONING_REPO")
     try:
-        clone_and_checkout_task(
-            repo_url=repo_url,
-            gh_token=gh_token,
-            branch_name=branch_name,
-            repo_dir=repo_dir,
-            base_branch=base_branch,
-        )
-    except subprocess.CalledProcessError as exc:
+        if source_bundle_uri:
+            clone_from_source_bundle(
+                source_bundle_uri=source_bundle_uri,
+                branch_name=branch_name,
+                repo_dir=repo_dir,
+                base_branch=base_branch,
+                clean_origin_url=clean_repo_url(repo_url) if repo_url else None,
+            )
+        else:
+            clone_and_checkout_task(
+                repo_url=repo_url,
+                gh_token=gh_token,
+                branch_name=branch_name,
+                repo_dir=repo_dir,
+                base_branch=base_branch,
+            )
+    except (subprocess.CalledProcessError, RuntimeError, OSError) as exc:
         emit_milestone(task_index, "COMPLETE", "BLOCKED")
-        err_msg = exc.stderr.replace(gh_token, "REDACTED") if gh_token in exc.stderr else exc.stderr
+        raw_err = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        err_msg = scrub_credentials(raw_err.replace(gh_token, "REDACTED") if gh_token and gh_token in raw_err else raw_err)
+        rc_info = f"with code {exc.returncode}: " if isinstance(exc, subprocess.CalledProcessError) else ": "
         print(
-            f"[STATUS: BLOCKED]\nEvidence: git clone failed with code {exc.returncode}: {err_msg.strip()}\nSummary: Failed to clone repository.",
+            f"[STATUS: BLOCKED]\nEvidence: git clone failed {rc_info}{err_msg.strip()}\nSummary: Failed to clone repository.",
             flush=True,
         )
         sys.exit(1)

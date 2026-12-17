@@ -63,19 +63,217 @@ DEEPSEEK_CANONICAL_ALIASES = {
 }
 
 
-def find_runtime_config() -> Optional[Dict[str, Any]]:
+DEFAULT_MAX_CLOUD_TASKS = 16
+HARD_MAX_CLOUD_TASKS = 32
+POLICY_ABS_MAX_CLOUD_TASKS = 64
+CLOUD_POLICY_FILENAME = ".agystack-cloud-policy.json"
+_CREDENTIAL_KEY_NAMES = frozenset({
+    "gh_token",
+    "github_token",
+    "gemini_api_key",
+    "cloudsdk_auth_access_token",
+    "access_token",
+    "api_key",
+    "oauth_token",
+    "gcs_oauth_token",
+    "google_oauth_access_token",
+})
+_PLAINTEXT_SECRET_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[0-9A-Za-z_]{20,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]+|Bearer\s+[A-Za-z0-9_.\-=+/]+)"
+)
+_SECRET_MANAGER_REF_RE = re.compile(
+    r"^(?:projects/[A-Za-z0-9_-]+/secrets/[A-Za-z0-9_-]+(?:/versions/[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]+(?::(?:latest|[0-9]+))?)$"
+)
+_BILLING_PROJECT_OMITTED_TOP_GROUPS = frozenset({
+    "projects",
+    "services",
+    "organizations",
+    "billing",
+    "version",
+    "help",
+    "info",
+    "init",
+    "components",
+    "config",
+    "auth",
+})
+_GCLOUD_VALUE_FLAGS = frozenset({
+    "--project",
+    "--region",
+    "--zone",
+    "--format",
+    "--filter",
+    "--billing-project",
+    "--limit",
+    "--location",
+    "--order",
+})
+
+
+def _is_truthy(val: Optional[str]) -> bool:
+    return bool(val and val.strip().lower() in ("1", "true", "yes", "on"))
+
+
+def _is_remote_env_auth_active(environ: Optional[Dict[str, str]] = None) -> bool:
+    env = os.environ if environ is None else environ
+    return bool(
+        (env.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or "").strip()
+        or (env.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+    )
+
+
+def _resolve_billing_project(
+    project: Optional[str] = None,
+    runtime_cfg: Optional[Dict[str, Any]] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    if project and str(project).strip():
+        return str(project).strip()
+    env = os.environ if environ is None else environ
+    for env_key in (
+        "CLOUDSDK_BILLING_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "GCP_PROJECT",
+        "VERTEXAI_PROJECT",
+        "CLOUDSDK_CORE_PROJECT",
+    ):
+        val = (env.get(env_key) or "").strip()
+        if val:
+            return val
+    if isinstance(runtime_cfg, dict):
+        cfg_proj = str(runtime_cfg.get("project_id") or "").strip()
+        if cfg_proj:
+            return cfg_proj
+    return None
+
+
+def with_billing_project(
+    cmd: Sequence[str],
+    project: Optional[str] = None,
+    environ: Optional[Dict[str, str]] = None,
+    runtime_cfg: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    cmd_list = list(cmd)
+    if not cmd_list or Path(str(cmd_list[0])).name != "gcloud":
+        return cmd_list
+    env = os.environ if environ is None else environ
+    if not _is_remote_env_auth_active(env):
+        return cmd_list
+    if any(str(a) == "--billing-project" or str(a).startswith("--billing-project=") for a in cmd_list):
+        return cmd_list
+
+    subpath: List[str] = []
+    skip_next = False
+    for token in cmd_list[1:]:
+        s = str(token)
+        if skip_next:
+            skip_next = False
+            continue
+        if s.startswith("--"):
+            if "=" not in s and s in _GCLOUD_VALUE_FLAGS:
+                skip_next = True
+            continue
+        if s.startswith("-"):
+            continue
+        if "://" in s or "/" in s:
+            break
+        subpath.append(s)
+        if len(subpath) >= 4:
+            break
+    if not subpath or subpath[0] in _BILLING_PROJECT_OMITTED_TOP_GROUPS:
+        return cmd_list
+    if subpath[:2] in (["alpha", "express"], ["beta", "express"]):
+        return cmd_list
+    if subpath[:4] == ["resource-manager", "tags", "bindings", "list"]:
+        return cmd_list
+
+    cmd_project = None
+    for idx, arg in enumerate(cmd_list):
+        s_arg = str(arg)
+        if s_arg.startswith("--project="):
+            cmd_project = s_arg.split("=", 1)[1].strip()
+            break
+        if s_arg == "--project" and idx + 1 < len(cmd_list):
+            cmd_project = str(cmd_list[idx + 1]).strip()
+            break
+    resolved = _resolve_billing_project(project=cmd_project or project, runtime_cfg=runtime_cfg, environ=env)
+    if resolved:
+        cmd_list.append(f"--billing-project={resolved}")
+    return cmd_list
+
+
+def get_gcp_access_token() -> str:
+    token_file = (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+    if token_file:
+        try:
+            tf_path = Path(token_file)
+            if tf_path.is_file():
+                tok = tf_path.read_text(encoding="utf-8").strip()
+                if tok:
+                    return tok
+        except Exception:
+            pass
+    env_tok = (os.environ.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    try:
+        token_cmd = subprocess.run(
+            ["gcloud", "auth", "print-access-token"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if token_cmd.returncode == 0 and token_cmd.stdout.strip():
+            return token_cmd.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _validate_runtime_config_data(data: Any) -> List[str]:
+    try:
+        setup_rt = _import_setup_runtime()
+        if hasattr(setup_rt, "validate_runtime_config"):
+            return setup_rt.validate_runtime_config(data)
+    except Exception:
+        pass
+    if not isinstance(data, dict):
+        return ["agystack-runtime.json root must be a JSON object"]
+    errors: List[str] = []
+    for k, v in data.items():
+        if str(k).strip().lower() in _CREDENTIAL_KEY_NAMES:
+            errors.append(f"Plaintext credential field {k!r} is forbidden in agystack-runtime.json")
+        elif isinstance(v, str) and _PLAINTEXT_SECRET_TOKEN_RE.search(v):
+            errors.append(f"Plaintext token value detected in agystack-runtime.json field {k!r}")
+    return errors
+
+
+def find_runtime_config(*, raise_on_invalid: bool = False) -> Optional[Dict[str, Any]]:
     paths_to_check = [
         Path("agystack-runtime.json"),
         Path(".agents/plugins/agystack/agystack-runtime.json"),
         Path(os.path.expanduser("~/.gemini/config/plugins/agystack/agystack-runtime.json")),
+        Path(os.path.expanduser("~/.gemini/skills/agystack/agystack-runtime.json")),
+        Path(os.path.expanduser("~/.gemini/skills/agystack-runtime.json")),
     ]
     for path in paths_to_check:
         if path.is_file():
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
             except Exception as exc:
+                if raise_on_invalid:
+                    raise ValueError(f"Invalid JSON in runtime config at {path}: {exc}") from exc
                 print(f"Warning: Failed to parse runtime config at {path}: {exc}", file=sys.stderr)
+                continue
+            errors = _validate_runtime_config_data(data)
+            if errors:
+                if raise_on_invalid:
+                    raise ValueError(f"Invalid runtime config at {path}: {'; '.join(errors)}")
+                print(f"Warning: Invalid runtime config at {path}: {'; '.join(errors)}", file=sys.stderr)
+                return None
+            return data
     return None
 
 
@@ -93,21 +291,7 @@ def get_git_remote_url() -> str:
 
 
 def get_gh_token() -> str:
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-    if token.strip():
-        return token.strip()
-    try:
-        res = subprocess.run(
-            ["gh", "auth", "token"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        token = res.stdout.strip()
-        if token:
-            return token
-    except Exception:
-        pass
+    # VM GH_TOKEN forwarding and `gh auth token` harvesting are strictly prohibited.
     return ""
 
 
@@ -175,6 +359,7 @@ def stage_manifest(
     bucket_name: str,
     session_id: str,
     dry_run: bool = False,
+    project: Optional[str] = None,
 ) -> Optional[str]:
     """
     Uploads serialized manifest JSON to gs://<bucket_name>/swarms/<session_id>/manifest.json.
@@ -206,12 +391,16 @@ def stage_manifest(
         local_path.write_text(manifest_json, encoding="utf-8")
         return manifest_uri
 
+    user_project = _resolve_billing_project(project=project)
+
     # 2. Try storage_uploader.upload_artifact or upload_to_gcs
     try:
         import storage_uploader
 
         if hasattr(storage_uploader, "upload_artifact"):
-            if storage_uploader.upload_artifact(clean_bucket, object_name, manifest_json, "application/json"):
+            if storage_uploader.upload_artifact(
+                clean_bucket, object_name, manifest_json, "application/json", project=user_project
+            ):
                 return manifest_uri
     except Exception:
         pass
@@ -220,7 +409,7 @@ def stage_manifest(
     try:
         from google.cloud import storage
 
-        client = storage.Client()
+        client = storage.Client(project=user_project) if user_project else storage.Client()
         bucket = client.bucket(clean_bucket)
         blob = bucket.blob(object_name)
         blob.upload_from_string(manifest_json, content_type="application/json")
@@ -237,7 +426,7 @@ def stage_manifest(
             tf.write(manifest_json)
             temp_path = Path(tf.name)
         try:
-            if storage_uploader.upload_to_gcs(clean_bucket, object_name, temp_path):
+            if storage_uploader.upload_to_gcs(clean_bucket, object_name, temp_path, project=user_project):
                 return manifest_uri
         finally:
             temp_path.unlink(missing_ok=True)
@@ -252,8 +441,12 @@ def stage_manifest(
             tf.write(manifest_json)
             temp_path = Path(tf.name)
         try:
-            res = subprocess.run(
+            cp_cmd = with_billing_project(
                 ["gcloud", "storage", "cp", str(temp_path), manifest_uri],
+                project=user_project,
+            )
+            res = subprocess.run(
+                cp_cmd,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -267,6 +460,93 @@ def stage_manifest(
         pass
 
     return None
+
+
+def stage_source_bundle(
+    repo_dir: Path,
+    bucket_name: str,
+    session_id: str,
+    *,
+    base_branch: Optional[str] = None,
+    dry_run: bool = False,
+    project: Optional[str] = None,
+) -> str:
+    """Create a clean git bundle (committed history only, no .git/config or untracked secrets) and stage to GCS."""
+    if not bucket_name or not bucket_name.strip():
+        raise RuntimeError("GCS bucket is required for --source-bundle-gcs staging.")
+
+    clean_bucket = bucket_name.strip()
+    object_name = f"swarms/{session_id}/source.bundle"
+    bundle_uri = f"gs://{clean_bucket}/{object_name}"
+    if dry_run:
+        return bundle_uri
+
+    import tempfile
+
+    refs = ["HEAD"]
+    if base_branch:
+        ref_check = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"refs/heads/{base_branch}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ref_check.returncode == 0:
+            refs.append(f"refs/heads/{base_branch}")
+
+    with tempfile.NamedTemporaryFile(suffix=".bundle", delete=False) as tf:
+        bundle_path = Path(tf.name)
+    try:
+        bundle_res = subprocess.run(
+            ["git", "-C", str(repo_dir), "bundle", "create", str(bundle_path), *refs],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if bundle_res.returncode != 0 or not bundle_path.is_file() or bundle_path.stat().st_size == 0:
+            err = (bundle_res.stderr or bundle_res.stdout or "").strip()
+            raise RuntimeError(f"Failed to create clean git bundle from {repo_dir}: {err}")
+
+        local_dir = os.environ.get("STORAGE_MESSENGER_LOCAL_DIR")
+        if local_dir:
+            import shutil
+
+            dest = Path(local_dir) / clean_bucket / object_name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bundle_path, dest)
+            return bundle_uri
+
+        user_project = _resolve_billing_project(project=project)
+        try:
+            import storage_uploader
+
+            if storage_uploader.upload_to_gcs(clean_bucket, object_name, bundle_path, project=user_project):
+                return bundle_uri
+        except Exception:
+            pass
+
+        try:
+            from google.cloud import storage
+
+            client = storage.Client(project=user_project) if user_project else storage.Client()
+            bucket = client.bucket(clean_bucket)
+            blob = bucket.blob(object_name)
+            blob.upload_from_filename(str(bundle_path))
+            return bundle_uri
+        except Exception:
+            pass
+
+        cp_cmd = with_billing_project(
+            ["gcloud", "storage", "cp", str(bundle_path), bundle_uri],
+            project=user_project,
+        )
+        res = subprocess.run(cp_cmd, capture_output=True, text=True, check=False, timeout=30)
+        if res.returncode == 0:
+            return bundle_uri
+
+        raise RuntimeError(f"Failed to upload source bundle to {bundle_uri}")
+    finally:
+        bundle_path.unlink(missing_ok=True)
 
 
 def extract_secret_keys(*secret_sources: Any) -> Set[str]:
@@ -342,7 +622,10 @@ def build_gcloud_command(
         clean_env_vars.pop("GEMINI_API_KEY", None)
         clean_env_vars.pop("gemini_api_key", None)
 
-    # Strictly pop any secret key specified in secrets_mapping or set_secrets
+    # Never forward GitHub tokens or Secret Manager keys in Cloud Run env vars.
+    for forbidden_gh_key in ("GH_TOKEN", "gh_token", "GITHUB_TOKEN", "github_token"):
+        clean_env_vars.pop(forbidden_gh_key, None)
+
     secret_keys = extract_secret_keys(secrets_mapping, set_secrets)
     for sec_key in secret_keys:
         clean_env_vars.pop(sec_key, None)
@@ -355,7 +638,7 @@ def build_gcloud_command(
     if env_pairs:
         cmd.append(f"--update-env-vars=^##^{ '##'.join(env_pairs) }")
 
-    return cmd
+    return with_billing_project(cmd, project=project)
 
 
 def parse_worker_logs(log_output: str) -> List[Dict[str, Any]]:
@@ -514,18 +797,22 @@ def recover_session_id_from_execution(
     project: Optional[str] = None,
 ) -> Optional[str]:
     try:
-        cmd = [
-            "gcloud",
-            "run",
-            "jobs",
-            "executions",
-            "describe",
-            execution_name,
-            f"--region={region}",
-            "--format=json",
-        ]
+        cmd = with_billing_project(
+            [
+                "gcloud",
+                "run",
+                "jobs",
+                "executions",
+                "describe",
+                execution_name,
+                f"--region={region}",
+                "--format=json",
+            ],
+            project=project,
+        )
         if project:
             cmd.append(f"--project={project}")
+            cmd = with_billing_project(cmd, project=project)
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0 or not res.stdout:
             return None
@@ -647,6 +934,7 @@ def monitor_execution(
             ]
             if project:
                 describe_cmd.append(f"--project={project}")
+            describe_cmd = with_billing_project(describe_cmd, project=project)
 
             res = subprocess.run(
                 describe_cmd,
@@ -676,6 +964,7 @@ def monitor_execution(
             ]
             if project:
                 log_cmd.extend(["--project", project])
+            log_cmd = with_billing_project(log_cmd, project=project)
 
             try:
                 log_res = subprocess.run(
@@ -752,6 +1041,7 @@ def monitor_execution(
                 ]
                 if project:
                     log_cmd.extend(["--project", project])
+                log_cmd = with_billing_project(log_cmd, project=project)
                 try:
                     log_res = subprocess.run(
                         log_cmd,
@@ -1153,6 +1443,8 @@ def run_preflight(
     tasks: Sequence[Any] = (),
     explicit_vertex_location: Optional[bool] = None,
     secret_backed_api_key: bool = False,
+    secret_backed_gh_token: bool = False,
+    source_bundle_gcs: bool = False,
 ) -> None:
     print("[PRE-FLIGHT] Verifying cloud swarm credentials, quota tiers, repository access, and GCS bucket...", flush=True)
 
@@ -1198,48 +1490,53 @@ def run_preflight(
         vertex_location = _default_location_for_model(model, region)
 
     # 1. Git Authentication & Repository Accessibility Check
-    if not repo_url:
-        raise RuntimeError("Git repo URL could not be determined.")
-
-    if not gh_token:
-        raise RuntimeError(
-            "GH_TOKEN could not be resolved from environment or `gh auth token`.\n"
-            "Cloud swarm workers require a valid GitHub token to clone private repositories."
-        )
-
-    clean_url = clean_repo_url(repo_url)
-    cred_helper = f"!f() {{ echo password={gh_token}; }}; f"
-    probe_target = ["git", "-c", f"credential.helper={cred_helper}", "ls-remote"]
-    if base_branch:
-        probe_target.extend(["--heads", clean_url, base_branch])
+    if source_bundle_gcs:
+        print("  [PASS] Zero-token GCS source bundle staging enabled; skipping remote GH_TOKEN git ls-remote probe.")
+    elif secret_backed_gh_token and not gh_token:
+        print("  GH_TOKEN configured via Secret Manager; skipping local git ls-remote token probe.")
     else:
-        probe_target.extend([clean_url, "HEAD"])
-    try:
-        ls_res = subprocess.run(
-            probe_target,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=15,
-        )
-        if base_branch and not ls_res.stdout.strip():
+        if not repo_url:
+            raise RuntimeError("Git repo URL could not be determined.")
+
+        if not gh_token:
             raise RuntimeError(
-                f"Base branch '{base_branch}' not found on remote origin '{clean_repo_url(repo_url)}'.\n"
-                f"Please verify the branch name and push it to remote before dispatching cloud swarm workers."
+                "GH_TOKEN is required for remote git ls-remote preflight when not using Secret Manager GH_TOKEN or --source-bundle-gcs.\n"
+                "VM `gh auth token` forwarding is prohibited; configure --set-secrets GH_TOKEN=agystack-gh-token:latest or --source-bundle-gcs."
             )
-        target_desc = f"base branch '{base_branch}'" if base_branch else "HEAD"
-        print(f"  [PASS] Git remote authentication & repository accessibility verified ({repo_url}, {target_desc}).")
-    except subprocess.CalledProcessError as exc:
-        err_msg = exc.stderr.replace(gh_token, "REDACTED") if gh_token in exc.stderr else exc.stderr
-        raise RuntimeError(
-            f"Git repository accessibility check failed for '{repo_url}'.\n"
-            f"git ls-remote exited with code {exc.returncode}: {err_msg.strip()}\n"
-            "Please verify GH_TOKEN permissions and repository URL."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Timed out connecting to git repository '{repo_url}'.") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Git remote accessibility error: {exc}") from exc
+
+        clean_url = clean_repo_url(repo_url)
+        cred_helper = f"!f() {{ echo password={gh_token}; }}; f"
+        probe_target = ["git", "-c", f"credential.helper={cred_helper}", "ls-remote"]
+        if base_branch:
+            probe_target.extend(["--heads", clean_url, base_branch])
+        else:
+            probe_target.extend([clean_url, "HEAD"])
+        try:
+            ls_res = subprocess.run(
+                probe_target,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            if base_branch and not ls_res.stdout.strip():
+                raise RuntimeError(
+                    f"Base branch '{base_branch}' not found on remote origin '{clean_repo_url(repo_url)}'.\n"
+                    f"Please verify the branch name and push it to remote before dispatching cloud swarm workers."
+                )
+            target_desc = f"base branch '{base_branch}'" if base_branch else "HEAD"
+            print(f"  [PASS] Git remote authentication & repository accessibility verified ({repo_url}, {target_desc}).")
+        except subprocess.CalledProcessError as exc:
+            err_msg = exc.stderr.replace(gh_token, "REDACTED") if gh_token in exc.stderr else exc.stderr
+            raise RuntimeError(
+                f"Git repository accessibility check failed for '{repo_url}'.\n"
+                f"git ls-remote exited with code {exc.returncode}: {err_msg.strip()}\n"
+                "Please verify GH_TOKEN permissions and repository URL."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"Timed out connecting to git repository '{repo_url}'.") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Git remote accessibility error: {exc}") from exc
 
     if no_vertex:
         try:
@@ -1257,20 +1554,12 @@ def run_preflight(
         use_vertex = True
 
     if use_vertex:
-        token_cmd = subprocess.run(
-            ["gcloud", "auth", "print-access-token"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        if token_cmd.returncode != 0 or not token_cmd.stdout.strip():
+        access_token = get_gcp_access_token()
+        if not access_token:
             raise RuntimeError(
-                "Failed to obtain gcloud access token for Vertex AI mode.\n"
-                f"gcloud error: {token_cmd.stderr.strip()}\n"
-                "Run `gcloud auth login` or `gcloud auth application-default login`."
+                "Failed to obtain Google Cloud access token for Vertex AI mode.\n"
+                "Reconnect Google Cloud in Settings > Environment with your Antigravity account."
             )
-        access_token = token_cmd.stdout.strip()
 
         if not project:
             raise RuntimeError(
@@ -1598,6 +1887,268 @@ def print_candidate_patches_table(
         print("Notice: No passing candidate patches produced.")
 
 
+def _find_repo_root(start_dir: Optional[Path] = None) -> Path:
+    base = Path(start_dir or Path.cwd()).resolve()
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(base), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return Path(res.stdout.strip()).resolve()
+    except Exception:
+        pass
+    return base
+
+
+def _normalize_repo_id(repo_url: str) -> str:
+    cleaned = clean_repo_url(repo_url or "").strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("git@") and ":" in cleaned:
+        host_part, path_part = cleaned.split(":", 1)
+        host = host_part.split("@", 1)[-1]
+        return f"{host}/{path_part.strip('/').removesuffix('.git')}"
+    if "://" in cleaned:
+        parsed = urllib.parse.urlsplit(cleaned)
+        return f"{parsed.netloc}{parsed.path}".strip("/").removesuffix(".git")
+    if "/" in cleaned and not cleaned.startswith("/"):
+        stripped = cleaned.strip("/").removesuffix(".git")
+        if "." in stripped.split("/", 1)[0]:
+            return stripped
+        return f"github.com/{stripped}"
+    return cleaned.removesuffix(".git")
+
+
+def load_cloud_policy(
+    repo_dir: Optional[Path] = None,
+    policy_path: Optional[Union[str, Path]] = None,
+) -> Tuple[Optional[Path], Optional[Dict[str, Any]], List[str]]:
+    candidates: List[Path] = []
+    if policy_path is not None:
+        candidates.append(Path(policy_path).expanduser())
+    else:
+        base_dir = Path(repo_dir).resolve() if repo_dir is not None else Path.cwd().resolve()
+        candidates.append(base_dir / CLOUD_POLICY_FILENAME)
+        root_dir = _find_repo_root(base_dir)
+        if root_dir != base_dir:
+            candidates.append(root_dir / CLOUD_POLICY_FILENAME)
+
+    found: Optional[Path] = None
+    for cand in candidates:
+        if cand.is_file():
+            found = cand
+            break
+
+    if found is None:
+        return None, None, []
+
+    try:
+        raw = json.loads(found.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return found, None, [f"Invalid JSON in {found}: {exc}"]
+
+    if not isinstance(raw, dict):
+        return found, None, [f"Cloud policy at {found} must be a JSON object"]
+
+    errors: List[str] = []
+    allowed_flag = raw.get("cloud_swarm_allowed")
+    if type(allowed_flag) is not bool:
+        errors.append(f"Cloud policy {found} must define boolean 'cloud_swarm_allowed'")
+    elif allowed_flag is not True:
+        errors.append(f"Cloud swarm dispatch is denied by {found} ('cloud_swarm_allowed' is false)")
+
+    if "max_tasks" in raw and raw["max_tasks"] is not None:
+        pmax = raw["max_tasks"]
+        if type(pmax) is not int or pmax < 1:
+            errors.append(f"Cloud policy {found} 'max_tasks' must be a positive integer")
+        elif pmax > POLICY_ABS_MAX_CLOUD_TASKS:
+            errors.append(
+                f"Cloud policy {found} 'max_tasks' ({pmax}) exceeds absolute ceiling {POLICY_ABS_MAX_CLOUD_TASKS}"
+            )
+
+    if "allowed_models" in raw and raw["allowed_models"] is not None:
+        am = raw["allowed_models"]
+        if not isinstance(am, list) or not all(isinstance(x, str) and x.strip() for x in am):
+            errors.append(f"Cloud policy {found} 'allowed_models' must be a list of non-empty model strings")
+
+    if "allowed_repos" in raw and raw["allowed_repos"] is not None:
+        ar = raw["allowed_repos"]
+        if not isinstance(ar, list) or not all(isinstance(x, str) and x.strip() for x in ar):
+            errors.append(f"Cloud policy {found} 'allowed_repos' must be a list of non-empty repo strings")
+
+    return found, raw, errors
+
+
+def validate_cloud_admission(
+    *,
+    repo_dir: Optional[Path] = None,
+    policy_path: Optional[Union[str, Path]] = None,
+    task_count: int = 1,
+    model: Optional[str] = None,
+    tasks: Sequence[Any] = (),
+    repo_url: Optional[str] = None,
+    active_secret_keys: Optional[Set[str]] = None,
+    secrets_mapping: Optional[Dict[str, str]] = None,
+    source_bundle_gcs: bool = False,
+    gcs_bucket: Optional[str] = None,
+    confirm_cloud_cost: bool = False,
+    max_tasks_cap_arg: Optional[int] = None,
+    live_dispatch: bool = False,
+    require_policy: bool = False,
+    environ: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    env = os.environ if environ is None else environ
+    secret_keys = set(active_secret_keys or set())
+    violations: List[str] = []
+    warnings: List[str] = []
+
+    found_policy, policy_data, policy_errors = load_cloud_policy(repo_dir=repo_dir, policy_path=policy_path)
+    policy_present = found_policy is not None
+    violations.extend(policy_errors)
+
+    if not policy_present and (live_dispatch or require_policy or policy_path is not None):
+        violations.append(
+            f"Missing repo cloud policy {CLOUD_POLICY_FILENAME} with {{\"cloud_swarm_allowed\": true}}."
+        )
+    elif not policy_present:
+        warnings.append(
+            f"{CLOUD_POLICY_FILENAME} not found; live dispatch will fail closed without {{\"cloud_swarm_allowed\": true}}."
+        )
+
+    policy_max_tasks: Optional[int] = None
+    if isinstance(policy_data, dict) and type(policy_data.get("max_tasks")) is int and policy_data["max_tasks"] >= 1:
+        policy_max_tasks = min(POLICY_ABS_MAX_CLOUD_TASKS, policy_data["max_tasks"])
+
+    env_cap_raw = (env.get("AGYSTACK_MAX_CLOUD_TASKS") or "").strip()
+    explicit_cap_supplied = max_tasks_cap_arg is not None or bool(env_cap_raw)
+    raw_cap = DEFAULT_MAX_CLOUD_TASKS
+    if max_tasks_cap_arg is not None:
+        raw_cap = max_tasks_cap_arg
+    elif env_cap_raw:
+        try:
+            raw_cap = int(env_cap_raw)
+        except ValueError:
+            violations.append(f"AGYSTACK_MAX_CLOUD_TASKS must be an integer, got {env_cap_raw!r}")
+            raw_cap = DEFAULT_MAX_CLOUD_TASKS
+
+    ceiling = policy_max_tasks if policy_max_tasks is not None else HARD_MAX_CLOUD_TASKS
+    if raw_cap < 1:
+        violations.append(f"Task cap must be a positive integer, got {raw_cap}")
+    elif explicit_cap_supplied and raw_cap > ceiling:
+        violations.append(
+            f"Requested max tasks cap ({raw_cap}) exceeds ceiling {ceiling} "
+            "(default hard max 32, or up to 64 when raised in .agystack-cloud-policy.json)."
+        )
+    effective_cap = min(raw_cap, ceiling) if raw_cap >= 1 else ceiling
+
+    if task_count < 1:
+        violations.append(f"Task count must be >= 1, got {task_count}")
+    elif task_count > effective_cap:
+        msg = (
+            f"Task count {task_count} exceeds hard cap {effective_cap} "
+            f"(ceiling {ceiling}; adjust --max-tasks-cap or .agystack-cloud-policy.json)."
+        )
+        if live_dispatch or policy_present or explicit_cap_supplied:
+            violations.append(msg)
+        else:
+            warnings.append(msg)
+
+    if isinstance(policy_data, dict):
+        allowed_models = policy_data.get("allowed_models")
+        if isinstance(allowed_models, list):
+            allowed_norm = set()
+            for am in allowed_models:
+                am_s = str(am).strip()
+                allowed_norm.add(am_s.lower())
+                try:
+                    allowed_norm.add(resolve_swarm_model(cli_model=am_s).lower())
+                except Exception:
+                    pass
+
+            models_to_check: List[str] = []
+            if model and (not tasks or not _all_tasks_specify_concrete_model(tasks)):
+                models_to_check.append(model)
+            for t in tasks:
+                if isinstance(t, dict) and isinstance(t.get("model"), str) and t["model"].strip():
+                    tm = t["model"].strip()
+                    models_to_check.append(tm)
+                    try:
+                        models_to_check.append(resolve_swarm_model(cli_model=tm, parent_model=model))
+                    except Exception:
+                        pass
+            for used_m in models_to_check:
+                if used_m.lower() not in allowed_norm:
+                    violations.append(
+                        f"Model {used_m!r} is not permitted by {found_policy} allowed_models={allowed_models}"
+                    )
+
+        allowed_repos = policy_data.get("allowed_repos")
+        if isinstance(allowed_repos, list) and repo_url and repo_url != "gcs-source-bundle":
+            norm_used_repo = _normalize_repo_id(repo_url)
+            norm_allowed = {_normalize_repo_id(str(r)) for r in allowed_repos}
+            if norm_used_repo and norm_used_repo not in norm_allowed:
+                violations.append(
+                    f"Repository {repo_url!r} is not permitted by {found_policy} allowed_repos={allowed_repos}"
+                )
+
+    cost_confirmed = bool(confirm_cloud_cost or _is_truthy(env.get("AGYSTACK_CONFIRM_CLOUD_COST")))
+    if live_dispatch and not cost_confirmed:
+        violations.append(
+            "Cloud Run dispatch requires explicit --confirm-cloud-cost or AGYSTACK_CONFIRM_CLOUD_COST=1."
+        )
+
+    for s_key, s_ref in (secrets_mapping or {}).items():
+        if not isinstance(s_ref, str) or _PLAINTEXT_SECRET_TOKEN_RE.search(s_ref) or not _SECRET_MANAGER_REF_RE.fullmatch(s_ref.strip()):
+            violations.append(
+                f"Secret mapping for {s_key!r} must be a GCP Secret Manager reference (e.g. agystack-gh-token:latest), not a plaintext token."
+            )
+
+    has_secret_gh = any(str(k).strip().upper() == "GH_TOKEN" for k in secret_keys)
+    if source_bundle_gcs:
+        source_auth_mode = "gcs_source_bundle"
+        if not (gcs_bucket and str(gcs_bucket).strip()):
+            violations.append("--source-bundle-gcs requires --gcs-bucket (or runtime gcs_bucket).")
+    elif has_secret_gh:
+        source_auth_mode = "secret_manager_gh_token"
+    else:
+        source_auth_mode = "none"
+        msg = (
+            "VM GH_TOKEN forwarding is prohibited. Configure Secret Manager GH_TOKEN "
+            "(--set-secrets GH_TOKEN=agystack-gh-token:latest or runtime secrets) or use --source-bundle-gcs."
+        )
+        if live_dispatch:
+            violations.append(msg)
+        else:
+            warnings.append(msg)
+
+    live_ready = (
+        not violations
+        and policy_present
+        and bool(policy_data and policy_data.get("cloud_swarm_allowed") is True)
+        and cost_confirmed
+        and source_auth_mode != "none"
+        and 1 <= task_count <= effective_cap
+    )
+
+    return {
+        "allowed": not violations,
+        "live_ready": live_ready,
+        "cost_confirmed": cost_confirmed,
+        "policy_present": policy_present,
+        "policy_path": str(found_policy) if found_policy else None,
+        "policy_allowed": bool(policy_data.get("cloud_swarm_allowed")) if isinstance(policy_data, dict) else None,
+        "effective_max_tasks": effective_cap,
+        "ceiling_max_tasks": ceiling,
+        "task_count": task_count,
+        "source_auth_mode": source_auth_mode,
+        "violations": violations,
+        "warnings": warnings,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Dispatch parallel Cloud Run swarm workers.")
     parser.add_argument("--manifest", type=str, help="Path to manifest JSON or JSON string.")
@@ -1628,6 +2179,11 @@ def main() -> None:
     parser.add_argument("--preflight", action="store_true", help="Run pre-flight quota, auth, and git connectivity checks.")
     parser.add_argument("--no-preflight", action="store_true", help="Skip pre-flight checks.")
     parser.add_argument("--dry-run", action="store_true", help="Print payload and command without executing.")
+    parser.add_argument("--confirm-cloud-cost", action="store_true", help="Explicitly confirm Cloud Run compute charges before live dispatch (or set AGYSTACK_CONFIRM_CLOUD_COST=1).")
+    parser.add_argument("--max-tasks-cap", type=int, default=None, help="Hard task cap override (default 16, ceiling 32 unless raised in .agystack-cloud-policy.json up to 64).")
+    parser.add_argument("--source-bundle-gcs", action="store_true", help="Stage a clean git bundle to GCS so workers clone without GH_TOKEN.")
+    parser.add_argument("--cloud-policy", type=str, default=None, help="Explicit path to .agystack-cloud-policy.json.")
+    parser.add_argument("--show-policy", action="store_true", help="Inspect and print repo cloud policy and admission checks without launching compute.")
     parser.add_argument("--wait", dest="wait", action="store_true", help="Wait for job completion, stream milestones, and harvest reports (default).")
     parser.add_argument("--no-wait", dest="wait", action="store_false", help="Do not wait for job completion; dispatch asynchronously.")
     parser.add_argument("--session", "--session-id", dest="session_id", type=str, help="Swarm session ID (default: swarm-<timestamp>).")
@@ -1731,7 +2287,11 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             mailbox_parser.print_help()
         return
 
-    runtime_cfg = find_runtime_config() or {}
+    try:
+        runtime_cfg = find_runtime_config(raise_on_invalid=True) or {}
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     job_name = args.job_name or runtime_cfg.get("job_name") or "agystack-swarm-worker"
     region = args.region or runtime_cfg.get("region") or "us-central1"
@@ -1945,7 +2505,8 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     manifest_serialized = json.dumps(tasks_list) if tasks_list else ""
 
     repo_url = args.repo or get_git_remote_url()
-    gh_token = get_gh_token()
+    if args.source_bundle_gcs and not repo_url:
+        repo_url = "gcs-source-bundle"
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
     secrets_mapping: Optional[Dict[str, str]] = None
@@ -1987,13 +2548,51 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
 
     active_secret_keys = extract_secret_keys(secrets_mapping, getattr(args, "set_secrets", None))
     secret_backed_api_key = any(str(k).strip().upper() == "GEMINI_API_KEY" for k in active_secret_keys)
+    secret_backed_gh_token = any(str(k).strip().upper() == "GH_TOKEN" for k in active_secret_keys)
+
+    live_dispatch = not args.dry_run and not args.preflight and not getattr(args, "show_policy", False)
+    admission = validate_cloud_admission(
+        repo_dir=Path.cwd(),
+        policy_path=getattr(args, "cloud_policy", None),
+        task_count=task_count,
+        model=model,
+        tasks=tasks_list,
+        repo_url=repo_url,
+        active_secret_keys=active_secret_keys,
+        secrets_mapping=secrets_mapping,
+        source_bundle_gcs=bool(getattr(args, "source_bundle_gcs", False)),
+        gcs_bucket=gcs_bucket,
+        confirm_cloud_cost=bool(getattr(args, "confirm_cloud_cost", False)),
+        max_tasks_cap_arg=getattr(args, "max_tasks_cap", None),
+        live_dispatch=live_dispatch,
+        require_policy=bool(getattr(args, "show_policy", False)),
+    )
+
+    if getattr(args, "show_policy", False) and not args.dry_run:
+        print(json.dumps(admission, indent=2))
+        if not admission["allowed"]:
+            for err in admission["violations"]:
+                print(f"Error [Admission]: {err}", file=sys.stderr)
+            sys.exit(1)
+        return
+
+    if admission["violations"]:
+        for err in admission["violations"]:
+            print(f"Error [Admission]: {err}", file=sys.stderr)
+        sys.exit(1)
+    for warn in admission["warnings"]:
+        print(f"Warning [Admission]: {warn}", file=sys.stderr)
+
+    # For standalone --preflight only: preserve legacy optional env GH_TOKEN probe if present,
+    # never calling `gh auth token` and never forwarding GH_TOKEN into Cloud Run env vars.
+    preflight_gh_token = os.environ.get("GH_TOKEN", "").strip() or os.environ.get("GITHUB_TOKEN", "").strip()
 
     should_run_preflight = args.preflight or (not args.no_preflight and not args.dry_run)
     if should_run_preflight:
         try:
             run_preflight(
                 repo_url=repo_url,
-                gh_token=gh_token,
+                gh_token=preflight_gh_token,
                 use_vertex=use_vertex,
                 gemini_api_key=gemini_api_key,
                 project=project,
@@ -2008,6 +2607,8 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
                 tasks=tasks_list,
                 explicit_vertex_location=bool(explicit_vertex_loc),
                 secret_backed_api_key=secret_backed_api_key,
+                secret_backed_gh_token=secret_backed_gh_token,
+                source_bundle_gcs=bool(getattr(args, "source_bundle_gcs", False)),
             )
         except RuntimeError as exc:
             print(f"Error [Pre-Flight]: {exc}", file=sys.stderr)
@@ -2016,27 +2617,19 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             print("Pre-flight checks passed successfully.")
             return
 
-    if not repo_url:
+    if not repo_url and not getattr(args, "source_bundle_gcs", False):
         print("Error: Git repo URL not provided and could not be inferred from remote.origin.url", file=sys.stderr)
         sys.exit(1)
 
-    if not gh_token and "GH_TOKEN" not in active_secret_keys and "gh_token" not in active_secret_keys:
-        if not args.dry_run:
-            print("Error: GH_TOKEN could not be resolved from environment or `gh auth token`", file=sys.stderr)
-            sys.exit(1)
-        gh_token = "DRY_RUN_GH_TOKEN"
-
-    if not use_vertex and not gemini_api_key and not args.dry_run and "GEMINI_API_KEY" not in active_secret_keys and "gemini_api_key" not in active_secret_keys:
+    if not use_vertex and not gemini_api_key and not args.dry_run and not secret_backed_api_key:
         print("Error: GEMINI_API_KEY environment variable is required when not in Vertex AI mode.", file=sys.stderr)
         sys.exit(1)
 
-    env_vars = {
-        "REPO_URL": repo_url,
+    env_vars: Dict[str, str] = {
+        "REPO_URL": clean_repo_url(repo_url) if repo_url else "gcs-source-bundle",
     }
-    if "GH_TOKEN" not in active_secret_keys and "gh_token" not in active_secret_keys and gh_token:
-        env_vars["GH_TOKEN"] = gh_token
 
-    if not use_vertex and "GEMINI_API_KEY" not in active_secret_keys and "gemini_api_key" not in active_secret_keys:
+    if not use_vertex and not secret_backed_api_key:
         if gemini_api_key:
             env_vars["GEMINI_API_KEY"] = gemini_api_key
         elif args.dry_run:
@@ -2075,6 +2668,23 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     if gcs_prefix:
         env_vars["GCS_PREFIX"] = gcs_prefix
 
+    if getattr(args, "source_bundle_gcs", False):
+        try:
+            bundle_uri = stage_source_bundle(
+                repo_dir=_find_repo_root(Path.cwd()),
+                bucket_name=gcs_bucket,
+                session_id=session_id,
+                base_branch=args.base_branch,
+                dry_run=args.dry_run,
+                project=project,
+            )
+            env_vars["SOURCE_BUNDLE_URI"] = bundle_uri
+            if not args.dry_run:
+                print(f"Staged clean source bundle at {bundle_uri}", flush=True)
+        except Exception as exc:
+            print(f"Error staging source bundle: {exc}", file=sys.stderr)
+            sys.exit(1)
+
     manifest_uri = None
     if gcs_bucket and manifest_serialized:
         manifest_uri = stage_manifest(
@@ -2082,6 +2692,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             bucket_name=gcs_bucket,
             session_id=session_id,
             dry_run=args.dry_run,
+            project=project,
         )
         if manifest_uri:
             env_vars["MANIFEST_URI"] = manifest_uri
@@ -2115,8 +2726,6 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
 
     if args.dry_run:
         display_env = dict(env_vars)
-        if display_env.get("GH_TOKEN"):
-            display_env["GH_TOKEN"] = "REDACTED"
         if display_env.get("GEMINI_API_KEY"):
             display_env["GEMINI_API_KEY"] = "REDACTED"
         display_cmd = build_gcloud_command(
@@ -2141,6 +2750,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             "project": project,
             "env_vars": display_env,
             "gcloud_command": " ".join(display_cmd),
+            "admission": admission,
         }
         if secrets_mapping:
             payload["secrets_mapping"] = secrets_mapping
@@ -2155,6 +2765,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         ]
         if project:
             update_cmd.append(f"--project={project}")
+        update_cmd = with_billing_project(update_cmd, project=project)
         try:
             print(f"Updating Cloud Run Job template '{job_name}' with secrets: {args.set_secrets}...")
             subprocess.run(update_cmd, capture_output=True, text=True, check=True)
@@ -2262,6 +2873,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             if project:
                 log_read_args.extend(["--project", project])
                 log_cmd_str += f" --project={project}"
+            log_read_args = with_billing_project(log_read_args, project=project)
 
             for _attempt in range(2):
                 try:
@@ -2361,8 +2973,6 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
 
     except subprocess.CalledProcessError as exc:
         err_out = exc.stderr or ""
-        if gh_token and gh_token in err_out:
-            err_out = err_out.replace(gh_token, "REDACTED")
         if gemini_api_key and gemini_api_key in err_out:
             err_out = err_out.replace(gemini_api_key, "REDACTED")
         print(f"Error executing Cloud Run job: {err_out}", file=sys.stderr)

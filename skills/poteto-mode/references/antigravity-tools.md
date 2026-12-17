@@ -14,7 +14,7 @@ Always operate on the most direct, authoritative surface for the task:
 
 | Cursor / pstack legacy | Antigravity Native Tool & Argument |
 | --- | --- |
-| `Task` tool | `invoke_subagent` with flat parameters `TypeName`, `Role`, `Prompt`, `Model`, `Workspace` |
+| `Task` tool | `invoke_subagent` taking a `Subagents` array of entry objects (each entry carries `TypeName`, `Role`, `Prompt`, `Model`, `Workspace`) |
 | `subagent_type: generalPurpose` | `TypeName: "self"` (clone of parent context and capabilities) |
 | `subagent_type: "poteto-agent"` | `TypeName: "poteto-agent"` (fall back to `TypeName: "self"` when `poteto-agent` is not registered on the host) |
 | `subagent_type: "Comment Sicko"` | `TypeName: "comment-sicko"` (fall back to `TypeName: "research"` or `TypeName: "self"` when `comment-sicko` is not registered on the host) |
@@ -24,9 +24,9 @@ Always operate on the most direct, authoritative surface for the task:
 | Subagent workspace isolation | `Workspace: "branch"` (isolated git branch or worktree), `Workspace: "share"`, or explicit temporary `git worktree` checkouts with `Workspace: "inherit"` when the host blocks `Workspace: "branch"` |
 | `environment: "local"` | `Workspace: "inherit"` (default parent workspace) |
 | Worker iteration / message passing | `send_message` with `Recipient` and `Message` |
-| Parallel fan-out (Local N <= 8) | Multiple concurrent `invoke_subagent` calls in one turn (see Local fan-out) |
+| Parallel fan-out (Local N <= 8) | Multiple concurrent entries in `invoke_subagent` `Subagents` array (see Local fan-out) |
 | Deterministic scripted sweeps | Dynamic Workflows (`/run-workflow`, `run_workflow` with `parallel()` / `pipeline()`, available only where Dynamic Workflows are enabled) |
-| Parallel fan-out (Cloud N > 8) | `python3 "$(find ~/.gemini/config/plugins/agystack .agents/plugins/agystack skills/cloud-swarm/scripts -name "cloud_dispatch.py" 2>/dev/null | head -1)" --manifest <manifest-json> --parallelism 16` |
+| Parallel fan-out (Cloud N > 8) | `python3 "$(find ~/.gemini/config/plugins/agystack ~/.gemini/skills .agents/plugins/agystack .agents/skills skills/cloud-swarm/scripts -name "cloud_dispatch.py" 2>/dev/null | head -1)" --manifest <manifest-json> --parallelism 16 --confirm-cloud-cost` |
 | Cloud container worker | `python skills/cloud-swarm/scripts/cloud_worker.py` entrypoint in Cloud Run |
 | `AskQuestion` | `ask_question` tool for interactive questions |
 | Background Wake / Scheduling | `create_trigger` (`schedule_type: "one_off"` with `fire_time`, or `"cron"` with `cron_expression`) and `delete_trigger` where offline OAuth is available, or native reactive wakeup plus async `run_command` (`sleep 300`, `IsDaemon: false`) timer without `create_trigger` in ephemeral cloud devboxes |
@@ -77,8 +77,8 @@ For 8 or fewer independent parallel workers, verification lanes, or candidate ra
 
 ### Recipe
 
-1. **Batch Spawn.** Dispatch all workers as concurrent `invoke_subagent` calls in one turn with flat parameters `TypeName: "poteto-agent"` (fall back to `TypeName: "self"` when `poteto-agent` is not registered on the host, or `TypeName: "research"` for read-only work), `Role: "Worker (<slice>)"`, `Workspace: "branch"`, and the model resolved from `swarm workers` in `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` (default `flash`). When the host blocks `Workspace: "branch"` (such as cloud devboxes), create one explicit temporary `git worktree` checkout per concurrent writer and spawn each worker with `Workspace: "inherit"` pointed at its assigned worktree path.
-2. **Standalone Brief, SHAs, and Measurement Method.** Give each writing worker its own writable workspace (`Workspace: "branch"`, or an explicit temporary `git worktree` checkout with `Workspace: "inherit"` when `Workspace: "branch"` is blocked). When concurrent local worktrees equal or exceed host CPU cores (`W >= nproc`), instruct workers to run targeted single-process test runs (`pytest -n 0`) per worktree instead of nested `-n auto` to prevent CPU oversubscription. Every brief stands alone with goal, scope, exact slice or race arm, verification command, and report format (`PASS`, `ISSUES`, or `BLOCKED` with evidence). A worker proving a defect lists every provable issue, not only the first. When workers verify or measure commits, name the exact SHAs in each brief, and for measurements also name the method, including sample count, what one sample is, and execution order. Require every worker to echo both in its `send_message` result.
+1. **Batch Spawn.** Dispatch all workers in one turn via `invoke_subagent` passing the `Subagents` array of entry objects with `TypeName: "poteto-agent"` (fall back to `TypeName: "self"` when `poteto-agent` is not registered on the host, or `TypeName: "research"` for read-only work), `Role: "Worker (<slice>)"`, `Workspace: "branch"`, and the model resolved from `swarm workers` in `.agents/plugins/agystack/agystack-models.md`, `~/.gemini/config/plugins/agystack/agystack-models.md`, or `~/.gemini/skills/` fallbacks (default `flash`). When the host blocks `Workspace: "branch"` (such as cloud devboxes), create one explicit temporary `git worktree` checkout per concurrent writer and spawn each worker with `Workspace: "inherit"` pointed at its assigned worktree path.
+2. **Standalone Brief, SHAs, and Measurement Method.** Give each writing worker its own writable workspace (`Workspace: "branch"`, or an explicit temporary `git worktree` checkout with `Workspace: "inherit"` when `Workspace: "branch"` is blocked). When concurrent local worktrees equal or exceed host CPU cores (`W >= nproc`), instruct workers to run targeted single-process test runs (`pytest -n 0`) per worktree instead of nested `-n auto` to prevent CPU oversubscription. Apply **memory-aware local fan-out partitioning**: keep lightweight read-only/search readers (`TypeName: "research"`) parallel, while partitioning or serializing heavy memory-bound workers (JVM/TLC model checks, full test suites, static analyzers, native builds) so combined RSS stays safely below container RAM limits. Every brief stands alone with goal, scope, exact slice or race arm, verification command, and report format (`PASS`, `ISSUES`, or `BLOCKED` with evidence). A worker proving a defect lists every provable issue, not only the first. When workers verify or measure commits, name the exact SHAs in each brief, and for measurements also name the method, including sample count, what one sample is, and execution order. Require every worker to echo both in its `send_message` result.
 3. **Mandatory Reporting Contract.** In each worker's prompt, provide `{PARENT_CONVERSATION_ID}` and mandate that upon completing work and verification, the worker MUST invoke `send_message` with `Recipient: "{PARENT_CONVERSATION_ID}"` and its findings and status.
 4. **Reactive Watchdog Protocol.** Arm any `create_trigger` watchdog (or a background `run_command` `sleep 300` timer where offline OAuth is unavailable), yield immediately with a brief non-empty status sentence and ZERO tool calls (`tool_calls: []`), and cancel active watchdogs once all workers report. Follow [Subagent Lifecycle & Cancellation Safeguards](#subagent-lifecycle--cancellation-safeguards) for the full wakeup, timeout diagnosis, and `manage_task` vs `manage_subagents` rules.
 5. **Aggregation, `N-1` Dropout Rule, and Echo Gate.**
@@ -107,7 +107,7 @@ When running massive swarms (N > 8) or when Cloud Run runtime is configured, agy
 
 ### Runtime Configuration (`agystack-runtime.json`)
 
-Saved at `~/.gemini/config/plugins/agystack/agystack-runtime.json` or `.agents/plugins/agystack/agystack-runtime.json`:
+Saved at `~/.gemini/config/plugins/agystack/agystack-runtime.json`, `~/.gemini/skills/agystack/agystack-runtime.json`, or `.agents/plugins/agystack/agystack-runtime.json`:
 
 ```json
 {
@@ -117,15 +117,19 @@ Saved at `~/.gemini/config/plugins/agystack/agystack-runtime.json` or `.agents/p
   "job_name": "agystack-swarm-worker",
   "image": "us-central1-docker.pkg.dev/my-gcp-project/agystack/worker:latest",
   "parallelism": 16,
-  "model": "gemini-3.8-flash"
+  "model": "gemini-4-hydrogen"
 }
 ```
 
+(`"model"` defaults to `"gemini-4-hydrogen"` or the configured `swarm workers` entry in `agystack-models.md`.)
+
 ### Credentials & Security
 
-- `GH_TOKEN`: Automatically retrieved from local GitHub CLI (`gh auth token`) and passed to Cloud Run Job environment.
-- `GEMINI_API_KEY`: Sourced from environment and forwarded to container workers for SDK initialization.
-- All tokens are redacted from dry-run displays and error logs.
+- `GH_TOKEN`: **Never** forward local VM `gh auth token` or plaintext `GH_TOKEN` into Cloud Run Job `--update-env-vars`. Require a GCP Secret Manager `secretKeyRef` (`agystack-gh-token` via `--set-secrets GH_TOKEN=agystack-gh-token:latest` or `secrets.GH_TOKEN` in `agystack-runtime.json`), or use zero-token GCS source-bundle staging (`--source-bundle-gcs`). Plaintext credentials in `agystack-runtime.json` are rejected.
+- `GEMINI_API_KEY`: Used only in `--no-vertex` (AI Studio) mode, preferring GCP Secret Manager `secretKeyRef`; omitted entirely in Vertex AI mode (`auth_mode: "vertex"`).
+- Remote-env GCP auth: When `CLOUDSDK_AUTH_ACCESS_TOKEN` or `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` is active, pass `--billing-project=<PROJECT>` on project-scoped `gcloud` commands and `X-Goog-User-Project: <PROJECT>` on direct GCP REST requests.
+- Cloud admission & cost guardrails: Live remote dispatch requires `--confirm-cloud-cost` (or `AGYSTACK_CONFIRM_CLOUD_COST=1`), repo policy `.agystack-cloud-policy.json` (`"cloud_swarm_allowed": true`), and hard task caps.
+- All tokens, token files, and `Authorization` headers are redacted from dry-run displays, diagnostics, and error logs.
 
 ## Antigravity Native Artifacts
 
@@ -186,6 +190,7 @@ Every playbook completion requires concrete proof on the real target surface bef
 | **Visual parity** | `generate_image` / visual diffs / screenshot captures | Carousel slides (`carousel` code blocks with `<!-- slide -->`) in `walkthrough.md` | Side-by-side before/after comparison with 0 pixel drift or deliberate design delta. |
 | **Performance traces** | Profiling capture (`cpuprofile`, `trace`, `spindump`, heap snapshot) via `run_command` | Dedicated `perf_report.md` artifact with flamegraph/metric delta tables | Measure against baseline; log before/after timing and resource deltas. |
 | **Verification receipts** | `write_to_file` with `ArtifactMetadata` | `walkthrough.md` artifact at `<appDataDir>/brain/<conversation-id>/walkthrough.md` | Required for all completed multi-step work before handoff. |
+| **Remote API & skill mutations** | Connected plugin CLIs (`gh`, `gdrive`) or `save_skill` / `update_skill` | Immediate live readback receipt (PR/commit URL, Drive ID, or `lookup_skill` output) in `walkthrough.md` | After mutating any external API or persisted skill, immediately read back the live target via the same API or skill tool and cite that live receipt rather than relying on local writes or cached success. |
 
 Inspect any non-zero skipped test count before claiming local checks match CI. Resolve missing preconditions, such as shallow git history or absent local dependencies, and re-run the suite when a skip hides unverified paths.
 
@@ -198,7 +203,7 @@ Antigravity subagents and Dynamic Workflows use model tiers (`inherit`, `pro`, `
 
 ### Cross-Surface Boundary Translation
 
-Resolve configured `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` entries deterministically for any tool boundary via `setup_runtime.py --resolve-models` (`setup_runtime.normalize_model_for_surface`):
+Resolve configured `.agents/plugins/agystack/agystack-models.md`, `~/.gemini/config/plugins/agystack/agystack-models.md`, or `~/.gemini/skills/` fallback entries deterministically for any tool boundary via `setup_runtime.py --resolve-models` (`setup_runtime.normalize_model_for_surface`):
 
 ```bash
 python3 "$(find .agents/plugins/agystack ~/.gemini/config/plugins/agystack ~/.gemini/skills .agents/skills skills/setup-agystack -name setup_runtime.py 2>/dev/null | head -1)" --resolve-models --surface invoke_subagent
@@ -221,7 +226,7 @@ Antigravity separates user-facing chat slash commands from programmatic agent to
 | Capability | Plan | Best For | Mechanics |
 | --- | --- | --- | --- |
 | **Orchestrator** (model mode) | Pro, Ultra, Enterprise | Day-to-day feature, bug fix, and refactor in one conversation | Frontier planner (`Gemini 4 Neon`/`Carbon`/`Claude Opus 5.5`; Enterprise pairs `Gemini 4 Carbon` High + `Gemini 4 Hydrogen` High) plans and reviews; faster executor (`Gemini 4 Hydrogen`/`Claude Sonnet 5.5`) runs tools and edits. |
-| **Subagents (`invoke_subagent`)** | All plans | Focused background delegation (`<= 8` workers, code delegates, review panels) | Flat parameters (`TypeName`, `Role`, `Prompt`, `Model`, `Workspace`); emit multiple concurrent calls in one turn for local fan-out. |
+| **Subagents (`invoke_subagent`)** | All plans | Focused background delegation (`<= 8` workers, code delegates, review panels) | Passes a `Subagents` object array (`TypeName`, `Role`, `Prompt`, `Model`, `Workspace`); include multiple entries in one `invoke_subagent` call for local fan-out. |
 | **Dynamic Workflows (`/run-workflow`, `run_workflow`)** | All plans (where Dynamic Workflows are enabled) | Predictable scripted fan-out across many files/packages or staged reviewer-fixer loops | Agent writes and runs a short Python script using `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, JSON `schema`, `workspace`, `model`, and `type_name`. |
 | **Swarm (`/swarm`)** | All plans | Broad tasks dividing cleanly across independent files, packages, or tracks with peer coordination | Coordinator splits work across named workers, `@verifier`, and `@monitor` on one shared live message board (`@mentions`). Never invoke the native `swarm` tool unprompted outside `/swarm`. |
 | **Cloud Swarm (`/cloud-swarm`)** | GCP / Cloud Run | Headless batch sweeps with `> 8` workers and GCS patch harvesting | On-demand Cloud Run Jobs via `cloud_dispatch.py` and `cloud_worker.py` (`$0` when idle). |
@@ -240,13 +245,18 @@ agystack skills (`/interrogate`, `/arena`, `/architect`, `/cloud-swarm`) compose
 
 | Artifact / Config | Antigravity Path |
 | --- | --- |
-| Role models configuration | `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` |
-| Runtime execution config | `.agents/plugins/agystack/agystack-runtime.json` or `~/.gemini/config/plugins/agystack/agystack-runtime.json` |
+| Role models configuration | `.agents/plugins/agystack/agystack-models.md`, `~/.gemini/config/plugins/agystack/agystack-models.md`, or `~/.gemini/skills/` fallback |
+| Runtime execution config | `.agents/plugins/agystack/agystack-runtime.json`, `~/.gemini/config/plugins/agystack/agystack-runtime.json`, or `~/.gemini/skills/` fallback |
 | Agent conversation transcripts | `<appDataDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` (discovered across `~/.gemini/antigravity/brain/`, `~/.gemini/antigravity-ide/brain/`, and `~/.gemini/jetski/brain/`; fall back to `.system_generated/tasks/task-*.log`, `decisions.tsv`, and saved `scratch/` receipts or session digests when `transcript.jsonl` is absent on cloud devboxes) |
 | Session artifacts | `<appDataDir>/brain/<conversation-id>/` |
 | Cloud worker scripts | `skills/cloud-swarm/scripts/` |
 | Project-local skills | `.agents/skills/` in the project, or this plugin's `skills/` |
-| User global skills | `~/.gemini/config/skills/` or `~/.gemini/config/plugins/agystack/skills/` |
+| User global skills | `~/.gemini/skills/`, `~/.gemini/config/skills/`, or `~/.gemini/config/plugins/agystack/skills/` |
+
+### Remote Cloud Devbox Path Ephemerality
+
+- Container paths on remote cloud devboxes (including `<appDataDir>/brain/<conversation-id>/`, `/tmp/*`, and container-local checkouts) are ephemeral and unreachable from the user's workstation once the session ends.
+- Persist durable outputs through connected APIs (GitHub commits/PRs via `gh`, Google Drive/Docs via connected workspace plugins) and persist reusable/personal skills via `save_skill` / `update_skill` tracked in the overlay git repo rather than leaving final deliverables solely on container disk.
 
 ## Custom agents in this plugin
 

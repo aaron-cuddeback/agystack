@@ -149,17 +149,44 @@ def retry_gcs_operation(
         raise last_exc
 
 
+def _resolve_user_project(project: Optional[str] = None) -> Optional[str]:
+    if project and str(project).strip():
+        return str(project).strip()
+    for env_key in (
+        "CLOUDSDK_BILLING_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+        "GCP_PROJECT",
+        "VERTEXAI_PROJECT",
+        "PROJECT_ID",
+        "CLOUDSDK_CORE_PROJECT",
+    ):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return None
+
+
 class _GcsRestBlob:
-    def __init__(self, bucket_name: str, name: str, token: str):
+    def __init__(self, bucket_name: str, name: str, token: str, user_project: Optional[str] = None):
         self.bucket_name = bucket_name
         self.name = name.replace("\\", "/")
         self.token = token
+        self.user_project = user_project
+
+    def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers = {"Authorization": f"Bearer {self.token}"}
+        proj = _resolve_user_project(self.user_project)
+        if proj:
+            headers["X-Goog-User-Project"] = proj
+        if extra:
+            headers.update(extra)
+        return headers
 
     def exists(self) -> bool:
         encoded_bkt = urllib.parse.quote(self.bucket_name, safe="")
         encoded_name = urllib.parse.quote(self.name, safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o/{encoded_name}"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="GET")
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status == 200
@@ -180,13 +207,13 @@ class _GcsRestBlob:
         url = f"https://storage.googleapis.com/upload/storage/v1/b/{encoded_bkt}/o?uploadType=media&name={encoded_name}"
         if if_generation_match is not None:
             url += f"&ifGenerationMatch={if_generation_match}"
-        headers = {"Authorization": f"Bearer {self.token}", "Content-Type": content_type}
+        extra_headers = {"Content-Type": content_type}
         if if_generation_match is not None:
-            headers["if-generation-match"] = str(if_generation_match)
+            extra_headers["if-generation-match"] = str(if_generation_match)
         req = urllib.request.Request(
             url,
             data=data.encode("utf-8"),
-            headers=headers,
+            headers=self._headers(extra_headers),
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -197,7 +224,7 @@ class _GcsRestBlob:
         encoded_bkt = urllib.parse.quote(self.bucket_name, safe="")
         encoded_name = urllib.parse.quote(self.name, safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o/{encoded_name}?alt=media"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="GET")
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.read().decode("utf-8")
 
@@ -205,7 +232,7 @@ class _GcsRestBlob:
         encoded_bkt = urllib.parse.quote(self.bucket_name, safe="")
         encoded_name = urllib.parse.quote(self.name, safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o/{encoded_name}"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="DELETE")
+        req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
         try:
             with urllib.request.urlopen(req, timeout=15):
                 pass
@@ -218,12 +245,13 @@ class _GcsRestBlob:
 
 
 class _GcsRestBucket:
-    def __init__(self, name: str, token: str):
+    def __init__(self, name: str, token: str, user_project: Optional[str] = None):
         self.name = name
         self.token = token
+        self.user_project = user_project
 
     def blob(self, name: str) -> _GcsRestBlob:
-        return _GcsRestBlob(self.name, name, self.token)
+        return _GcsRestBlob(self.name, name, self.token, user_project=self.user_project)
 
     def list_blobs(self, prefix: str = "") -> List[_GcsRestBlob]:
         encoded_bkt = urllib.parse.quote(self.name, safe="")
@@ -231,23 +259,28 @@ class _GcsRestBucket:
         if prefix:
             encoded_prefix = urllib.parse.quote(prefix, safe="")
             url += f"?prefix={encoded_prefix}"
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"}, method="GET")
+        headers = {"Authorization": f"Bearer {self.token}"}
+        proj = _resolve_user_project(self.user_project)
+        if proj:
+            headers["X-Goog-User-Project"] = proj
+        req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             items = data.get("items", [])
             blobs = []
             for it in items:
                 name = it.get("name", "")
-                blobs.append(_GcsRestBlob(self.name, name, self.token))
+                blobs.append(_GcsRestBlob(self.name, name, self.token, user_project=self.user_project))
             return sorted(blobs, key=lambda b: b.name)
 
 
 class _GcsRestClient:
-    def __init__(self, token: str):
+    def __init__(self, token: str, user_project: Optional[str] = None):
         self.token = token
+        self.user_project = user_project
 
     def bucket(self, name: str) -> _GcsRestBucket:
-        return _GcsRestBucket(name, self.token)
+        return _GcsRestBucket(name, self.token, user_project=self.user_project)
 
 
 class _LocalBlob:
@@ -332,6 +365,7 @@ class StorageMessenger:
         is_worker: bool = True,
         storage_client: Optional[Any] = None,
         local_dir: Optional[Union[str, Path]] = None,
+        project: Optional[str] = None,
     ):
         self.bucket_name = bucket_name.strip()
         self.session_id = session_id.strip() or "default"
@@ -340,19 +374,20 @@ class StorageMessenger:
         self._seen_steer_seqs: set = set()
         self._pending_ack_steer_seqs: set = set()
         self._current_question_seq = 0
+        user_project = _resolve_user_project(project)
 
-        # Setup client
+        # Setup client: require explicit local_dir or STORAGE_MESSENGER_LOCAL_DIR for local fallback
         env_local = os.environ.get("STORAGE_MESSENGER_LOCAL_DIR")
         if local_dir:
             self.client = _LocalClient(local_dir)
         elif storage_client is not None:
             self.client = storage_client
-        elif env_local:
-            self.client = _LocalClient(env_local)
+        elif env_local and env_local.strip():
+            self.client = _LocalClient(env_local.strip())
         else:
             try:
                 from google.cloud import storage
-                self.client = storage.Client()
+                self.client = storage.Client(project=user_project) if user_project else storage.Client()
             except Exception as err:
                 token = None
                 try:
@@ -361,12 +396,13 @@ class StorageMessenger:
                 except Exception:
                     pass
                 if token:
-                    self.client = _GcsRestClient(token)
+                    self.client = _GcsRestClient(token, user_project=user_project)
                 else:
                     if bool(os.environ.get("K_SERVICE") or os.environ.get("CLOUD_RUN_TASK_INDEX")):
                         raise RuntimeError("GCS credentials unavailable in Cloud Run environment; cannot use local fallback") from err
-                    import tempfile
-                    self.client = _LocalClient(Path(tempfile.gettempdir()) / "agystack_storage")
+                    raise RuntimeError(
+                        "GCS credentials unavailable; pass local_dir=... or set STORAGE_MESSENGER_LOCAL_DIR for explicit local/test storage."
+                    ) from err
 
         self.bucket = self.client.bucket(self.bucket_name)
 

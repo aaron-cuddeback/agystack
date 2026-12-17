@@ -11,35 +11,222 @@ import tempfile
 import types
 from pathlib import Path
 
-def run_cmd(cmd, check=True, capture_output=True):
+REMOTE_AUTH_GUIDANCE = (
+    "Reconnect Google Cloud in Settings > Environment with your Antigravity account"
+)
+HEADLESS_AUTH_COMMAND = REMOTE_AUTH_GUIDANCE
+
+_CREDENTIAL_KEY_NAMES = frozenset({
+    "gh_token",
+    "github_token",
+    "gemini_api_key",
+    "cloudsdk_auth_access_token",
+    "access_token",
+    "api_key",
+    "oauth_token",
+    "gcs_oauth_token",
+    "google_oauth_access_token",
+})
+_PLAINTEXT_SECRET_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[0-9A-Za-z_]{20,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]+|Bearer\s+[A-Za-z0-9_.\-=+/]+)"
+)
+_SECRET_MANAGER_REF_RE = re.compile(
+    r"^(?:projects/[A-Za-z0-9_-]+/secrets/[A-Za-z0-9_-]+(?:/versions/[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]+(?::(?:latest|[0-9]+))?)$"
+)
+_BILLING_PROJECT_OMITTED_TOP_GROUPS = frozenset({
+    "projects",
+    "services",
+    "organizations",
+    "billing",
+    "version",
+    "help",
+    "info",
+    "init",
+    "components",
+    "config",
+    "auth",
+})
+_GCLOUD_VALUE_FLAGS = frozenset({
+    "--project",
+    "--region",
+    "--zone",
+    "--format",
+    "--filter",
+    "--billing-project",
+    "--limit",
+    "--location",
+    "--order",
+    "--impersonate-service-account",
+    "--configuration",
+    "--account",
+    "--verbosity",
+})
+
+
+def _detect_remote_gcloud_auth(environ=None):
+    env = os.environ if environ is None else environ
+    has_access_token = bool(str(env.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or "").strip())
+    token_file_val = str(env.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+    token_file_exists = bool(token_file_val) and Path(token_file_val).is_file()
+    cred_override_val = str(env.get("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE") or "").strip()
+    cred_override_exists = bool(cred_override_val) and Path(cred_override_val).is_file()
+
+    source = None
+    if token_file_val:
+        source = "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"
+    elif has_access_token:
+        source = "CLOUDSDK_AUTH_ACCESS_TOKEN"
+    elif cred_override_val:
+        source = "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"
+
+    return {
+        "active": has_access_token or token_file_exists or cred_override_exists,
+        "has_token_env": has_access_token or bool(token_file_val) or bool(cred_override_val),
+        "source": source,
+        "file_missing": bool(token_file_val) and not token_file_exists,
+    }
+
+
+def is_remote_gcloud_auth_active(environ=None):
+    env = os.environ if environ is None else environ
+    return bool(
+        str(env.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or "").strip()
+        or str(env.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
+    )
+
+
+def _extract_gcloud_subcommand_path(cmd):
+    if not cmd or Path(str(cmd[0])).name != "gcloud":
+        return []
+    subpath = []
+    skip_next = False
+    for token in cmd[1:]:
+        s = str(token)
+        if skip_next:
+            skip_next = False
+            continue
+        if s.startswith("--"):
+            if "=" not in s and s in _GCLOUD_VALUE_FLAGS:
+                skip_next = True
+            continue
+        if s.startswith("-"):
+            continue
+        if "://" in s or "/" in s:
+            break
+        subpath.append(s)
+        if len(subpath) >= 4:
+            break
+    return subpath
+
+
+def should_pass_billing_project(cmd):
+    subpath = _extract_gcloud_subcommand_path(cmd)
+    if not subpath:
+        return False
+    if subpath[0] in _BILLING_PROJECT_OMITTED_TOP_GROUPS:
+        return False
+    if subpath[:2] in (["alpha", "express"], ["beta", "express"]):
+        return False
+    if subpath[:4] == ["resource-manager", "tags", "bindings", "list"]:
+        return False
+    return True
+
+
+def _extract_project_flag(cmd):
+    args = [str(a) for a in cmd]
+    for idx, arg in enumerate(args):
+        if arg.startswith("--project="):
+            val = arg.split("=", 1)[1].strip()
+            if val:
+                return val
+        elif arg == "--project" and idx + 1 < len(args):
+            val = args[idx + 1].strip()
+            if val and not val.startswith("-"):
+                return val
+    return None
+
+
+def apply_gcloud_billing_project(cmd, project_id=None, environ=None):
+    cmd_list = list(cmd)
+    env = os.environ if environ is None else environ
+    if not is_remote_gcloud_auth_active(env) or not should_pass_billing_project(cmd_list):
+        return cmd_list
+    if any(str(a) == "--billing-project" or str(a).startswith("--billing-project=") for a in cmd_list):
+        return cmd_list
+
+    resolved_project = (
+        _extract_project_flag(cmd_list)
+        or (str(project_id).strip() if project_id else None)
+        or str(env.get("CLOUDSDK_BILLING_QUOTA_PROJECT") or "").strip()
+        or str(env.get("GOOGLE_CLOUD_PROJECT") or "").strip()
+        or str(env.get("GCP_PROJECT") or "").strip()
+        or str(env.get("VERTEXAI_PROJECT") or "").strip()
+        or str(env.get("CLOUDSDK_CORE_PROJECT") or "").strip()
+    )
+    if not resolved_project:
+        cfg = _load_runtime_config()
+        resolved_project = str(cfg.get("project_id") or "").strip() if isinstance(cfg, dict) else ""
+    if resolved_project:
+        cmd_list.append(f"--billing-project={resolved_project}")
+    return cmd_list
+
+
+def run_cmd(cmd, check=True, capture_output=True, input=None):
+    effective_cmd = apply_gcloud_billing_project(cmd)
     try:
-        res = subprocess.run(cmd, check=check, capture_output=capture_output, text=True)
+        res = subprocess.run(
+            effective_cmd,
+            check=check,
+            capture_output=capture_output,
+            text=True,
+            input=input,
+        )
         return res
     except FileNotFoundError as e:
         if check:
-            print(f"Command not found: {cmd[0]}", file=sys.stderr)
+            print(f"Command not found: {effective_cmd[0]}", file=sys.stderr)
             sys.exit(1)
-        return subprocess.CompletedProcess(cmd, returncode=127, stdout="", stderr=str(e))
+        return subprocess.CompletedProcess(effective_cmd, returncode=127, stdout="", stderr=str(e))
     except subprocess.CalledProcessError as e:
-        print(f"Command failed: {' '.join(cmd)}\nError: {e.stderr}", file=sys.stderr)
+        print(f"Command failed: {' '.join(effective_cmd)}\nError: {e.stderr}", file=sys.stderr)
         if check:
             sys.exit(1)
         return e
 
-HEADLESS_AUTH_COMMAND = "gcloud auth login --no-browser --update-adc"
-
 
 def check_gcloud():
+    remote_auth = _detect_remote_gcloud_auth()
     res = run_cmd(["gcloud", "--version"], check=False)
     if res.returncode != 0:
-        return {"installed": False, "account": None, "auth_command": HEADLESS_AUTH_COMMAND}
+        return {
+            "installed": False,
+            "authenticated": False,
+            "account": None,
+            "remote_auth": remote_auth["active"],
+            "auth_source": remote_auth["source"],
+            "auth_command": REMOTE_AUTH_GUIDANCE,
+            "remediation": REMOTE_AUTH_GUIDANCE,
+        }
 
-    res = run_cmd(["gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"], check=False)
-    account = res.stdout.strip()
+    auth_res = run_cmd(["gcloud", "projects", "list", "--limit=1", "--format=json", "--quiet"], check=False)
+    auth_rc = getattr(auth_res, "returncode", 1)
+    auth_stderr = (getattr(auth_res, "stderr", "") or "").strip()
+    authenticated = auth_rc == 0
+    error = None
+    if not authenticated:
+        if remote_auth["file_missing"]:
+            error = "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE is set but token file is missing."
+        else:
+            error = auth_stderr or "Google Cloud authentication check failed."
     return {
         "installed": True,
-        "account": account if account else None,
-        "auth_command": HEADLESS_AUTH_COMMAND,
+        "authenticated": authenticated,
+        "account": None,
+        "remote_auth": remote_auth["active"],
+        "auth_source": remote_auth["source"],
+        "auth_command": REMOTE_AUTH_GUIDANCE,
+        "remediation": None if authenticated else REMOTE_AUTH_GUIDANCE,
+        "error": error,
     }
 
 def _parse_version(stdout):
@@ -1052,12 +1239,16 @@ def parse_model_config(config_path=None, cwd=None):
     else:
         base_cwd = Path(cwd).expanduser() if cwd is not None else Path.cwd()
         home_plugin = Path.home() / ".gemini" / "config" / "plugins" / "agystack"
+        home_skills = Path.home() / ".gemini" / "skills"
         script_parents = Path(__file__).resolve().parents
         bundled_root = script_parents[3] if len(script_parents) > 3 else None
         raw_paths = _iter_workspace_model_config_candidates(base_cwd)
         raw_paths.extend([
             home_plugin / "agystack-models.md",
             home_plugin / "rules" / "agystack-models.md",
+            home_skills / "agystack-models.md",
+            home_skills / "agystack" / "agystack-models.md",
+            home_skills / "setup-agystack" / "agystack-models.md",
             base_cwd / "agystack-models.md",
             base_cwd / "rules" / "agystack-models.md",
         ])
@@ -1349,16 +1540,115 @@ def check_skill_collisions(plugin_root=None):
     }
 
 
-def _load_runtime_config(runtime_config_path=None):
+def _iter_runtime_config_paths(runtime_config_path=None):
     if runtime_config_path is not None:
-        paths = [Path(runtime_config_path)]
-    else:
-        paths = [
-            Path("agystack-runtime.json"),
-            Path(".agents/plugins/agystack/agystack-runtime.json"),
-            Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-runtime.json",
-        ]
-    for path in paths:
+        return [Path(runtime_config_path)]
+    return [
+        Path("agystack-runtime.json"),
+        Path(".agents/plugins/agystack/agystack-runtime.json"),
+        Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-runtime.json",
+        Path.home() / ".gemini" / "skills" / "agystack" / "agystack-runtime.json",
+        Path.home() / ".gemini" / "skills" / "agystack-runtime.json",
+    ]
+
+
+def validate_runtime_config(config_data):
+    if not isinstance(config_data, dict):
+        return ["agystack-runtime.json root must be a JSON object"]
+    errors = []
+    for k, v in config_data.items():
+        k_norm = str(k).strip().lower()
+        if k_norm in _CREDENTIAL_KEY_NAMES:
+            errors.append(
+                f"Plaintext credential field {k!r} is forbidden in agystack-runtime.json; use GCP Secret Manager references under 'secrets'."
+            )
+            continue
+        if isinstance(v, str) and _PLAINTEXT_SECRET_TOKEN_RE.search(v):
+            errors.append(
+                f"Plaintext token value detected in agystack-runtime.json field {k!r}."
+            )
+    if "parallelism" in config_data:
+        par = config_data["parallelism"]
+        if type(par) is not int or par <= 0:
+            errors.append("'parallelism' must be a positive integer")
+    if "vertex" in config_data and not isinstance(config_data["vertex"], bool):
+        errors.append("'vertex' must be a boolean")
+    for sec_key in ("secrets", "secrets_mapping"):
+        if sec_key not in config_data or config_data[sec_key] is None:
+            continue
+        sec_val = config_data[sec_key]
+        if isinstance(sec_val, dict):
+            items = list(sec_val.items())
+        elif isinstance(sec_val, (list, tuple)):
+            items = []
+            for entry in sec_val:
+                s = str(entry).strip()
+                if "=" in s:
+                    ek, ev = s.split("=", 1)
+                    items.append((ek.strip(), ev.strip()))
+                else:
+                    errors.append(f"{sec_key} entry {entry!r} must be ENV_VAR=secret-name:version")
+        elif isinstance(sec_val, str):
+            items = []
+            for part in sec_val.split(","):
+                s = part.strip()
+                if not s:
+                    continue
+                if "=" in s:
+                    ek, ev = s.split("=", 1)
+                    items.append((ek.strip(), ev.strip()))
+                else:
+                    errors.append(f"{sec_key} entry {s!r} must be ENV_VAR=secret-name:version")
+        else:
+            errors.append(f"'{sec_key}' must be an object, list, or comma-separated mapping")
+            continue
+        for env_name, ref in items:
+            if not isinstance(ref, str) or not ref.strip():
+                errors.append(f"{sec_key}[{env_name!r}] must be a non-empty Secret Manager reference")
+                continue
+            ref_s = ref.strip()
+            if _PLAINTEXT_SECRET_TOKEN_RE.search(ref_s) or not _SECRET_MANAGER_REF_RE.fullmatch(ref_s):
+                errors.append(
+                    f"{sec_key}[{env_name!r}] must be a Secret Manager secret reference (e.g. 'agystack-gh-token:latest'), not a plaintext token"
+                )
+    return errors
+
+
+def check_runtime_config(runtime_config_path=None):
+    for path in _iter_runtime_config_paths(runtime_config_path=runtime_config_path):
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return {
+                    "installed": True,
+                    "ok": False,
+                    "path": str(path.resolve()),
+                    "errors": [f"Failed to parse JSON: {exc}"],
+                    "error": f"Invalid agystack-runtime.json at {path}: {exc}",
+                    "required": True,
+                }
+            errors = validate_runtime_config(data)
+            return {
+                "installed": True,
+                "ok": not errors,
+                "path": str(path.resolve()),
+                "errors": errors,
+                "error": "; ".join(errors) if errors else None,
+                "required": True,
+            }
+    return {
+        "installed": False,
+        "ok": True,
+        "path": None,
+        "errors": [],
+        "error": None,
+        "required": False,
+    }
+
+
+def _load_runtime_config(runtime_config_path=None):
+    for path in _iter_runtime_config_paths(runtime_config_path=runtime_config_path):
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -1391,34 +1681,102 @@ def _locate_adc_path(adc_path=None):
     return None, str(candidates[0])
 
 
-def check_adc_quota_project(adc_path=None, runtime_config_path=None):
+def check_adc_quota_project(adc_path=None, runtime_config_path=None, run_cmd_fn=None):
     runtime_cfg = _load_runtime_config(runtime_config_path=runtime_config_path)
     vertex_configured = runtime_cfg.get("auth_mode") == "vertex" or runtime_cfg.get("vertex") is True
     suggested_project = (
         runtime_cfg.get("project_id")
+        or os.environ.get("CLOUDSDK_BILLING_QUOTA_PROJECT")
         or os.environ.get("GOOGLE_CLOUD_PROJECT")
         or os.environ.get("GCP_PROJECT")
         or os.environ.get("VERTEXAI_PROJECT")
         or os.environ.get("CLOUDSDK_CORE_PROJECT")
         or "<PROJECT_ID>"
     )
+    remote_auth = _detect_remote_gcloud_auth()
     found_path, expected_path = _locate_adc_path(adc_path=adc_path)
 
     if found_path is None:
+        if remote_auth["has_token_env"] and adc_path is None:
+            if remote_auth["file_missing"]:
+                return {
+                    "ok": False,
+                    "adc_found": False,
+                    "remote_auth": True,
+                    "auth_source": remote_auth["source"],
+                    "path": expected_path,
+                    "cred_type": "remote_env_token",
+                    "quota_project_id": None,
+                    "warning": "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE is set, but the token file does not exist",
+                    "remediation": REMOTE_AUTH_GUIDANCE,
+                    "required": False,
+                }
+            runner = run_cmd_fn or run_cmd
+            probe = runner(["gcloud", "projects", "list", "--limit=1", "--format=json", "--quiet"], check=False)
+            if getattr(probe, "returncode", 1) == 0:
+                billing_proj = (
+                    os.environ.get("CLOUDSDK_BILLING_QUOTA_PROJECT", "").strip()
+                    or str(runtime_cfg.get("project_id") or "").strip()
+                    or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+                    or os.environ.get("GCP_PROJECT", "").strip()
+                    or os.environ.get("VERTEXAI_PROJECT", "").strip()
+                    or os.environ.get("CLOUDSDK_CORE_PROJECT", "").strip()
+                    or None
+                )
+                if vertex_configured and not billing_proj:
+                    return {
+                        "ok": False,
+                        "adc_found": False,
+                        "remote_auth": True,
+                        "auth_source": remote_auth["source"],
+                        "path": expected_path,
+                        "cred_type": "remote_env_token",
+                        "quota_project_id": None,
+                        "warning": "Remote Google Cloud auth is active, but no project_id or CLOUDSDK_BILLING_QUOTA_PROJECT is set",
+                        "remediation": "Set project_id in agystack-runtime.json or export CLOUDSDK_BILLING_QUOTA_PROJECT=<PROJECT_ID>",
+                        "required": False,
+                    }
+                return {
+                    "ok": True,
+                    "adc_found": False,
+                    "remote_auth": True,
+                    "auth_source": remote_auth["source"],
+                    "path": expected_path,
+                    "cred_type": "remote_env_token",
+                    "quota_project_id": billing_proj,
+                    "warning": None,
+                    "remediation": None,
+                    "required": False,
+                }
+            return {
+                "ok": False,
+                "adc_found": False,
+                "remote_auth": True,
+                "auth_source": remote_auth["source"],
+                "path": expected_path,
+                    "cred_type": "remote_env_token",
+                "quota_project_id": None,
+                "warning": "Remote Google Cloud token failed live authentication check",
+                "remediation": REMOTE_AUTH_GUIDANCE,
+                "required": False,
+            }
+
         if vertex_configured:
             return {
                 "ok": False,
                 "adc_found": False,
+                "remote_auth": False,
                 "path": expected_path,
                 "cred_type": None,
                 "quota_project_id": None,
-                "warning": "Vertex AI runtime is configured, but Application Default Credentials (ADC) file was not found",
-                "remediation": f"gcloud auth login --no-browser --update-adc && gcloud auth application-default set-quota-project {suggested_project}",
+                "warning": "Vertex AI runtime is configured, but neither Application Default Credentials (ADC) nor remote Google Cloud env auth was found",
+                "remediation": REMOTE_AUTH_GUIDANCE,
                 "required": False,
             }
         return {
             "ok": True,
             "adc_found": False,
+            "remote_auth": False,
             "path": expected_path,
             "cred_type": None,
             "quota_project_id": None,
@@ -1435,11 +1793,12 @@ def check_adc_quota_project(adc_path=None, runtime_config_path=None):
         return {
             "ok": False,
             "adc_found": True,
+            "remote_auth": remote_auth["active"],
             "path": str(found_path),
             "cred_type": None,
             "quota_project_id": None,
             "warning": f"Failed to parse Application Default Credentials at {found_path}: {exc}",
-            "remediation": f"gcloud auth login --no-browser --update-adc && gcloud auth application-default set-quota-project {suggested_project}",
+            "remediation": REMOTE_AUTH_GUIDANCE,
             "required": False,
         }
 
@@ -1450,6 +1809,7 @@ def check_adc_quota_project(adc_path=None, runtime_config_path=None):
         return {
             "ok": False,
             "adc_found": True,
+            "remote_auth": remote_auth["active"],
             "path": str(found_path),
             "cred_type": cred_type,
             "quota_project_id": None,
@@ -1461,6 +1821,7 @@ def check_adc_quota_project(adc_path=None, runtime_config_path=None):
     return {
         "ok": True,
         "adc_found": True,
+        "remote_auth": remote_auth["active"],
         "path": str(found_path),
         "cred_type": cred_type,
         "quota_project_id": quota_project,
@@ -1579,6 +1940,130 @@ def check_python_shim_precedence(path_env=None, which_fn=None):
     }
 
 
+def check_hook_scripts():
+    script_specs = {
+        "pre_tool_delegation.py": [
+            Path("skills/poteto-mode/scripts/hooks/pre_tool_delegation.py"),
+            Path(__file__).resolve().parents[3] / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_delegation.py",
+            Path(__file__).resolve().parents[2] / "poteto-mode" / "scripts" / "hooks" / "pre_tool_delegation.py",
+            Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_delegation.py",
+            Path.home() / ".gemini" / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_delegation.py",
+            Path(".agents/plugins/agystack/skills/poteto-mode/scripts/hooks/pre_tool_delegation.py"),
+            Path(".agents/skills/poteto-mode/scripts/hooks/pre_tool_delegation.py"),
+        ],
+        "post_tool_lint.py": [
+            Path("skills/poteto-mode/scripts/hooks/post_tool_lint.py"),
+            Path(__file__).resolve().parents[3] / "skills" / "poteto-mode" / "scripts" / "hooks" / "post_tool_lint.py",
+            Path(__file__).resolve().parents[2] / "poteto-mode" / "scripts" / "hooks" / "post_tool_lint.py",
+            Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "skills" / "poteto-mode" / "scripts" / "hooks" / "post_tool_lint.py",
+            Path.home() / ".gemini" / "skills" / "poteto-mode" / "scripts" / "hooks" / "post_tool_lint.py",
+            Path(".agents/plugins/agystack/skills/poteto-mode/scripts/hooks/post_tool_lint.py"),
+            Path(".agents/skills/poteto-mode/scripts/hooks/post_tool_lint.py"),
+        ],
+    }
+    found = {}
+    missing = []
+    for script_name, candidates in script_specs.items():
+        resolved = next((str(p.resolve()) for p in candidates if p and p.is_file()), None)
+        found[script_name] = resolved
+        if resolved is None:
+            missing.append(script_name)
+    return {
+        "installed": len(missing) == 0,
+        "ok": len(missing) == 0,
+        "scripts": found,
+        "missing": missing,
+        "error": f"Missing lifecycle hook script(s): {', '.join(missing)}" if missing else None,
+        "required": True,
+    }
+
+
+def _extract_hook_commands(obj):
+    commands = []
+    if isinstance(obj, dict):
+        cmd = obj.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            commands.append(cmd.strip())
+        for v in obj.values():
+            commands.extend(_extract_hook_commands(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            commands.extend(_extract_hook_commands(item))
+    return commands
+
+
+def check_hooks_registration(hooks_json_paths=None, cwd=None):
+    base_cwd = Path(cwd).expanduser() if cwd is not None else Path.cwd()
+    if hooks_json_paths is not None:
+        candidates = [Path(p).expanduser() for p in hooks_json_paths]
+    else:
+        candidates = [
+            base_cwd / ".agents" / "hooks.json",
+            Path.home() / ".gemini" / "hooks.json",
+            Path.home() / ".gemini" / "antigravity" / "hooks.json",
+        ]
+
+    required_hooks = ("pre_tool_safety.py", "pre_tool_model_policy.py")
+    optional_hooks = ("pre_tool_delegation.py", "post_tool_lint.py")
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
+        return {
+            "installed": False,
+            "ok": False,
+            "paths_checked": [str(p) for p in candidates],
+            "registered_files": [],
+            "registered_hooks": [],
+            "missing_hooks": list(required_hooks),
+            "warning": "No Antigravity hooks.json found at ~/.gemini/hooks.json, ~/.gemini/antigravity/hooks.json, or .agents/hooks.json",
+            "remediation": "Copy hooks.json.example to ~/.gemini/hooks.json or .agents/hooks.json to enforce PreToolUse safety and model policy.",
+            "required": False,
+        }
+
+    registered = set()
+    parse_errors = []
+    registered_files = []
+    for hp in existing:
+        try:
+            data = json.loads(hp.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("hooks.json root must be a JSON object")
+            registered_files.append(str(hp.resolve()))
+            for cmd in _extract_hook_commands(data):
+                for h_name in required_hooks + optional_hooks:
+                    if h_name in cmd:
+                        registered.add(h_name)
+        except Exception as exc:
+            parse_errors.append(f"{hp}: {exc}")
+
+    missing_required = [h for h in required_hooks if h not in registered]
+    missing_optional = [h for h in optional_hooks if h not in registered]
+    ok = not parse_errors and not missing_required
+    warning = None
+    if parse_errors:
+        warning = "; ".join(parse_errors)
+    elif missing_required:
+        warning = f"hooks.json is missing required PreToolUse hook(s): {', '.join(missing_required)}"
+    elif missing_optional:
+        warning = f"hooks.json is missing recommended hook(s): {', '.join(missing_optional)}"
+
+    return {
+        "installed": True,
+        "ok": ok,
+        "paths_checked": [str(p) for p in candidates],
+        "registered_files": registered_files,
+        "registered_hooks": sorted(registered),
+        "missing_hooks": missing_required,
+        "missing_optional_hooks": missing_optional,
+        "warning": warning,
+        "remediation": (
+            "Add pre_tool_safety.py and pre_tool_model_policy.py entries from hooks.json.example"
+            if not ok
+            else None
+        ),
+        "required": False,
+    }
+
+
 def check_platform(
     hook_path=None,
     brain_dir=None,
@@ -1590,22 +2075,31 @@ def check_platform(
     path_env=None,
     which_fn=None,
     model_policy_hook_path=None,
+    hooks_json_paths=None,
 ):
     hook_result = check_hook_contract(hook_path=hook_path, run_cmd_fn=run_cmd_fn)
     model_policy_result = check_model_policy_hook_contract(
         hook_path=model_policy_hook_path, run_cmd_fn=run_cmd_fn
     )
+    hook_scripts_result = check_hook_scripts()
+    hooks_registration_result = check_hooks_registration(hooks_json_paths=hooks_json_paths)
     artifact_result = check_artifact_dir(brain_dir=brain_dir)
     model_result = parse_model_config(config_path=model_config_path)
+    runtime_cfg_result = check_runtime_config(runtime_config_path=runtime_config_path)
     collision_result = check_skill_collisions(plugin_root=plugin_root)
-    adc_result = check_adc_quota_project(adc_path=adc_path, runtime_config_path=runtime_config_path)
+    adc_result = check_adc_quota_project(
+        adc_path=adc_path, runtime_config_path=runtime_config_path, run_cmd_fn=run_cmd_fn
+    )
     python_result = check_python_shim_precedence(path_env=path_env, which_fn=which_fn)
 
     checks = {
         "hook_contract": hook_result,
         "model_policy_hook": model_policy_result,
+        "hook_scripts": hook_scripts_result,
+        "hooks_registration": hooks_registration_result,
         "artifact_dir": artifact_result,
         "model_config": model_result,
+        "runtime_config": runtime_cfg_result,
         "skill_collisions": collision_result,
         "adc_quota_project": adc_result,
         "python_path": python_result,
@@ -1628,6 +2122,7 @@ def run_doctor(
     path_env=None,
     which_fn=None,
     model_policy_hook_path=None,
+    hooks_json_paths=None,
 ):
     deps = check_dependencies(run_cmd_fn=run_cmd_fn, include_python=include_python, import_fn=import_fn)
     platform = check_platform(
@@ -1641,14 +2136,18 @@ def run_doctor(
         path_env=path_env,
         which_fn=which_fn,
         model_policy_hook_path=model_policy_hook_path,
+        hooks_json_paths=hooks_json_paths,
     )
 
     result = dict(deps)
     result["platform"] = platform
     result["safety_hook"] = platform["hook_contract"]
     result["model_policy_hook"] = platform["model_policy_hook"]
+    result["hook_scripts"] = platform["hook_scripts"]
+    result["hooks_registration"] = platform["hooks_registration"]
     result["artifact_dir"] = platform["artifact_dir"]
     result["model_config"] = platform["model_config"]
+    result["runtime_config"] = platform["runtime_config"]
     result["skill_collisions"] = platform["skill_collisions"]
     result["adc_quota_project"] = platform["adc_quota_project"]
     result["python_path"] = platform["python_path"]
@@ -1769,7 +2268,7 @@ def ensure_secret_manager(project_id, secret_name="agystack-gh-token", secret_va
             "gcloud", "secrets", "versions", "add", secret_name,
             "--data-file=-",
             f"--project={project_id}"
-        ], check=False)
+        ], check=True, input=secret_val)
     if service_account:
         member = service_account if service_account.startswith("serviceAccount:") else f"serviceAccount:{service_account}"
         print(f"Binding roles/secretmanager.secretAccessor to {member} for {secret_name}...")
@@ -1940,6 +2439,10 @@ def write_runtime_config(project_id, region, job_name, image_tag, auth_mode="ver
         config["service_account"] = service_account
     if secrets:
         config["secrets"] = secrets
+
+    validation_errors = validate_runtime_config(config)
+    if validation_errors:
+        raise ValueError("; ".join(validation_errors))
 
     paths = target_paths or [
         Path.home() / ".gemini" / "config" / "plugins" / "agystack" / "agystack-runtime.json"
