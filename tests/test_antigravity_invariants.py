@@ -206,6 +206,7 @@ class TestAntigravityInvariants(unittest.TestCase):
             "run_workflow",
             "Gemini 4 Neon",
             "Gemini 4 Carbon",
+            "Gemini Helium",
             "Gemini 4 Hydrogen",
             "Orchestrator",
             "/teamwork",

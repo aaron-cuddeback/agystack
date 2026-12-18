@@ -117,11 +117,11 @@ Saved at `~/.gemini/config/plugins/agystack/agystack-runtime.json`, `~/.gemini/s
   "job_name": "agystack-swarm-worker",
   "image": "us-central1-docker.pkg.dev/my-gcp-project/agystack/worker:latest",
   "parallelism": 16,
-  "model": "gemini-4-hydrogen"
+  "model": "gemini-helium"
 }
 ```
 
-(`"model"` defaults to `"gemini-4-hydrogen"` or the configured `swarm workers` entry in `agystack-models.md`.)
+(`"model"` defaults to `"gemini-helium"` or the configured `swarm workers` entry in `agystack-models.md`.)
 
 ### Credentials & Security
 
@@ -199,7 +199,7 @@ Inspect any non-zero skipped test count before claiming local checks match CI. R
 Antigravity subagents and Dynamic Workflows use model tiers (`inherit`, `pro`, `flash`, `flash_lite`), while `/cloud-swarm` and native `/swarm` accept concrete model identifiers and effort suffixes.
 
 - **Universal `invoke_subagent` tiers:** `inherit` (inherits parent model), `pro` (deep reasoning and architecture), `flash` (fast exploration and generation), and `flash_lite` (lightweight scans).
-- **Flagship Antigravity models & effort suffixes:** `agystack-models.md` supports **Gemini 4 Neon** (`gemini-4-neon-{low,medium,high,xhigh}`, 512K context), **Gemini 4 Carbon** (`gemini-4-carbon-{low,medium,high}`), **Gemini 4 Hydrogen** (`gemini-4-hydrogen-{low,medium,high,xhigh}`, default on all plans), **Orchestrator** (`gemini-pro-orchestrator`, pairing a frontier planner and fast executor), and paid partner models (`Claude Opus 5.5 (thinking)`, `Claude Sonnet 5.5 (thinking)`). Legacy `gemini-4-argon-*` and `gemini-3.8-flash-*` aliases remain normalized until November 30, 2026.
+- **Flagship Antigravity models & effort suffixes:** `agystack-models.md` supports **Gemini 4 Neon** (`gemini-4-neon-{low,medium,high,xhigh}`, 512K context), **Gemini 4 Carbon** (`gemini-4-carbon-{low,medium,high}`), **Gemini Helium** (`gemini-helium-{low,medium,high,xhigh}`, 512K context, default fast execution model on all plans), **Orchestrator** (`gemini-pro-orchestrator`, pairing a frontier planner and fast executor), and paid partner models (`Claude Opus 5.5 (thinking)`, `Claude Sonnet 5.5 (thinking)`). Legacy **Gemini 4 Hydrogen** (`gemini-4-hydrogen-*`), `gemini-4-argon-*`, and `gemini-3.8-flash-*` aliases remain accepted as fallback compatibility aliases.
 
 ### Cross-Surface Boundary Translation
 
@@ -213,7 +213,7 @@ python3 "$(find .agents/plugins/agystack ~/.gemini/config/plugins/agystack ~/.ge
 
 ### Quota / Single-Tier Fallback
 
-If an account only has access to a single model tier (such as Gemini 4 Hydrogen) or encounters HTTP 429 `RESOURCE_EXHAUSTED` when spawning a `pro` or `flash` subagent via `invoke_subagent`, fall back immediately to `Model: "inherit"` so all subagents and multi-reviewer panel slots complete on the active session model without dropping coverage.
+If an account only has access to a single model tier (such as Gemini Helium or legacy Gemini 4 Hydrogen) or encounters HTTP 429 `RESOURCE_EXHAUSTED` when spawning a `pro` or `flash` subagent via `invoke_subagent`, fall back immediately to `Model: "inherit"` so all subagents and multi-reviewer panel slots complete on the active session model without dropping coverage.
 
 ## Antigravity Slash Commands & Multi-Agent Capabilities
 
@@ -225,7 +225,7 @@ Antigravity separates user-facing chat slash commands from programmatic agent to
 
 | Capability | Plan | Best For | Mechanics |
 | --- | --- | --- | --- |
-| **Orchestrator** (model mode) | Pro, Ultra, Enterprise | Day-to-day feature, bug fix, and refactor in one conversation | Frontier planner (`Gemini 4 Neon`/`Carbon`/`Claude Opus 5.5`; Enterprise pairs `Gemini 4 Carbon` High + `Gemini 4 Hydrogen` High) plans and reviews; faster executor (`Gemini 4 Hydrogen`/`Claude Sonnet 5.5`) runs tools and edits. |
+| **Orchestrator** (model mode) | Pro, Ultra, Enterprise | Day-to-day feature, bug fix, and refactor in one conversation | Frontier planner (`Gemini 4 Neon`/`Gemini 4 Carbon`/`Claude Opus 5.5`) plans and reviews; faster executor (`Gemini Helium`/legacy `Gemini 4 Hydrogen`/`Claude Sonnet 5.5`) runs tools and edits. |
 | **Subagents (`invoke_subagent`)** | All plans | Focused background delegation (`<= 8` workers, code delegates, review panels) | Passes a `Subagents` object array (`TypeName`, `Role`, `Prompt`, `Model`, `Workspace`); include multiple entries in one `invoke_subagent` call for local fan-out. |
 | **Dynamic Workflows (`/run-workflow`, `run_workflow`)** | All plans (where Dynamic Workflows are enabled) | Predictable scripted fan-out across many files/packages or staged reviewer-fixer loops | Agent writes and runs a short Python script using `agent()`, `parallel()`, `pipeline()`, `phase()`, `log()`, JSON `schema`, `workspace`, `model`, and `type_name`. |
 | **Swarm (`/swarm`)** | All plans | Broad tasks dividing cleanly across independent files, packages, or tracks with peer coordination | Coordinator splits work across named workers, `@verifier`, and `@monitor` on one shared live message board (`@mentions`). Never invoke the native `swarm` tool unprompted outside `/swarm`. |

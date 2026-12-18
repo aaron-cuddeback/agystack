@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -326,6 +327,9 @@ _CANONICAL_BASE_MODELS = {
     "carbon": "gemini-4-carbon",
     "gemini-carbon": "gemini-4-carbon",
     "gemini-4-carbon": "gemini-4-carbon",
+    "helium": "gemini-helium",
+    "gemini-helium": "gemini-helium",
+    "gemini-4-helium": "gemini-helium",
     "argon": "gemini-4-argon",
     "gemini-argon": "gemini-4-argon",
     "gemini-4-argon": "gemini-4-argon",
@@ -333,8 +337,8 @@ _CANONICAL_BASE_MODELS = {
     "hydrogen": "gemini-4-hydrogen",
     "gemini-hydrogen": "gemini-4-hydrogen",
     "gemini-4-hydrogen": "gemini-4-hydrogen",
-    "flash": "gemini-3.8-flash",
-    "gemini": "gemini-3.8-flash",
+    "flash": "gemini-helium",
+    "gemini": "gemini-helium",
     "gemini-3.8-flash": "gemini-3.8-flash",
     "pro": "gemini-3.1-pro",
     "gemini-3.1-pro": "gemini-3.1-pro",
@@ -409,14 +413,14 @@ MODEL_PRESETS: dict[str, dict[str, list[str]]] = {
         "hillclimb": ["gemini-4-carbon-high"],
         "judgment and prose": ["gemini-4-neon-high"],
         "hardest tasks": ["gemini-4-neon-xhigh"],
-        "how explorer": ["gemini-4-hydrogen-medium"],
-        "why investigators": ["gemini-4-hydrogen-medium"],
-        "reflect tooling": ["gemini-4-hydrogen-medium"],
+        "how explorer": ["gemini-helium-medium"],
+        "why investigators": ["gemini-helium-medium"],
+        "reflect tooling": ["gemini-helium-medium"],
         "reflect judgment, divergent, synthesizer": ["gemini-4-neon-high"],
-        "arena runners": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
-        "arena cross-judge pool": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"],
-        "swarm workers": ["gemini-4-hydrogen-medium"],
-        "interrogate reviewers": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-medium"],
+        "arena runners": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-high"],
+        "arena cross-judge pool": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-high"],
+        "swarm workers": ["gemini-helium-medium"],
+        "interrogate reviewers": ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-medium"],
     },
 }
 
@@ -584,6 +588,9 @@ _EFFORT_CAPABLE_TOKENS = frozenset({
     "carbon",
     "gemini-carbon",
     "gemini-4-carbon",
+    "helium",
+    "gemini-helium",
+    "gemini-4-helium",
     "argon",
     "gemini-argon",
     "gemini-4-argon",
@@ -615,7 +622,7 @@ def is_valid_model_token(raw_model: str) -> bool:
 def normalize_model_for_surface(
     raw_model: str,
     surface: str = "invoke_subagent",
-    default_model: str = "gemini-3.8-flash",
+    default_model: str = "gemini-helium",
 ) -> dict:
     cleaned = (raw_model or "").strip()
     norm_raw = cleaned.lower().replace("_", "-")
@@ -638,6 +645,7 @@ def normalize_model_for_surface(
             resolved = "pro"
         elif (
             base_model in (
+                "gemini-helium",
                 "gemini-4-hydrogen",
                 "gemini-3.8-flash",
                 "gemini-3.7-flash",
@@ -660,7 +668,7 @@ def normalize_model_for_surface(
         def_base_token, _ = _strip_effort_suffix(default_model or "")
         def_canonical = _CANONICAL_BASE_MODELS.get(def_base_token, def_base_token)
         normalized_default_model = (
-            "gemini-3.8-flash" if (not def_canonical or def_canonical == "inherit") else def_canonical
+            "gemini-helium" if (not def_canonical or def_canonical == "inherit") else def_canonical
         )
         if base_model == "inherit":
             resolved = normalized_default_model
@@ -681,6 +689,8 @@ def normalize_model_for_surface(
             resolved = "gemini-4-neon-high"
         elif base_model == "gemini-4-carbon":
             resolved = "gemini-4-carbon-high"
+        elif base_model == "gemini-helium":
+            resolved = "gemini-helium-high"
         elif base_model == "gemini-4-argon":
             resolved = "gemini-4-argon-high"
         elif base_model == "gemini-4-hydrogen":
@@ -721,8 +731,9 @@ def check_model_garden(project_id=None, region="us-central1", run_cmd_fn=None, i
         "serverless_models": [
             "gemini-4-neon",
             "gemini-4-carbon",
-            "gemini-4-argon",
+            "gemini-helium",
             "gemini-4-hydrogen",
+            "gemini-4-argon",
             "gemini-3.8-flash",
             "gemini-3.1-pro",
             "deepseek-v4.1-flash-maas",
@@ -1401,7 +1412,7 @@ def render_models_markdown(preset: str) -> str:
     lines = [
         f"# agystack model configuration ({preset} preset). One line per role.",
         "# Universal tiers: inherit, pro, flash, flash_lite",
-        "# Gemini 4 effort-balanced: gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-4-hydrogen-{low,medium,high,xhigh}",
+        "# Gemini effort-balanced: gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-helium-{low,medium,high,xhigh} (legacy: gemini-4-hydrogen-*)",
         "",
     ]
     for role in KNOWN_MODEL_ROLES:
@@ -1435,7 +1446,7 @@ def resolve_role_models(
     role: str | None = None,
     surface: str = "invoke_subagent",
     config_path: str | None = None,
-    default_model: str = "gemini-3.8-flash",
+    default_model: str = "gemini-helium",
     cwd: str | Path | None = None,
 ) -> dict:
     parsed = parse_model_config(config_path=config_path, cwd=cwd)
@@ -2038,7 +2049,7 @@ def check_hooks_registration(hooks_json_paths=None, cwd=None):
         ]
 
     required_hooks = ("pre_tool_safety.py", "pre_tool_model_policy.py")
-    optional_hooks = ("pre_tool_delegation.py", "post_tool_lint.py")
+    optional_hooks = ("pre_tool_delegation.py", "post_tool_lint.py", "session_start_drift_check.py")
     existing = [p for p in candidates if p.is_file()]
     if not existing:
         return {
@@ -2594,6 +2605,272 @@ def run_provisioning(
         "secrets": configured_secrets if configured_secrets else None,
     }
 
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        if (repo_root / "tools" / "guardrails" / "win_compat.py").is_file():
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            from tools.guardrails import win_compat  # type: ignore
+
+            return bool(win_compat.is_link_or_junction(path))
+    except Exception:
+        pass
+    is_junc = getattr(os.path, "isjunction", None)
+    try:
+        if callable(is_junc) and bool(is_junc(path)):
+            return True
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        if reparse_tag == mount_tag:
+            return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _resolve_bootstrap_plugin_root(plugin_root: str | Path | None = None) -> Path:
+    if plugin_root is not None:
+        return Path(plugin_root).expanduser().resolve()
+    script_parent = Path(__file__).resolve().parents[3]
+    if (script_parent / "skills" / "setup-agystack" / "scripts" / "setup_runtime.py").is_file():
+        return script_parent
+    return Path.cwd().resolve()
+
+
+def build_global_agystack_hooks(plugin_root: Path) -> dict:
+    root = plugin_root.resolve()
+    delegation = root / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_delegation.py"
+    safety = root / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_safety.py"
+    model_policy = root / "skills" / "setup-agystack" / "scripts" / "pre_tool_model_policy.py"
+    post_lint = root / "skills" / "poteto-mode" / "scripts" / "hooks" / "post_tool_lint.py"
+    session_drift = root / "skills" / "setup-agystack" / "scripts" / "session_start_drift_check.py"
+
+    hooks_doc: dict = {}
+    if delegation.is_file():
+        hooks_doc["agystack-delegation"] = {
+            "PreToolUse": [
+                {
+                    "matcher": "write_to_file|replace_file_content",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'python3 "{delegation}"',
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        }
+    if safety.is_file():
+        hooks_doc["agystack-safety"] = {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'python3 "{safety}"',
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        }
+    if model_policy.is_file():
+        hooks_doc["agystack-model-policy"] = {
+            "PreToolUse": [
+                {
+                    "matcher": "invoke_subagent",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'python3 "{model_policy}"',
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        }
+    if post_lint.is_file():
+        hooks_doc["agystack-formatter"] = {
+            "PostToolUse": [
+                {
+                    "matcher": "write_to_file|replace_file_content|multi_replace_file_content",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'python3 "{post_lint}"',
+                            "timeout": 15,
+                        }
+                    ],
+                }
+            ]
+        }
+    if session_drift.is_file():
+        hooks_doc["agystack-session-drift"] = {
+            "SessionStart": [
+                {
+                    "type": "command",
+                    "command": f'python3 "{session_drift}"',
+                    "timeout": 5,
+                }
+            ]
+        }
+    return hooks_doc
+
+
+def _refuse_symlink_chain(paths: list[Path]) -> None:
+    for candidate in paths:
+        if _is_link_or_junction(candidate):
+            raise ValueError(f"Refusing symlinked Antigravity config path: {candidate}")
+
+
+def install_global_hooks(
+    plugin_root: str | Path | None = None,
+    *,
+    home: str | Path | None = None,
+) -> dict:
+    resolved_root = _resolve_bootstrap_plugin_root(plugin_root)
+    resolved_home = (Path(home).expanduser() if home is not None else Path.home()).resolve()
+    gemini_dir = resolved_home / ".gemini"
+    config_dir = gemini_dir / "config"
+    hooks_path = config_dir / "hooks.json"
+    _refuse_symlink_chain([gemini_dir, config_dir, hooks_path])
+
+    existing: dict = {}
+    if hooks_path.exists():
+        if not hooks_path.is_file():
+            raise ValueError(f"hooks.json must be a regular file: {hooks_path}")
+        try:
+            parsed = json.loads(hooks_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Existing {hooks_path} contains invalid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Existing {hooks_path} must be a JSON object")
+        existing = dict(parsed)
+
+    agystack_hooks = build_global_agystack_hooks(resolved_root)
+    merged = {**existing, **agystack_hooks}
+    serialized = json.dumps(merged, indent=2) + "\n"
+    changed = (not hooks_path.is_file()) or (hooks_path.read_text(encoding="utf-8") != serialized)
+    if changed:
+        _atomic_write_text(hooks_path, serialized)
+    return {
+        "ok": True,
+        "path": str(hooks_path),
+        "changed": changed,
+        "hooks_registered": sorted(agystack_hooks.keys()),
+    }
+
+
+def bootstrap_local_environment(
+    *,
+    home: str | Path | None = None,
+    plugin_root: str | Path | None = None,
+    preset: str = "universal",
+    project_id: str | None = None,
+    region: str = "us-central1",
+    bucket_name: str | None = None,
+    job_name: str = "agystack-swarm-worker",
+    runtime_mode: str = "local",
+    model: str = "gemini-helium",
+    force: bool = False,
+) -> dict:
+    """Idempotently bootstrap agystack models, non-secret runtime config, and hooks for fresh VMs."""
+    if not is_valid_model_token(model):
+        raise ValueError(f"Invalid --model token for bootstrap: {model!r}")
+    cleaned_region = (region or "").strip()
+    if not cleaned_region or cleaned_region.lower() == "global":
+        raise ValueError(
+            f"Invalid --region {region!r} for Artifact Registry / Cloud Run; pass a regional location such as 'us-central1'."
+        )
+
+    resolved_root = _resolve_bootstrap_plugin_root(plugin_root)
+    resolved_home = (Path(home).expanduser() if home is not None else Path.home()).resolve()
+    gemini_dir = resolved_home / ".gemini"
+    config_dir = gemini_dir / "config"
+    plugins_dir = config_dir / "plugins"
+    plugin_cfg_dir = plugins_dir / "agystack"
+    models_target = plugin_cfg_dir / "agystack-models.md"
+    runtime_target = plugin_cfg_dir / "agystack-runtime.json"
+    _refuse_symlink_chain(
+        [gemini_dir, config_dir, plugins_dir, plugin_cfg_dir, models_target, runtime_target]
+    )
+
+    if force or not models_target.is_file():
+        models_res = write_models_config(preset, models_target)
+        models_action = "written"
+    else:
+        parsed_existing = parse_model_config(config_path=str(models_target))
+        if parsed_existing.get("ok"):
+            models_res = {
+                "ok": True,
+                "preset": preset,
+                "path": str(models_target),
+                "roles_count": len(parsed_existing.get("roles") or {}),
+            }
+            models_action = "preserved"
+        else:
+            models_res = write_models_config(preset, models_target)
+            models_action = "repaired"
+
+    hooks_res = install_global_hooks(plugin_root=resolved_root, home=resolved_home)
+
+    eff_project = (
+        (project_id or "").strip()
+        or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+        or os.environ.get("CLOUDSDK_CORE_PROJECT", "").strip()
+    )
+    runtime_action = "skipped_no_project"
+    runtime_path_str: str | None = None
+    if eff_project:
+        eff_bucket = (bucket_name or "").strip() or f"{eff_project}-swarm-results"
+        eff_image = f"{cleaned_region}-docker.pkg.dev/{eff_project}/agystack/worker:latest"
+        runtime_doc = {
+            "runtime": runtime_mode if runtime_mode in ("local", "cloud-run") else "local",
+            "project_id": eff_project,
+            "region": cleaned_region,
+            "job_name": job_name,
+            "image": eff_image,
+            "parallelism": 16,
+            "model": model,
+            "auth_mode": "vertex",
+            "vertex_location": "global",
+            "gcs_bucket": eff_bucket,
+        }
+        val_errors = validate_runtime_config(runtime_doc)
+        if val_errors:
+            raise ValueError("; ".join(val_errors))
+        if force or not runtime_target.is_file():
+            _atomic_write_text(runtime_target, json.dumps(runtime_doc, indent=2) + "\n")
+            runtime_action = "written"
+        else:
+            existing_rt = check_runtime_config(runtime_config_path=str(runtime_target))
+            if existing_rt.get("ok"):
+                runtime_action = "preserved"
+            else:
+                _atomic_write_text(runtime_target, json.dumps(runtime_doc, indent=2) + "\n")
+                runtime_action = "repaired"
+        runtime_path_str = str(runtime_target)
+
+    return {
+        "ok": True,
+        "home": str(resolved_home),
+        "plugin_root": str(resolved_root),
+        "models": {**models_res, "action": models_action},
+        "hooks": hooks_res,
+        "runtime": {
+            "action": runtime_action,
+            "path": runtime_path_str,
+            "project_id": eff_project or None,
+        },
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="AgyStack Runtime Setup Helper")
     parser.add_argument("--doctor", action="store_true", help="Check dependencies and Antigravity platform health and report status")
@@ -2613,8 +2890,29 @@ def main():
     parser.add_argument("--role", type=str, default=None, help="Specific role key to resolve with --resolve-models")
     parser.add_argument("--surface", choices=["invoke_subagent", "cloud_swarm", "native_swarm"], default="invoke_subagent", help="Target tool surface for --resolve-models")
     parser.add_argument("--models-config", type=str, default=None, help="Explicit path to agystack-models.md for --resolve-models")
+    parser.add_argument("--bootstrap-local", action="store_true", help="Idempotently bootstrap agystack models, global hooks (including SessionStart drift check), and optional non-secret runtime config")
+    parser.add_argument("--home", type=str, default=None, help="Target home directory for --bootstrap-local (defaults to current user home)")
+    parser.add_argument("--runtime", choices=["local", "cloud-run"], default="local", help="Runtime mode recorded by --bootstrap-local when a project is configured")
+    parser.add_argument("--model", type=str, default="gemini-helium", help="Default swarm model recorded by --bootstrap-local when writing agystack-runtime.json")
+    parser.add_argument("--job-name", type=str, default="agystack-swarm-worker", help="Cloud Run job name recorded by --bootstrap-local")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing agystack-models.md / agystack-runtime.json during --bootstrap-local")
 
     args = parser.parse_args()
+
+    if args.bootstrap_local:
+        res = bootstrap_local_environment(
+            home=args.home,
+            preset=args.preset or "universal",
+            project_id=args.project,
+            region=args.region,
+            bucket_name=args.bucket,
+            job_name=args.job_name,
+            runtime_mode=args.runtime,
+            model=args.model,
+            force=args.force,
+        )
+        print(json.dumps(res, indent=2))
+        sys.exit(0)
 
     if args.preset:
         res = write_models_config(args.preset, args.models_output)

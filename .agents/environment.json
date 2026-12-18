@@ -1,0 +1,3 @@
+{
+  "install": "python3 skills/setup-agystack/scripts/setup_runtime.py --bootstrap-local && python3 tools/guardrails/bootstrap_guardrails.py --repo-root ."
+}

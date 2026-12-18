@@ -861,7 +861,7 @@ def _drive_runtime_and_model_policy(
         cwd=REPO_ROOT,
         env=env,
     )
-    assert res_cs.returncode == 0 and json.loads(res_cs.stdout)["resolved"] == ["gemini-4-hydrogen"]
+    assert res_cs.returncode == 0 and json.loads(res_cs.stdout)["resolved"] == ["gemini-helium"]
 
     res_ns = _run(
         [
@@ -878,8 +878,38 @@ def _drive_runtime_and_model_policy(
         cwd=REPO_ROOT,
         env=env,
     )
-    assert res_ns.returncode == 0 and json.loads(res_ns.stdout)["resolved"] == ["gemini-4-hydrogen-medium"]
+    assert res_ns.returncode == 0 and json.loads(res_ns.stdout)["resolved"] == ["gemini-helium-medium"]
     lines.append("[setup_runtime] presets + cross-surface model resolution OK")
+    passed += 1
+
+    # Verify idempotent --bootstrap-local and SessionStart drift hook in isolated HOME
+    boot_home = casc_path.parent / "boot_home"
+    boot_home.mkdir(parents=True, exist_ok=True)
+    for run_idx in range(2):
+        boot_res = _run(
+            [
+                sys.executable,
+                setup_script,
+                "--bootstrap-local",
+                "--home",
+                str(boot_home),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+        )
+        assert boot_res.returncode == 0, f"bootstrap run {run_idx + 1} failed: {boot_res.stderr}"
+        boot_payload = json.loads(boot_res.stdout)
+        assert boot_payload.get("ok") is True
+    drift_script = str(REPO_ROOT / "skills/setup-agystack/scripts/session_start_drift_check.py")
+    boot_env = dict(env, HOME=str(boot_home))
+    drift_ok = _run(
+        [sys.executable, drift_script],
+        cwd=boot_home,
+        env=boot_env,
+        stdin_text=json.dumps({"cwd": str(boot_home), "hookEventName": "SessionStart"}),
+    )
+    assert drift_ok.returncode == 0 and json.loads(drift_ok.stdout) == {}
+    lines.append("[setup_runtime] --bootstrap-local idempotent + SessionStart drift hook OK")
     passed += 1
 
     hook_env = dict(env, AGYSTACK_MODELS_PATH=str(casc_path))
