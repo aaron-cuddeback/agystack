@@ -1099,12 +1099,16 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             "gemini-4-argon",
         )
         self.assertEqual(
+            setup_runtime.normalize_model_for_surface("gemini-helium-medium", "cloud_swarm")["resolved"],
+            "gemini-helium",
+        )
+        self.assertEqual(
             setup_runtime.normalize_model_for_surface("gemini-4-hydrogen-medium", "cloud_swarm")["resolved"],
             "gemini-4-hydrogen",
         )
         self.assertEqual(
             setup_runtime.normalize_model_for_surface("orchestrator", "cloud_swarm")["resolved"],
-            "gemini-3.8-flash",
+            "gemini-helium",
         )
         self.assertEqual(
             setup_runtime.normalize_model_for_surface(
@@ -1130,6 +1134,14 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
             "gemini-4-carbon-medium",
         )
         self.assertEqual(
+            setup_runtime.normalize_model_for_surface("helium", "native_swarm")["resolved"],
+            "gemini-helium-high",
+        )
+        self.assertEqual(
+            setup_runtime.normalize_model_for_surface("gemini-helium-xhigh", "native_swarm")["resolved"],
+            "gemini-helium-xhigh",
+        )
+        self.assertEqual(
             setup_runtime.normalize_model_for_surface("argon", "native_swarm")["resolved"],
             "gemini-4-argon-high",
         )
@@ -1139,7 +1151,7 @@ class TestSetupRuntimeProvisioner(unittest.TestCase):
         )
         self.assertEqual(
             setup_runtime.normalize_model_for_surface("flash", "native_swarm")["resolved"],
-            "gemini-3.8-flash-high",
+            "gemini-helium-high",
         )
         self.assertEqual(
             setup_runtime.normalize_model_for_surface("orchestrator", "native_swarm")["resolved"],
@@ -1540,11 +1552,11 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
         )
         self.assertEqual(
             setup_runtime.MODEL_PRESETS["cascaded"]["swarm workers"],
-            ["gemini-4-hydrogen-medium"],
+            ["gemini-helium-medium"],
         )
         self.assertEqual(
             setup_runtime.MODEL_PRESETS["cascaded"]["interrogate reviewers"],
-            ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-medium"],
+            ["gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-medium"],
         )
 
     def test_is_valid_model_token(self):
@@ -1795,7 +1807,7 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
                     surface="cloud_swarm",
                     config_path=str(cascaded_file),
                 )["resolved"],
-                ["gemini-4-hydrogen"],
+                ["gemini-helium"],
             )
             self.assertEqual(
                 setup_runtime.resolve_role_models(
@@ -1936,7 +1948,7 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
                 role="swarm workers", surface="cloud_swarm", config_path=str(partial)
             )
             self.assertTrue(swarm_cloud["ok"], swarm_cloud.get("error"))
-            self.assertEqual(swarm_cloud["resolved"], ["gemini-3.8-flash"])
+            self.assertEqual(swarm_cloud["resolved"], ["gemini-helium"])
 
             all_roles = setup_runtime.resolve_role_models(
                 surface="invoke_subagent", config_path=str(partial)

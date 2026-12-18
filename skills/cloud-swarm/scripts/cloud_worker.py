@@ -869,6 +869,9 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
         "carbon": "gemini-4-carbon",
         "gemini-carbon": "gemini-4-carbon",
         "gemini-4-carbon": "gemini-4-carbon",
+        "helium": "gemini-helium",
+        "gemini-helium": "gemini-helium",
+        "gemini-4-helium": "gemini-helium",
         "argon": "gemini-4-argon",
         "gemini-argon": "gemini-4-argon",
         "gemini-4-argon": "gemini-4-argon",
@@ -876,11 +879,11 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
         "hydrogen": "gemini-4-hydrogen",
         "gemini-hydrogen": "gemini-4-hydrogen",
         "gemini-4-hydrogen": "gemini-4-hydrogen",
-        "flash": "gemini-3.8-flash",
+        "flash": "gemini-helium",
         "pro": "gemini-3.1-pro",
         "flash_lite": "gemini-3.1-flash-lite",
         "flash-lite": "gemini-3.1-flash-lite",
-        "gemini": "gemini-3.8-flash",
+        "gemini": "gemini-helium",
         "deepseek": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-flash": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
         "deepseek-4.1": "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas",
@@ -894,7 +897,7 @@ def resolve_worker_model(raw_model: Optional[str] = None, task_item: Any = None)
 
     norm_default = stripped_default.lower()
     if norm_default.replace("_", "-") in inherit_tokens:
-        default_model = "gemini-3.8-flash"
+        default_model = "gemini-helium"
     elif norm_default in concrete_aliases:
         default_model = concrete_aliases[norm_default]
     elif norm_default.replace("_", "-") in concrete_aliases:
@@ -953,7 +956,9 @@ def _resolve_worker_vertex_location(resolved_model: str, location: Optional[str]
     explicit = _is_explicit_vertex_location()
     candidate = (location or os.environ.get("VERTEXAI_LOCATION") or "").strip()
 
-    if is_deepseek_model(resolved_model) or resolved_model.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")):
+    if is_deepseek_model(resolved_model) or resolved_model.lower().startswith(
+        ("gemini-2.5", "gemini-3", "gemini-4", "gemini-helium", "gemini-neon", "gemini-carbon", "gemini-hydrogen")
+    ):
         if explicit and candidate:
             return candidate
         return "global"

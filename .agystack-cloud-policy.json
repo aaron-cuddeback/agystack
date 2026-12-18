@@ -7,9 +7,10 @@
     "aaron-cuddeback/agystack"
   ],
   "allowed_models": [
-    "gemini-4-hydrogen",
+    "gemini-helium",
     "gemini-4-neon",
     "gemini-4-carbon",
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "inherit"
   ]

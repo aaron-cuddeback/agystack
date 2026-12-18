@@ -50,17 +50,17 @@ Complete deployment end-to-end instead of leaving manual steps for the user.
 List the models accepted across `invoke_subagent`, `cloud_dispatch.py`, and native `swarm`. Query resolved tiers for any surface via `python3 "$SETUP_RUNTIME" --resolve-models --surface invoke_subagent` (see [antigravity-tools.md](../poteto-mode/references/antigravity-tools.md#models)).
 
 - **Local `invoke_subagent` tiers:** `inherit` (or `auto`, inherits parent chat model), `pro`, `flash`, and `flash_lite`.
-- **Gemini 4 effort-balanced identifiers:** `gemini-4-neon-{low,medium,high,xhigh}` (512K context), `gemini-4-carbon-{low,medium,high}`, and `gemini-4-hydrogen-{low,medium,high,xhigh}`.
-- **Orchestrator & partner models:** **Orchestrator** (`gemini-pro-orchestrator`) pairs a frontier planner (`Gemini 4 Neon`, `Gemini 4 Carbon`, or `Claude Opus 5.5`; Enterprise pairs `Gemini 4 Carbon` High and `Gemini 4 Hydrogen` High) with a fast executor (`Gemini 4 Hydrogen` or `Claude Sonnet 5.5`). Paid plans also support `Claude Opus 5.5 (thinking)` and `Claude Sonnet 5.5 (thinking)`.
-- **Deprecated models (leaving November 30, 2026):** `gemini-4-argon-*`, `gemini-3.8-flash-*`, `Claude 4.6`, and `GPT-OSS-120b`.
-- **Cloud Run tiers (`cloud_dispatch.py`):** Tier 1 serverless MaaS (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `deepseek-v4.1-flash`, legacy `gemini-4-argon`, `gemini-3.8-flash`), Tier 2 gated partner MaaS (`claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-opus`; requires one-time console agreement), and Tier 3 dedicated GPU (`glm-5-3-flash`, `llama-3.3-70b`).
+- **Gemini effort-balanced identifiers:** `gemini-4-neon-{low,medium,high,xhigh}` (512K context), `gemini-4-carbon-{low,medium,high}`, and `gemini-helium-{low,medium,high,xhigh}` (512K context, default fast execution model).
+- **Orchestrator & partner models:** **Orchestrator** (`gemini-pro-orchestrator`) pairs a frontier planner (`Gemini Neon`, `Gemini Carbon`, or `Claude Opus 5.5`) with a fast executor (`Gemini Helium`, legacy `Gemini Hydrogen`, or `Claude Sonnet 5.5`). Paid plans also support `Claude Opus 5.5 (thinking)` and `Claude Sonnet 5.5 (thinking)`.
+- **Legacy & deprecated models:** `gemini-4-hydrogen-*` remains accepted as a legacy fallback; `gemini-4-argon-*`, `gemini-3.8-flash-*`, `Claude 4.6`, and `GPT-OSS-120b` are deprecated.
+- **Cloud Run tiers (`cloud_dispatch.py`):** Tier 1 serverless MaaS (`gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`, legacy `gemini-4-hydrogen`, `deepseek-v4.1-flash`, legacy `gemini-4-argon`, `gemini-3.8-flash`), Tier 2 gated partner MaaS (`claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-opus`; requires one-time console agreement), and Tier 3 dedicated GPU (`glm-5-3-flash`, `llama-3.3-70b`).
 
 ### 3. Load current state
 
 Read `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` if present; otherwise start from defaults. Present both presets or allow per-role overrides:
 
 - **Preset 1: Universal Tiers (Default).** Assigns `inherit`, `flash`, and `pro` so sessions on any active parent model work without model assumptions.
-- **Preset 2: Gemini 4 Effort-Balanced (Neon / Carbon / Hydrogen).** Assigns Gemini 4 effort-suffixed identifiers, which `setup_runtime.py` maps per tool surface.
+- **Preset 2: Gemini Effort-Balanced (Neon / Carbon / Helium).** Assigns Gemini effort-suffixed identifiers, which `setup_runtime.py` maps per tool surface.
 
 ### 4. Map and confirm
 
@@ -70,14 +70,14 @@ Show every role with its model assignment and confirm:
 
 ### 5. Write the model rule
 
-Write the chosen preset with `setup_runtime.py` instead of hand-editing role lines. Pass `--models-output .agents/plugins/agystack/agystack-models.md` for workspace-local installs, or omit it for `~/.gemini/config/plugins/agystack/agystack-models.md`.
+Write the chosen preset with `setup_runtime.py` instead of hand-editing role lines. Pass `--models-output .agents/plugins/agystack/agystack-models.md` for workspace-local installs, or omit it for `~/.gemini/config/plugins/agystack/agystack-models.md`. For non-interactive project or VM bootstrap (models, runtime config, and lifecycle hooks including `SessionStart` drift checks), run `setup_runtime.py --bootstrap-local`.
 
 **Preset 1: Universal Tiers (Default):**
 
 ```
 # agystack model configuration (universal preset). One line per role.
 # Universal tiers: inherit, pro, flash, flash_lite
-# Gemini 4 effort-balanced: gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-4-hydrogen-{low,medium,high,xhigh}
+# Gemini effort-balanced: gemini-4-neon-{low,medium,high,xhigh}, gemini-4-carbon-{low,medium,high}, gemini-helium-{low,medium,high,xhigh} (legacy: gemini-4-hydrogen-*)
 
 feature, refactoring: inherit
 bug-fix: inherit
@@ -95,7 +95,7 @@ swarm workers: flash
 interrogate reviewers: inherit, flash, pro
 ```
 
-**Preset 2: Gemini 4 Effort-Balanced (Neon / Carbon / Hydrogen):**
+**Preset 2: Gemini Effort-Balanced (Neon / Carbon / Helium):**
 
 ```
 feature, refactoring: gemini-4-neon-high
@@ -104,20 +104,22 @@ perf-issue: gemini-4-carbon-high
 hillclimb: gemini-4-carbon-high
 judgment and prose: gemini-4-neon-high
 hardest tasks: gemini-4-neon-xhigh
-how explorer: gemini-4-hydrogen-medium
-why investigators: gemini-4-hydrogen-medium
-reflect tooling: gemini-4-hydrogen-medium
+how explorer: gemini-helium-medium
+why investigators: gemini-helium-medium
+reflect tooling: gemini-helium-medium
 reflect judgment, divergent, synthesizer: gemini-4-neon-high
-arena runners: gemini-4-neon-high, gemini-4-carbon-high, gemini-4-hydrogen-high
-arena cross-judge pool: gemini-4-neon-high, gemini-4-carbon-high, gemini-4-hydrogen-high
-swarm workers: gemini-4-hydrogen-medium
-interrogate reviewers: gemini-4-neon-high, gemini-4-carbon-high, gemini-4-hydrogen-medium
+arena runners: gemini-4-neon-high, gemini-4-carbon-high, gemini-helium-high
+arena cross-judge pool: gemini-4-neon-high, gemini-4-carbon-high, gemini-helium-high
+swarm workers: gemini-helium-medium
+interrogate reviewers: gemini-4-neon-high, gemini-4-carbon-high, gemini-helium-medium
 ```
 
 ```bash
 python3 "$SETUP_RUNTIME" --preset universal
 # Or Preset 2:
 python3 "$SETUP_RUNTIME" --preset cascaded
+# Non-interactive project / fresh-VM bootstrap (idempotent):
+python3 "$SETUP_RUNTIME" --bootstrap-local
 # Workspace-local install:
 python3 "$SETUP_RUNTIME" --preset universal --models-output .agents/plugins/agystack/agystack-models.md
 # Query resolved tiers for invoke_subagent:

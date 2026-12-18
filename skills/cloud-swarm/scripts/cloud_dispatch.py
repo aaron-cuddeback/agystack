@@ -1312,13 +1312,24 @@ def _urlopen_with_backoff(
     raise AssertionError("unreachable")
 
 
+_GLOBAL_GEMINI_PREFIXES = (
+    "gemini-2.5",
+    "gemini-3",
+    "gemini-4",
+    "gemini-helium",
+    "gemini-neon",
+    "gemini-carbon",
+    "gemini-hydrogen",
+)
+
+
 def _default_location_for_model(model_name: Optional[str], region: str) -> str:
     cleaned = model_name.strip() if isinstance(model_name, str) else ""
     reg = region.strip() if isinstance(region, str) else ""
     non_global_region = reg if (reg and reg != "global") else ""
     if is_partner_model and is_partner_model(cleaned):
         return non_global_region or "us-east5"
-    if cleaned and (cleaned.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in cleaned.lower()):
+    if cleaned and (cleaned.lower().startswith(_GLOBAL_GEMINI_PREFIXES) or "deepseek" in cleaned.lower()):
         return "global"
     return non_global_region or "us-central1"
 
@@ -1339,7 +1350,7 @@ def _resolve_vertex_target_location(
             return vloc
         return non_global_region or "us-east5"
 
-    if cleaned and (cleaned.lower().startswith(("gemini-2.5", "gemini-3", "gemini-4")) or "deepseek" in cleaned.lower()):
+    if cleaned and (cleaned.lower().startswith(_GLOBAL_GEMINI_PREFIXES) or "deepseek" in cleaned.lower()):
         if explicit_vertex_location and vloc:
             return vloc
         return "global"
@@ -1519,7 +1530,7 @@ def run_preflight(
             raise RuntimeError(
                 f"Model '{cand_model}' is a Tier 3 open-weights model requiring a dedicated GPU cluster endpoint.\n"
                 "Serverless Cloud Run swarms cannot dispatch directly to deploy-only models without an active dedicated endpoint.\n"
-                "Recommended Tier 1 zero-friction alternatives: gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, deepseek-v4.1-flash."
+                "Recommended Tier 1 zero-friction alternatives: gemini-4-neon, gemini-4-carbon, gemini-helium, gemini-4-hydrogen, deepseek-v4.1-flash."
             )
 
     if not dry_run and runtime == "cloud-run" and not gcs_bucket:
@@ -1839,7 +1850,7 @@ def resolve_swarm_model(
         role_model = _resolve_configured_swarm_model(agystack_models_path=agystack_models_path)
         chosen = role_model or (runtime_model.strip() if runtime_model and runtime_model.strip() else "inherit")
 
-    default_model = parent or "gemini-3.8-flash"
+    default_model = parent or "gemini-helium"
     setup_rt = _import_setup_runtime()
     return setup_rt.normalize_model_for_surface(
         chosen,
@@ -2344,7 +2355,8 @@ Vertex AI Model Garden Tiers for Cloud Swarms:
 Tier 1: Native MaaS (Instant Serverless, Zero Forms)
   - gemini-4-neon               Global Vertex AI endpoint, frontier reasoning & coding (512K context)
   - gemini-4-carbon             Global Vertex AI endpoint, frontier reasoning & systems engineering
-  - gemini-4-hydrogen           Global Vertex AI endpoint, high-speed execution & verification
+  - gemini-helium               Global Vertex AI endpoint, default fast execution & verification (512K context)
+  - gemini-4-hydrogen           Global Vertex AI endpoint (legacy fallback; succeeded by gemini-helium)
   - gemini-4-argon              Global Vertex AI endpoint (legacy; deprecated Nov 30, 2026)
   - gemini-3.8-flash            Global Vertex AI endpoint (legacy; deprecated Nov 30, 2026)
   - gemini-3.1-pro              Global Vertex AI endpoint, high capability

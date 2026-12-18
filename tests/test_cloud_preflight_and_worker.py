@@ -804,7 +804,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
                         dry_run=False,
                     )
                 self.assertIn("Tier 3 open-weights model requiring a dedicated GPU cluster endpoint", str(ctx.exception))
-                self.assertIn("gemini-4-neon, gemini-4-carbon, gemini-4-hydrogen, deepseek-v4.1-flash", str(ctx.exception))
+                self.assertIn("gemini-4-neon, gemini-4-carbon, gemini-helium, gemini-4-hydrogen, deepseek-v4.1-flash", str(ctx.exception))
 
     def test_cloud_dispatch_list_models_flag(self):
         import cloud_dispatch
@@ -819,6 +819,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
             self.assertIn("llama-3.3-70b", out)
             self.assertIn("gemini-4-neon", out)
             self.assertIn("gemini-4-carbon", out)
+            self.assertIn("gemini-helium", out)
             self.assertIn("gemini-4-argon", out)
             self.assertIn("gemini-4-hydrogen", out)
             self.assertIn("deepseek-v4.1-flash", out)
@@ -856,13 +857,17 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
     def test_resolve_swarm_model_tier_mappings(self):
         # Tiers map to concrete Cloud Run / Vertex AI models
         self.assertEqual(resolve_swarm_model(cli_model="pro"), "gemini-3.1-pro")
-        self.assertEqual(resolve_swarm_model(cli_model="flash"), "gemini-3.8-flash")
+        self.assertEqual(resolve_swarm_model(cli_model="flash"), "gemini-helium")
         self.assertEqual(resolve_swarm_model(cli_model="flash_lite"), "gemini-3.1-flash-lite")
         self.assertEqual(resolve_swarm_model(cli_model="flash-lite"), "gemini-3.1-flash-lite")
-        self.assertEqual(resolve_swarm_model(cli_model="inherit"), "gemini-3.8-flash")
-        self.assertEqual(resolve_swarm_model(cli_model="auto"), "gemini-3.8-flash")
-        self.assertEqual(resolve_swarm_model(cli_model="inherit-parent"), "gemini-3.8-flash")
-        self.assertEqual(resolve_swarm_model(cli_model="inherit_parent"), "gemini-3.8-flash")
+        self.assertEqual(resolve_swarm_model(cli_model="inherit"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="auto"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="inherit-parent"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="inherit_parent"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="helium"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="gemini-helium"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="gemini-4-helium"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="gemini-helium-xhigh"), "gemini-helium")
         self.assertEqual(resolve_swarm_model(cli_model="argon"), "gemini-4-argon")
         self.assertEqual(resolve_swarm_model(cli_model="gemini-argon"), "gemini-4-argon")
         self.assertEqual(resolve_swarm_model(cli_model="gemini-4-argon-high"), "gemini-4-argon")
@@ -876,12 +881,15 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         self.assertEqual(resolve_swarm_model(cli_model="hydrogen"), "gemini-4-hydrogen")
         self.assertEqual(resolve_swarm_model(cli_model="gemini-4-hydrogen-medium"), "gemini-4-hydrogen")
         self.assertEqual(resolve_swarm_model(cli_model="gemini-3.8-flash-high"), "gemini-3.8-flash")
-        self.assertEqual(resolve_swarm_model(cli_model="orchestrator"), "gemini-3.8-flash")
-        self.assertEqual(resolve_swarm_model(cli_model="gemini-pro-orchestrator-g1-pro"), "gemini-3.8-flash")
-        self.assertEqual(resolve_swarm_model(cli_model="gemini-pro-orchestrator-neon"), "gemini-3.8-flash")
-        self.assertEqual(resolve_swarm_model(cli_model="gemini"), "gemini-3.8-flash")
+        self.assertEqual(resolve_swarm_model(cli_model="orchestrator"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="gemini-pro-orchestrator-g1-pro"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="gemini-pro-orchestrator-neon"), "gemini-helium")
+        self.assertEqual(resolve_swarm_model(cli_model="gemini"), "gemini-helium")
         self.assertEqual(resolve_swarm_model(cli_model="deepseek"), "deepseek-v4.1-flash")
         self.assertEqual(resolve_swarm_model(cli_model="deepseek-flash"), "deepseek-v4.1-flash")
+        self.assertEqual(cloud_worker.resolve_worker_model("helium"), "gemini-helium")
+        self.assertEqual(cloud_worker.resolve_worker_model("gemini-4-helium"), "gemini-helium")
+        self.assertEqual(cloud_worker.resolve_worker_model("gemini-helium-xhigh"), "gemini-helium")
         self.assertEqual(cloud_worker.resolve_worker_model("argon"), "gemini-4-argon")
         self.assertEqual(cloud_worker.resolve_worker_model("gemini-4-argon-high"), "gemini-4-argon")
         self.assertEqual(cloud_worker.resolve_worker_model("neon"), "gemini-4-neon")
@@ -894,9 +902,9 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         self.assertEqual(cloud_worker.resolve_worker_model("hydrogen"), "gemini-4-hydrogen")
         self.assertEqual(cloud_worker.resolve_worker_model("gemini-4-hydrogen-medium"), "gemini-4-hydrogen")
         self.assertEqual(cloud_worker.resolve_worker_model("gemini-3.8-flash-high"), "gemini-3.8-flash")
-        self.assertEqual(cloud_worker.resolve_worker_model("orchestrator"), "gemini-3.8-flash")
-        self.assertEqual(cloud_worker.resolve_worker_model("gemini-pro-orchestrator-g1-pro"), "gemini-3.8-flash")
-        self.assertEqual(cloud_worker.resolve_worker_model("gemini-pro-orchestrator-neon"), "gemini-3.8-flash")
+        self.assertEqual(cloud_worker.resolve_worker_model("orchestrator"), "gemini-helium")
+        self.assertEqual(cloud_worker.resolve_worker_model("gemini-pro-orchestrator-g1-pro"), "gemini-helium")
+        self.assertEqual(cloud_worker.resolve_worker_model("gemini-pro-orchestrator-neon"), "gemini-helium")
         self.assertEqual(cloud_worker.resolve_worker_model("deepseek"), "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas")
         self.assertEqual(cloud_worker.resolve_worker_model("deepseek-flash"), "publishers/deepseek-ai/models/deepseek-v4.1-flash-maas")
 
@@ -918,14 +926,14 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
             self.assertEqual(resolve_swarm_model(cli_model="inherit"), "gemini-2.5-flash")
         self.assertEqual(
             resolve_swarm_model(cli_model="inherit", parent_model="gemini-pro-orchestrator"),
-            "gemini-3.8-flash",
+            "gemini-helium",
         )
         self.assertEqual(
             resolve_swarm_model(cli_model="inherit", parent_model="gemini-pro-orchestrator-carbon"),
-            "gemini-3.8-flash",
+            "gemini-helium",
         )
         with patch.dict(os.environ, {"ANTIGRAVITY_MODEL": "gemini-pro-orchestrator-carbon"}):
-            self.assertEqual(resolve_swarm_model(cli_model="inherit"), "gemini-3.8-flash")
+            self.assertEqual(resolve_swarm_model(cli_model="inherit"), "gemini-helium")
 
     def test_resolve_swarm_model_runtime_config_and_agystack_models(self):
         # Explicit model in runtime config
@@ -965,7 +973,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
             env_clean = {k: v for k, v in os.environ.items() if k not in ("ANTIGRAVITY_MODEL", "ACTIVE_PARENT_MODEL", "GEMINI_MODEL")}
             with patch.dict(os.environ, env_clean, clear=True):
                 resolved = resolve_swarm_model(runtime_model="inherit", agystack_models_path=comment_file)
-                self.assertEqual(resolved, "gemini-3.8-flash")
+                self.assertEqual(resolved, "gemini-helium")
         finally:
             comment_file.unlink(missing_ok=True)
 
@@ -1027,9 +1035,9 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
 
         # 3. Raw model alias resolution
         self.assertEqual(resolve_worker_model(raw_model="pro"), "gemini-3.1-pro")
-        self.assertEqual(resolve_worker_model(raw_model="flash"), "gemini-3.8-flash")
-        self.assertEqual(resolve_worker_model(raw_model="auto"), "gemini-3.8-flash")
-        self.assertEqual(resolve_worker_model(raw_model="inherit-parent"), "gemini-3.8-flash")
+        self.assertEqual(resolve_worker_model(raw_model="flash"), "gemini-helium")
+        self.assertEqual(resolve_worker_model(raw_model="auto"), "gemini-helium")
+        self.assertEqual(resolve_worker_model(raw_model="inherit-parent"), "gemini-helium")
 
         # 4. Custom model slug passthrough
         self.assertEqual(resolve_worker_model(raw_model="gemini-2.5-flash"), "gemini-2.5-flash")
@@ -2896,12 +2904,12 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             gemini_api_key="",
             project="my-gcp-project",
             region="us-central1",
-            model="gemini-3.8-flash",
+            model="gemini-helium",
             dry_run=False,
             gcs_bucket="test-bucket",
             tasks=[
                 {"type": "agent", "brief": "t0"},
-                {"type": "agent", "brief": "t1", "model": "gemini-3.8-flash"},
+                {"type": "agent", "brief": "t1", "model": "gemini-helium"},
                 {"type": "agent", "brief": "t2", "model": "flash"},
             ],
         )
@@ -3798,7 +3806,7 @@ class TestSwarmModelPrecedenceDeduplication(unittest.TestCase):
             partial_cfg.write_text("feature, refactoring: gemini-4-neon-high\n", encoding="utf-8")
             self.assertEqual(
                 resolve_swarm_model(agystack_models_path=partial_cfg, parent_model="gemini-4-neon"),
-                "gemini-3.8-flash",
+                "gemini-helium",
             )
 
             manifest_path = ws / "manifest_opus.json"

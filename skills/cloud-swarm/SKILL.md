@@ -37,7 +37,7 @@ Before launching cloud swarms, match the model to the project's Model Garden ena
 
 | Tier | Models | Endpoint Type | Friction | Setup Required |
 |---|---|---|---|---|
-| **Tier 1: Native MaaS** | `gemini-4-neon`, `gemini-4-argon`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `deepseek-v4.1-flash` | Global Serverless | **Zero** | Instant via existing ADC / project IAM |
+| **Tier 1: Native MaaS** | `gemini-4-neon`, `gemini-4-carbon`, `gemini-helium`, `deepseek-v4.1-flash` (legacy: `gemini-4-hydrogen`, `gemini-3.8-flash`) | Global Serverless | **Zero** | Instant via existing ADC / project IAM |
 | **Tier 2: Gated Partner MaaS** | `claude-3-7-sonnet`, `claude-3-5-sonnet`, `claude-3-opus` | Regional Serverless | **Low / One-Time** | Console agreement click-through required |
 | **Tier 3: Dedicated GPU** | `glm-5-3-flash`, `llama-3.3-70b` | Dedicated Endpoint | **High** | Dedicated 8x H100/B200 GPU instance provisioning |
 
@@ -71,7 +71,7 @@ Before launching cloud swarms, match the model to the project's Model Garden ena
 2. **Execute Active Pre-Flight Check:**
    Run active pre-flight validation to ensure credentials, git remotes, model endpoints, and GCS buckets are reachable before spinning up compute:
    ```bash
-   python3 "${AGYSTACK_DISPATCH_SCRIPT:-$(find -L "$HOME/.gemini/config/plugins/agystack" ".agents/plugins/agystack" "skills/cloud-swarm/scripts" -name cloud_dispatch.py 2>/dev/null | head -n 1)}" --preflight --gcs-bucket <bucket> --model gemini-3.8-flash --vertex
+   python3 "${AGYSTACK_DISPATCH_SCRIPT:-$(find -L "$HOME/.gemini/config/plugins/agystack" ".agents/plugins/agystack" "skills/cloud-swarm/scripts" -name cloud_dispatch.py 2>/dev/null | head -n 1)}" --preflight --gcs-bucket <bucket> --model gemini-helium --vertex
    ```
    (Pre-flight runs automatically by default during dispatch unless `--no-preflight` is specified.)
 
@@ -82,7 +82,7 @@ Before launching cloud swarms, match the model to the project's Model Garden ena
      --manifest <manifest-path> \
      --tasks <N> \
      --gcs-bucket <bucket> \
-     --model gemini-3.8-flash \
+     --model gemini-helium \
      --vertex
    ```
    Pass `--vertex` to enable Vertex AI mode (IAM / ADC authentication) instead of Google AI Studio API key. When `agystack-runtime.json` specifies `"auth_mode": "vertex"`, workers authenticate via Google Cloud IAM/ADC without requiring `GEMINI_API_KEY`. Concurrency (default 16) and fail-fast zero retries (`--max-retries=0`) are configured directly on the Cloud Run job template during `/setup-agystack` (`setup_runtime.py`).

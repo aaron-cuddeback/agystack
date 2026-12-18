@@ -54,5 +54,14 @@
         ]
       }
     ]
+  },
+  "agystack-session-drift": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ../skills/setup-agystack/scripts/session_start_drift_check.py",
+        "timeout": 5
+      }
+    ]
   }
 }

@@ -774,7 +774,7 @@ def test_check_model_and_overlay_purity_catches_drifted_setup_presets(
     setup_skill = repo / "skills" / "setup-agystack" / "SKILL.md"
 
     drifted_p2 = setup_runtime.render_models_markdown("cascaded").replace(
-        "swarm workers: gemini-4-hydrogen-medium",
+        "swarm workers: gemini-helium-medium",
         "swarm workers: gemini-4-neon-high",
     )
     setup_skill.write_text(

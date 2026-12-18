@@ -60,14 +60,14 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_dispatch.py": {
-      "sha256": "eb4a471911d7cd63ab9a5e7322c28b0d0b94db42a011857d8a82a6df318ac413",
+      "sha256": "eaabacc4e8a3c8e1e23ad67f9fd5c6c6816eab1eddc5f6ae386295335e743bc4",
       "features": [
         "cloud-swarm-simulation"
       ],
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_worker.py": {
-      "sha256": "c742e06daf49ff65793c755697e9166b4047bd7ce04b1b69f0d537da50572630",
+      "sha256": "32d90fb6c1b2f9f3807a40f99ebc349991cbc1a6ff1a8e5316dc936bc0319c01",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -243,8 +243,15 @@
       ],
       "formal_models": []
     },
+    "skills/setup-agystack/scripts/session_start_drift_check.py": {
+      "sha256": "1372db5ac39dba4acbae184fcbff12697f8f8e445781383bddc3c70e517347c4",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
     "skills/setup-agystack/scripts/setup_runtime.py": {
-      "sha256": "85bc506db3ea95b59c86cf321a6bd9a019e0ff4791122d2e985fe4d5575332f1",
+      "sha256": "433c148a5e8d91b10f86aebbec46babb19a80d13bda48db179ae92dabb197244",
       "features": [
         "runtime-and-model-policy"
       ],
