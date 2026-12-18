@@ -189,7 +189,9 @@ def test_policy_exceptions_schema_duration_cap_and_base_ref_diff(tmp_path: Path)
         expires: str = "2026-12-15T00:00:00Z",
         status: str = "open",
         notified: bool = True,
+        tracking_issue: str | None = None,
     ) -> dict[str, object]:
+        suffix = "".join(ch for ch in exc_id if ch.isdigit()) or "1"
         return {
             "id": exc_id,
             "scope": "scripts/package-plugin.sh",
@@ -199,6 +201,7 @@ def test_policy_exceptions_schema_duration_cap_and_base_ref_diff(tmp_path: Path)
             "created_at": created,
             "expires_at": expires,
             "rectification_plan": "Install agy in CI.",
+            "tracking_issue": tracking_issue or f"https://github.com/example-org/demo/issues/{int(suffix)}",
             "status": status,
         }
 
@@ -407,6 +410,7 @@ def test_bootstrap_guardrails_is_idempotent_and_preserves_existing_ledger(tmp_pa
                         "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "expires_at": (now + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "rectification_plan": "Done soon.",
+                        "tracking_issue": "https://github.com/example-org/boot-repo/issues/1",
                         "status": "open",
                     }
                 ],
@@ -554,6 +558,7 @@ def test_package_plugin_sh_excludes_guardrails_and_fails_closed_without_agy(tmp_
                         "created_at": "2020-01-01T00:00:00Z",
                         "expires_at": "2020-01-10T00:00:00Z",
                         "rectification_plan": "Upgrade.",
+                        "tracking_issue": "https://github.com/example-org/demo/issues/99",
                         "status": "open",
                     }
                 ],
@@ -859,6 +864,7 @@ def test_policy_exceptions_malformed_base_repair_and_allow_initial_ledger(tmp_pa
         "created_at": "2026-12-01T00:00:00Z",
         "expires_at": "2026-12-14T00:00:00Z",
         "rectification_plan": "Remove once installed.",
+        "tracking_issue": "https://github.com/example-org/repo-repair/issues/1",
         "status": "open",
     }
     ledger_path.write_text(
@@ -928,7 +934,11 @@ def test_policy_exceptions_malformed_base_repair_and_allow_initial_ledger(tmp_pa
         ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
 
-    second_waiver = dict(valid_waiver, id="EXC-SECOND-2")
+    second_waiver = dict(
+        valid_waiver,
+        id="EXC-SECOND-2",
+        tracking_issue="https://github.com/example-org/repo-repair/issues/2",
+    )
     ledger_path.write_text(
         json.dumps(
             {"schema_version": 1, "max_concurrent_open": 2, "exceptions": [valid_waiver, second_waiver]},
@@ -1238,6 +1248,7 @@ def test_policy_exceptions_fails_closed_when_git_show_or_ls_tree_fails_on_base_r
                 "created_at": "2026-12-01T00:00:00Z",
                 "expires_at": "2026-12-14T00:00:00Z",
                 "rectification_plan": "Fix read.",
+                "tracking_issue": "https://github.com/example-org/repo-git-fail/issues/1",
                 "status": "open",
             }
         ],
@@ -1318,6 +1329,7 @@ def test_policy_exceptions_rejects_symlinked_parent_directory(
                 "created_at": "2026-12-01T00:00:00Z",
                 "expires_at": "2026-12-14T00:00:00Z",
                 "rectification_plan": "Reject symlinked parents.",
+                "tracking_issue": "https://github.com/example-org/repo-symlink-parent/issues/1",
                 "status": "open",
             }
         ],
@@ -1460,3 +1472,453 @@ def test_policy_exceptions_rejects_symlinked_parent_directory(
         base_ref=mac_sha,
     )
     assert eval_mac.ok, eval_mac.violations
+
+
+def test_policy_exceptions_tracking_issue_schema_repo_uniqueness_and_legacy_backfill(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo-tracking"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.test"], check=True, capture_output=True)
+
+    ledger_path = repo / "policy" / "exceptions.json"
+    ledger_path.parent.mkdir(parents=True)
+    now = datetime(2026, 12, 18, 0, 0, 0, tzinfo=timezone.utc)
+
+    legacy_entry = {
+        "id": "EXC-LEGACY-1",
+        "scope": "scripts/package-plugin.sh",
+        "check": "package-plugin-agy-cli",
+        "reason": "Legacy pre-standard waiver.",
+        "owner_notified": True,
+        "created_at": "2026-12-17T00:00:00Z",
+        "expires_at": "2026-12-28T00:00:00Z",
+        "rectification_plan": "Install agy.",
+        "status": "open",
+    }
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [legacy_entry]}, indent=2),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "policy/exceptions.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "legacy base without tracking_issue"], check=True, capture_output=True)
+    legacy_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    # HEAD missing tracking_issue must fail closed
+    eval_missing = policy_exceptions.evaluate_ledger(ledger_path, now=now)
+    assert not eval_missing.ok
+    assert any("tracking_issue" in v and "policy-waiver" in v for v in eval_missing.violations)
+
+    # Malformed URLs must fail closed
+    for bad_url in (
+        "",
+        "#19",
+        "http://github.com/example-org/demo/issues/19",
+        "https://github.com/example-org/demo/pull/19",
+        "https://github.com/example-org/demo/issues/0",
+        "https://github.com/example-org/demo/issues/19/",
+        "https://github.com/example-org/demo/issues/19?foo=1",
+        "https://github.com/example-org/demo.git/issues/19",
+        "https://gitlab.com/example-org/demo/issues/19",
+    ):
+        ledger_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "max_concurrent_open": 2,
+                    "exceptions": [dict(legacy_entry, tracking_issue=bad_url)],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        ev_bad = policy_exceptions.evaluate_ledger(ledger_path, now=now)
+        assert not ev_bad.ok, f"Expected failure for bad tracking_issue={bad_url!r}"
+        assert any("tracking_issue" in v for v in ev_bad.violations)
+
+    # Backfilling valid tracking_issue onto an unchanged legacy base waiver passes without --approved
+    backfilled = dict(legacy_entry, tracking_issue="https://github.com/example-org/demo/issues/19")
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [backfilled]}, indent=2),
+        encoding="utf-8",
+    )
+    eval_backfill = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        base_ref=legacy_sha,
+        repo_root=repo,
+        approved=False,
+        expected_repo="example-org/demo",
+    )
+    assert eval_backfill.ok, eval_backfill.violations
+    assert any("issue=https://github.com/example-org/demo/issues/19" in n for n in eval_backfill.operator_notices)
+
+    # Wrong repository rejected when --expected-repo is set
+    eval_wrong_repo = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, expected_repo="example-org/other-repo"
+    )
+    assert not eval_wrong_repo.ok
+    assert any("!= expected 'example-org/other-repo'" in v for v in eval_wrong_repo.violations)
+
+    # Invalid --expected-repo rejected
+    eval_bad_expected = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, expected_repo="not-a-repo"
+    )
+    assert not eval_bad_expected.ok
+    assert any("--expected-repo" in v for v in eval_bad_expected.violations)
+
+    # Two open waivers sharing one GitHub issue must be rejected (individual issue required)
+    dup_entry = dict(backfilled, id="EXC-DUP-2")
+    ledger_path.write_text(
+        json.dumps(
+            {"schema_version": 1, "max_concurrent_open": 2, "exceptions": [backfilled, dup_entry]},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    eval_dup = policy_exceptions.evaluate_ledger(ledger_path, now=now)
+    assert not eval_dup.ok
+    assert any("individual GitHub issues" in v for v in eval_dup.violations)
+
+    # Extending a legacy waiver while backfilling still requires --approved
+    extended_backfill = dict(backfilled, expires_at="2026-12-30T00:00:00Z")
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [extended_backfill]}, indent=2),
+        encoding="utf-8",
+    )
+    eval_ext = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, base_ref=legacy_sha, repo_root=repo, approved=False
+    )
+    assert not eval_ext.ok
+    assert any("--approved" in v for v in eval_ext.violations)
+
+
+def test_policy_exceptions_live_github_issue_verification_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger_path = tmp_path / "exceptions.json"
+    now = datetime(2026, 12, 18, 0, 0, 0, tzinfo=timezone.utc)
+
+    waiver = {
+        "id": "EXC-LIVE-1",
+        "scope": "scripts/package-plugin.sh",
+        "check": "package-plugin-agy-cli",
+        "reason": "Offline runner lacks agy CLI.",
+        "owner_notified": True,
+        "created_at": "2026-12-17T00:00:00Z",
+        "expires_at": "2026-12-31T00:00:00Z",
+        "rectification_plan": "Install agy CLI.",
+        "tracking_issue": "https://github.com/example-org/demo/issues/19",
+        "status": "open",
+    }
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [waiver]}, indent=2),
+        encoding="utf-8",
+    )
+
+    def good_payload() -> dict[str, object]:
+        return {
+            "number": 19,
+            "html_url": "https://github.com/example-org/demo/issues/19",
+            "state": "open",
+            "labels": [{"name": "policy-waiver"}],
+            "milestone": {
+                "title": "Policy Waivers (2026-12-31)",
+                "state": "open",
+                "due_on": "2026-12-31T00:00:00Z",
+            },
+        }
+
+    ev_ok = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        expected_repo="example-org/demo",
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: good_payload(),
+    )
+    assert ev_ok.ok, ev_ok.violations
+    assert ev_ok.github_issues_verified is True
+    assert len(ev_ok.verified_issues) == 1
+    assert ev_ok.verified_issues[0].milestone_due_on == "2026-12-31T00:00:00Z"
+
+    # Pull request payload rejected
+    pr_payload = dict(good_payload(), pull_request={"url": "https://api.github.com/repos/example-org/demo/pulls/19"})
+    ev_pr = policy_exceptions.evaluate_ledger(
+        ledger_path, now=now, verify_github_issues=True, issue_fetcher=lambda _o, _r, _n: pr_payload
+    )
+    assert not ev_pr.ok and ev_pr.github_issues_verified is False
+    assert any("Pull Request" in v for v in ev_pr.violations)
+
+    # Closed issue rejected
+    ev_closed = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(good_payload(), state="closed"),
+    )
+    assert not ev_closed.ok and any("state 'closed'" in v for v in ev_closed.violations)
+
+    # Transferred issue (html_url mismatch) rejected
+    ev_transferred = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(
+            good_payload(), html_url="https://github.com/example-org/other/issues/19"
+        ),
+    )
+    assert not ev_transferred.ok and any("different URL" in v for v in ev_transferred.violations)
+
+    # Missing policy-waiver label rejected
+    ev_no_label = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(good_payload(), labels=[{"name": "bug"}]),
+    )
+    assert not ev_no_label.ok and any("missing required label 'policy-waiver'" in v for v in ev_no_label.violations)
+
+    # Missing milestone rejected
+    ev_no_ms = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(good_payload(), milestone=None),
+    )
+    assert not ev_no_ms.ok and any("open milestone" in v for v in ev_no_ms.violations)
+
+    # Closed milestone rejected
+    ev_closed_ms = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(
+            good_payload(),
+            milestone={"title": "Policy Waivers (2026-12-31)", "state": "closed", "due_on": "2026-12-31T00:00:00Z"},
+        ),
+    )
+    assert not ev_closed_ms.ok and any("has state 'closed'" in v for v in ev_closed_ms.violations)
+
+    # Milestone due date mismatch rejected
+    ev_wrong_due = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(
+            good_payload(),
+            milestone={"title": "Wrong Date", "state": "open", "due_on": "2026-12-30T00:00:00Z"},
+        ),
+    )
+    assert not ev_wrong_due.ok and any("milestone due date 2026-12-30 != waiver expires_at date 2026-12-31" in v for v in ev_wrong_due.violations)
+
+    # Missing token fails closed even on empty open_exceptions
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    empty_ledger = tmp_path / "empty-exceptions.json"
+    empty_ledger.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": []}, indent=2),
+        encoding="utf-8",
+    )
+    ev_no_tok = policy_exceptions.evaluate_ledger(
+        empty_ledger, now=now, verify_github_issues=True, github_token=""
+    )
+    assert not ev_no_tok.ok and any("GH_TOKEN or GITHUB_TOKEN" in v for v in ev_no_tok.violations)
+
+    # Non-HTTPS API URL rejected
+    ev_http = policy_exceptions.evaluate_ledger(
+        empty_ledger,
+        now=now,
+        verify_github_issues=True,
+        github_token="dummy",
+        github_api_url="http://api.github.com",
+    )
+    assert not ev_http.ok and any("https://" in v for v in ev_http.violations)
+
+    # Empty ledger with token passes live verification cleanly without network calls
+    ev_empty_ok = policy_exceptions.evaluate_ledger(
+        empty_ledger,
+        now=now,
+        verify_github_issues=True,
+        github_token="dummy",
+    )
+    assert ev_empty_ok.ok and ev_empty_ok.github_issues_verified is True and ev_empty_ok.verified_issues == ()
+
+    # Mismatched issue number rejected
+    ev_bad_num = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(good_payload(), number=99),
+    )
+    assert not ev_bad_num.ok and any("mismatched issue number" in v for v in ev_bad_num.violations)
+
+    # Milestone missing due_on rejected
+    ev_no_due = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(
+            good_payload(),
+            milestone={"title": "No Due Date", "state": "open", "due_on": None},
+        ),
+    )
+    assert not ev_no_due.ok and any("missing valid due_on" in v for v in ev_no_due.violations)
+
+    # Empty required_label fails closed
+    ev_empty_label = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        required_label="   ",
+        issue_fetcher=lambda _o, _r, _n: good_payload(),
+    )
+    assert not ev_empty_label.ok and any("--required-label" in v for v in ev_empty_label.violations)
+
+    # Malformed github_api_url variants (userinfo, ;params, ?query, #fragment) rejected
+    for bad_api_url in (
+        "https://user:pass@api.github.com",
+        "https://api.github.com/v3;params=1",
+        "https://api.github.com?foo=bar",
+        "https://api.github.com#frag",
+    ):
+        ev_bad_api = policy_exceptions.evaluate_ledger(
+            empty_ledger,
+            now=now,
+            verify_github_issues=True,
+            github_token="dummy",
+            github_api_url=bad_api_url,
+        )
+        assert not ev_bad_api.ok, f"Expected failure for bad github_api_url={bad_api_url!r}"
+        assert any("--github-api-url" in v for v in ev_bad_api.violations)
+
+    # Schema failure with verify_github_issues=True must keep github_issues_verified=False even if open_items is empty
+    broken_ledger = tmp_path / "broken-exceptions.json"
+    broken_waiver = dict(waiver)
+    del broken_waiver["tracking_issue"]
+    broken_ledger.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [broken_waiver]}, indent=2),
+        encoding="utf-8",
+    )
+    ev_broken = policy_exceptions.evaluate_ledger(
+        broken_ledger,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: good_payload(),
+    )
+    assert not ev_broken.ok and ev_broken.github_issues_verified is False
+
+    # Case-insensitive duplicate tracking_issue across open waivers rejected
+    case_dup_ledger = tmp_path / "case-dup-exceptions.json"
+    w2 = dict(waiver, id="EXC-LIVE-2", tracking_issue="https://github.com/Example-Org/Demo/issues/19")
+    case_dup_ledger.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [waiver, w2]}, indent=2),
+        encoding="utf-8",
+    )
+    ev_case_dup = policy_exceptions.evaluate_ledger(case_dup_ledger, now=now)
+    assert not ev_case_dup.ok and any("individual GitHub issues" in v for v in ev_case_dup.violations)
+
+
+def test_fetch_github_issue_blocks_redirects_without_leaking_bearer_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import email.message
+    import http.client
+    import io
+    import urllib.request
+    import urllib.response
+
+    seen_requests: list[tuple[str, str | None]] = []
+    mode: dict[str, object] = {"kind": "ok"}
+
+    def _make_resp(
+        body: bytes, hdrs: email.message.Message, url: str, code: int, msg: str = "OK"
+    ) -> urllib.response.addinfourl:
+        resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, url, code=code)
+        resp.msg = msg  # type: ignore[attr-defined]
+        return resp
+
+    class FakeHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request):  # type: ignore[override]
+            seen_requests.append((req.full_url, req.get_header("Authorization")))
+            kind = mode["kind"]
+            if kind == "ok":
+                body = json.dumps({"number": 19, "state": "open"}).encode("utf-8")
+                hdrs = email.message.Message()
+                hdrs["Content-Type"] = "application/json"
+                return _make_resp(body, hdrs, req.full_url, 200, "OK")
+            if kind == "redirect":
+                code = int(mode["code"])  # type: ignore[arg-type]
+                hdrs = email.message.Message()
+                hdrs["Location"] = str(mode["location"])
+                return _make_resp(b"", hdrs, req.full_url, code, "Redirect")
+            if kind == "http_404":
+                hdrs = email.message.Message()
+                return _make_resp(b"{}", hdrs, req.full_url, 404, "Not Found")
+            if kind == "http_exc":
+                raise http.client.RemoteDisconnected("simulated disconnect")
+            if kind == "bad_json":
+                hdrs = email.message.Message()
+                return _make_resp(b"not-json", hdrs, req.full_url, 200, "OK")
+            raise AssertionError(f"unexpected mode: {kind}")
+
+    class FailIfPlainHTTPHit(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request):  # type: ignore[override]
+            seen_requests.append((req.full_url, req.get_header("Authorization")))
+            raise AssertionError(f"Plain HTTP redirect target was contacted: {req.full_url}")
+
+    real_build_opener = urllib.request.build_opener
+
+    def patched_build_opener(*handlers: object):
+        return real_build_opener(FakeHTTPSHandler(), FailIfPlainHTTPHit(), *handlers)
+
+    monkeypatch.setattr(policy_exceptions.urllib.request, "build_opener", patched_build_opener)
+
+    # 1. 200 OK returns decoded JSON with Bearer auth sent only to api.github.com
+    res = policy_exceptions._fetch_github_issue(
+        "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+    )
+    assert res == {"number": 19, "state": "open"}
+    assert seen_requests == [
+        ("https://api.github.com/repos/example-org/demo/issues/19", "Bearer SYNTHETIC_TOKEN")
+    ]
+
+    # 2. HTTP 301/302/303/307/308 redirects fail closed and NEVER contact the redirect target
+    for code, target in (
+        (301, "https://api.github.com/repos/other/repo/issues/99"),
+        (302, "http://evil.example.test/steal"),
+        (303, "https://evil.example.test/steal"),
+        (307, "http://evil.example.test/steal"),
+        (308, "https://evil.example.test/steal"),
+    ):
+        seen_requests.clear()
+        mode.update({"kind": "redirect", "code": code, "location": target})
+        with pytest.raises(ValueError, match=f"HTTP {code} redirect refused"):
+            policy_exceptions._fetch_github_issue(
+                "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+            )
+        assert len(seen_requests) == 1
+        assert seen_requests[0][0] == "https://api.github.com/repos/example-org/demo/issues/19"
+
+    # 3. HTTP 404, HTTPException, and invalid JSON fail closed cleanly as ValueError
+    mode["kind"] = "http_404"
+    with pytest.raises(ValueError, match="HTTP 404"):
+        policy_exceptions._fetch_github_issue(
+            "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+        )
+
+    mode["kind"] = "http_exc"
+    with pytest.raises(ValueError, match="request failed"):
+        policy_exceptions._fetch_github_issue(
+            "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+        )
+
+    mode["kind"] = "bad_json"
+    with pytest.raises(ValueError, match="invalid JSON"):
+        policy_exceptions._fetch_github_issue(
+            "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+        )
+

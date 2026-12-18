@@ -4,15 +4,20 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -22,6 +27,9 @@ from tools.guardrails.win_compat import is_link_or_junction
 SCHEMA_VERSION = 1
 HARD_MAX_CONCURRENT_OPEN = 2
 MAX_DURATION = timedelta(days=14)
+DEFAULT_REQUIRED_LABEL = "policy-waiver"
+DEFAULT_GITHUB_API_URL = "https://api.github.com"
+GITHUB_API_TIMEOUT_SECONDS = 15
 VALID_STATUSES: frozenset[str] = frozenset({"open", "closed", "resolved", "expired", "revoked"})
 REQUIRED_FIELDS: tuple[str, ...] = (
     "id",
@@ -32,7 +40,15 @@ REQUIRED_FIELDS: tuple[str, ...] = (
     "created_at",
     "expires_at",
     "rectification_plan",
+    "tracking_issue",
     "status",
+)
+_GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_GITHUB_ISSUE_URL_RE = re.compile(
+    r"^https://github\.com/"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/"
+    r"([A-Za-z0-9_.-]{1,100})/issues/([1-9][0-9]*)$"
 )
 
 
@@ -47,6 +63,7 @@ class PolicyException:
     expires_at: datetime
     rectification_plan: str
     status: str
+    tracking_issue: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -58,8 +75,36 @@ class PolicyException:
             "created_at": _format_utc(self.created_at),
             "expires_at": _format_utc(self.expires_at),
             "rectification_plan": self.rectification_plan,
+            "tracking_issue": self.tracking_issue,
             "status": self.status,
         }
+
+
+@dataclass(frozen=True)
+class VerifiedIssueInfo:
+    exception_id: str
+    tracking_issue: str
+    repo: str
+    number: int
+    state: str
+    milestone_title: str
+    milestone_due_on: str
+    labels: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.exception_id,
+            "tracking_issue": self.tracking_issue,
+            "repo": self.repo,
+            "number": self.number,
+            "state": self.state,
+            "milestone_title": self.milestone_title,
+            "milestone_due_on": self.milestone_due_on,
+            "labels": list(self.labels),
+        }
+
+
+IssueFetcher = Callable[[str, str, int], object]
 
 
 @dataclass(frozen=True)
@@ -84,6 +129,8 @@ class LedgerEvaluation:
     violations: tuple[str, ...]
     diff: ExceptionDiffResult | None
     operator_notices: tuple[str, ...]
+    github_issues_verified: bool = False
+    verified_issues: tuple[VerifiedIssueInfo, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -96,6 +143,8 @@ class LedgerEvaluation:
             "max_concurrent_open": self.max_concurrent_open,
             "open_count": len(self.open_exceptions),
             "total_count": len(self.exceptions),
+            "github_issues_verified": self.github_issues_verified,
+            "verified_issues": [info.to_dict() for info in self.verified_issues],
             "violations": list(self.violations),
             "operator_notices": list(self.operator_notices),
         }
@@ -134,14 +183,72 @@ def _is_strict_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def parse_expected_repo(raw: str) -> str:
+    cleaned = raw.strip()
+    parts = cleaned.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"--expected-repo must be '<owner>/<repo>', got {raw!r}")
+    owner, repo = parts
+    if (
+        _GITHUB_OWNER_RE.fullmatch(owner) is None
+        or _GITHUB_REPO_RE.fullmatch(repo) is None
+        or repo in {".", ".."}
+        or repo.lower().endswith(".git")
+    ):
+        raise ValueError(f"--expected-repo must be '<owner>/<repo>', got {raw!r}")
+    return f"{owner}/{repo}"
+
+
+def parse_tracking_issue_url(raw: object) -> tuple[str, str, int, str]:
+    if not isinstance(raw, str):
+        raise ValueError("must be a string")
+    cleaned = raw.strip()
+    match = _GITHUB_ISSUE_URL_RE.fullmatch(cleaned)
+    if match is None:
+        raise ValueError("must match https://github.com/<owner>/<repo>/issues/<number>")
+    owner, repo, number_raw = match.groups()
+    if repo in {".", ".."} or repo.lower().endswith(".git"):
+        raise ValueError(f"invalid repository segment {repo!r}")
+    number = int(number_raw)
+    canonical = f"https://github.com/{owner}/{repo}/issues/{number}"
+    return owner, repo, number, canonical
+
+
+def validate_github_api_url(raw: str) -> str:
+    cleaned = raw.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            f"--github-api-url must be an https:// base URL without credentials, params, query, or fragment, got {raw!r}"
+        )
+    return cleaned
+
+
 def validate_ledger_data(
     raw_doc: object,
     *,
     now: datetime | None = None,
     enforce_expiry: bool = True,
+    require_tracking_issue: bool = True,
+    expected_repo: str | None = None,
 ) -> tuple[int, tuple[PolicyException, ...], list[str]]:
     current_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     violations: list[str] = []
+
+    expected_repo_norm: str | None = None
+    if expected_repo is not None:
+        try:
+            expected_repo_norm = parse_expected_repo(expected_repo)
+        except ValueError as exc:
+            return HARD_MAX_CONCURRENT_OPEN, (), [str(exc)]
 
     if not isinstance(raw_doc, dict):
         return HARD_MAX_CONCURRENT_OPEN, (), ["policy/exceptions.json root must be a JSON object"]
@@ -164,8 +271,15 @@ def validate_ledger_data(
         violations.append("exceptions must be a JSON list")
         return effective_cap, (), violations
 
+    required_fields = (
+        REQUIRED_FIELDS
+        if require_tracking_issue
+        else tuple(field for field in REQUIRED_FIELDS if field != "tracking_issue")
+    )
+
     parsed: list[PolicyException] = []
     seen_ids: set[str] = set()
+    seen_open_issues: dict[str, str] = {}
     open_items: list[PolicyException] = []
 
     for idx, entry in enumerate(raw_items):
@@ -174,9 +288,17 @@ def validate_ledger_data(
             violations.append(f"{prefix} must be an object")
             continue
 
-        missing = [field for field in REQUIRED_FIELDS if field not in entry]
+        missing = [field for field in required_fields if field not in entry]
         if missing:
-            violations.append(f"{prefix} missing required field(s): {', '.join(missing)}")
+            detail = ", ".join(missing)
+            if "tracking_issue" in missing:
+                violations.append(
+                    f"{prefix} missing required field(s): {detail} "
+                    "(every waiver requires an individual GitHub issue URL in tracking_issue "
+                    "with label 'policy-waiver' and a milestone due on expires_at)"
+                )
+            else:
+                violations.append(f"{prefix} missing required field(s): {detail}")
             continue
 
         exc_id = entry["id"]
@@ -202,6 +324,39 @@ def validate_ledger_data(
                 f"{exc_id}: status {status!r} must be one of {sorted(VALID_STATUSES)}"
             )
             item_ok = False
+
+        tracking_issue_canonical = ""
+        if "tracking_issue" in entry or require_tracking_issue:
+            raw_issue = entry.get("tracking_issue")
+            try:
+                owner, repo, number, tracking_issue_canonical = parse_tracking_issue_url(raw_issue)
+            except ValueError as exc:
+                violations.append(
+                    f"{exc_id}: tracking_issue ({raw_issue!r}) {exc}; "
+                    "file an individual GitHub issue with label 'policy-waiver' and a milestone due on expires_at"
+                )
+                item_ok = False
+            else:
+                issue_repo = f"{owner}/{repo}"
+                if (
+                    expected_repo_norm is not None
+                    and issue_repo.lower() != expected_repo_norm.lower()
+                ):
+                    violations.append(
+                        f"{exc_id}: tracking_issue repository {issue_repo!r} != expected {expected_repo_norm!r}"
+                    )
+                    item_ok = False
+                norm_issue_key = f"https://github.com/{owner.lower()}/{repo.lower()}/issues/{number}"
+                if status == "open":
+                    prior_id = seen_open_issues.get(norm_issue_key)
+                    if prior_id is not None:
+                        violations.append(
+                            f"{exc_id}: open waivers require individual GitHub issues; "
+                            f"tracking_issue {tracking_issue_canonical!r} is already used by {prior_id}"
+                        )
+                        item_ok = False
+                    else:
+                        seen_open_issues[norm_issue_key] = exc_id
 
         owner_notified = entry["owner_notified"]
         if type(owner_notified) is not bool:
@@ -255,6 +410,7 @@ def validate_ledger_data(
                 expires_at=expires_dt,
                 rectification_plan=str(entry["rectification_plan"]).strip(),
                 status=str(status),
+                tracking_issue=tracking_issue_canonical,
             )
             parsed.append(item)
             if item.status == "open":
@@ -388,9 +544,10 @@ def format_operator_notice(
         if previous_expires_at is not None
         else ""
     )
+    issue_part = f" | issue={exc.tracking_issue}" if exc.tracking_issue else ""
     return (
         f"[{kind}] {exc.id} | scope={exc.scope} | check={exc.check} | "
-        f"expires={_format_utc(exc.expires_at)}{extra} | owner_notified={exc.owner_notified} | "
+        f"expires={_format_utc(exc.expires_at)}{extra}{issue_part} | owner_notified={exc.owner_notified} | "
         f"reason={exc.reason} | plan={exc.rectification_plan}"
     )
 
@@ -474,6 +631,253 @@ def _read_git_base_ledger(repo_root: Path, base_ref: str, rel_path: str) -> obje
         raise ValueError(f"invalid base exceptions JSON at {base_ref}:{rel_path}: {exc}") from exc
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on all HTTP 3xx redirects so Bearer tokens never follow redirects."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"refusing HTTP {code} redirect to {newurl}",
+            headers,  # type: ignore[arg-type]
+            fp,  # type: ignore[arg-type]
+        )
+
+    def _reject_redirect(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+    ) -> object:
+        location = headers.get("Location", "") if hasattr(headers, "get") else ""
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"refusing HTTP {code} redirect to {location}",
+            headers,  # type: ignore[arg-type]
+            fp,  # type: ignore[arg-type]
+        )
+
+    http_error_301 = _reject_redirect
+    http_error_302 = _reject_redirect
+    http_error_303 = _reject_redirect
+    http_error_307 = _reject_redirect
+    http_error_308 = _reject_redirect
+
+
+def _fetch_github_issue(
+    owner: str,
+    repo: str,
+    number: int,
+    *,
+    api_url: str,
+    token: str,
+    timeout: int = GITHUB_API_TIMEOUT_SECONDS,
+) -> object:
+    validated_api_url = validate_github_api_url(api_url)
+    endpoint = f"{validated_api_url}/repos/{owner}/{repo}/issues/{number}"
+    req = urllib.request.Request(
+        endpoint,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "agystack-policy-exceptions",
+        },
+        method="GET",
+    )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if isinstance(status, int) and 300 <= status < 400:
+                raise ValueError(
+                    f"GitHub API HTTP {status} redirect refused fetching {owner}/{repo}#{number}"
+                )
+            raw_body = resp.read()
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise ValueError(
+                f"GitHub API HTTP {exc.code} redirect refused fetching {owner}/{repo}#{number} "
+                "(transferred or redirected issues must be updated in policy/exceptions.json)"
+            ) from exc
+        raise ValueError(f"GitHub API HTTP {exc.code} fetching {owner}/{repo}#{number}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise ValueError(f"GitHub API request failed fetching {owner}/{repo}#{number}: {exc}") from exc
+    try:
+        return json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"GitHub API returned invalid JSON for {owner}/{repo}#{number}: {exc}"
+        ) from exc
+
+
+def verify_open_waiver_issues(
+    open_items: Sequence[PolicyException],
+    *,
+    required_label: str = DEFAULT_REQUIRED_LABEL,
+    github_api_url: str = DEFAULT_GITHUB_API_URL,
+    github_token: str | None = None,
+    issue_fetcher: IssueFetcher | None = None,
+) -> tuple[tuple[VerifiedIssueInfo, ...], list[str]]:
+    violations: list[str] = []
+    verified: list[VerifiedIssueInfo] = []
+
+    clean_label = required_label.strip()
+    if not clean_label:
+        return (), ["--required-label must be a non-empty string"]
+
+    fetcher = issue_fetcher
+    if fetcher is None:
+        try:
+            validated_api_url = validate_github_api_url(github_api_url)
+        except ValueError as exc:
+            return (), [str(exc)]
+        resolved_token = (
+            github_token
+            if github_token is not None
+            else (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "")
+        ).strip()
+        if not resolved_token:
+            return (), [
+                "--verify-github-issues requires GH_TOKEN or GITHUB_TOKEN with issues:read permission"
+            ]
+
+        def _default_fetcher(owner: str, repo: str, number: int) -> object:
+            return _fetch_github_issue(
+                owner,
+                repo,
+                number,
+                api_url=validated_api_url,
+                token=resolved_token,
+            )
+
+        fetcher = _default_fetcher
+
+    for exc in open_items:
+        try:
+            owner, repo, number, canonical_url = parse_tracking_issue_url(exc.tracking_issue)
+        except ValueError as err:
+            violations.append(f"{exc.id}: invalid tracking_issue ({exc.tracking_issue!r}): {err}")
+            continue
+
+        try:
+            payload = fetcher(owner, repo, number)
+        except Exception as err:  # noqa: BLE001
+            violations.append(f"{exc.id}: failed verifying {canonical_url}: {err}")
+            continue
+
+        if not isinstance(payload, dict):
+            violations.append(f"{exc.id}: GitHub API payload for {canonical_url} must be a JSON object")
+            continue
+
+        if "pull_request" in payload:
+            violations.append(
+                f"{exc.id}: tracking_issue {canonical_url} is a Pull Request, not a GitHub Issue"
+            )
+            continue
+
+        item_ok = True
+        raw_num = payload.get("number")
+        if not _is_strict_int(raw_num) or raw_num != number:
+            violations.append(
+                f"{exc.id}: tracking_issue {canonical_url} returned mismatched issue number {raw_num!r}"
+            )
+            item_ok = False
+
+        raw_html_url = payload.get("html_url")
+        if not isinstance(raw_html_url, str) or raw_html_url.strip().lower() != canonical_url.lower():
+            violations.append(
+                f"{exc.id}: tracking_issue {canonical_url} resolved to different URL {raw_html_url!r} "
+                "(transferred or redirected issues must be updated in policy/exceptions.json)"
+            )
+            item_ok = False
+
+        state = payload.get("state")
+        if state != "open":
+            violations.append(
+                f"{exc.id}: tracking_issue {canonical_url} has state {state!r}, expected 'open'"
+            )
+            item_ok = False
+
+        raw_labels = payload.get("labels")
+        label_names: list[str] = []
+        if isinstance(raw_labels, list):
+            for lbl in raw_labels:
+                if isinstance(lbl, dict) and isinstance(lbl.get("name"), str):
+                    label_names.append(lbl["name"])
+                elif isinstance(lbl, str):
+                    label_names.append(lbl)
+        if clean_label not in label_names:
+            violations.append(
+                f"{exc.id}: tracking_issue {canonical_url} is missing required label {clean_label!r} "
+                f"(found: {label_names})"
+            )
+            item_ok = False
+
+        milestone = payload.get("milestone")
+        milestone_title = ""
+        milestone_due_on = ""
+        if not isinstance(milestone, dict):
+            violations.append(
+                f"{exc.id}: tracking_issue {canonical_url} must be assigned to an open milestone "
+                f"due on {exc.expires_at.date().isoformat()}"
+            )
+            item_ok = False
+        else:
+            milestone_title = str(milestone.get("title") or "").strip()
+            ms_state = milestone.get("state")
+            if ms_state != "open":
+                violations.append(
+                    f"{exc.id}: tracking_issue {canonical_url} milestone {milestone_title!r} "
+                    f"has state {ms_state!r}, expected 'open'"
+                )
+                item_ok = False
+            raw_due = milestone.get("due_on")
+            try:
+                due_dt = parse_utc_timestamp(raw_due, f"{exc.id}.milestone.due_on")
+            except ValueError as err:
+                violations.append(
+                    f"{exc.id}: tracking_issue {canonical_url} milestone missing valid due_on ({err})"
+                )
+                item_ok = False
+            else:
+                milestone_due_on = _format_utc(due_dt)
+                if due_dt.date() != exc.expires_at.date():
+                    violations.append(
+                        f"{exc.id}: tracking_issue {canonical_url} milestone due date "
+                        f"{due_dt.date().isoformat()} != waiver expires_at date "
+                        f"{exc.expires_at.date().isoformat()}"
+                    )
+                    item_ok = False
+
+        if item_ok:
+            verified.append(
+                VerifiedIssueInfo(
+                    exception_id=exc.id,
+                    tracking_issue=canonical_url,
+                    repo=f"{owner}/{repo}",
+                    number=number,
+                    state=str(state),
+                    milestone_title=milestone_title,
+                    milestone_due_on=milestone_due_on,
+                    labels=tuple(sorted(set(label_names))),
+                )
+            )
+
+    return tuple(verified), violations
+
+
 def evaluate_ledger(
     ledger_path: Path,
     *,
@@ -485,6 +889,12 @@ def evaluate_ledger(
     verify_id: str | None = None,
     expected_check: str | None = None,
     expected_scope: str | None = None,
+    expected_repo: str | None = None,
+    verify_github_issues: bool = False,
+    required_label: str = DEFAULT_REQUIRED_LABEL,
+    github_api_url: str = DEFAULT_GITHUB_API_URL,
+    github_token: str | None = None,
+    issue_fetcher: IssueFetcher | None = None,
 ) -> LedgerEvaluation:
     current_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     violations: list[str] = []
@@ -527,7 +937,12 @@ def evaluate_ledger(
             operator_notices=(),
         )
 
-    cap, items, schema_violations = validate_ledger_data(raw_doc, now=current_now)
+    cap, items, schema_violations = validate_ledger_data(
+        raw_doc,
+        now=current_now,
+        require_tracking_issue=True,
+        expected_repo=expected_repo,
+    )
     violations.extend(schema_violations)
     open_items = tuple(item for item in items if item.status == "open")
     notices: list[str] = [format_operator_notice(item) for item in open_items]
@@ -548,6 +963,7 @@ def evaluate_ledger(
                     base_raw,
                     now=current_now,
                     enforce_expiry=False,
+                    require_tracking_issue=False,
                 )
                 if base_errs:
                     notices.extend(
@@ -600,6 +1016,19 @@ def evaluate_ledger(
                     f"exception {verify_id!r} scope {matched.scope!r} != expected {expected_scope!r}"
                 )
 
+    github_issues_verified = False
+    verified_issues: tuple[VerifiedIssueInfo, ...] = ()
+    if verify_github_issues:
+        verified_issues, issue_violations = verify_open_waiver_issues(
+            open_items,
+            required_label=required_label,
+            github_api_url=github_api_url,
+            github_token=github_token,
+            issue_fetcher=issue_fetcher,
+        )
+        violations.extend(issue_violations)
+        github_issues_verified = not violations
+
     return LedgerEvaluation(
         now=current_now,
         max_concurrent_open=cap,
@@ -608,6 +1037,8 @@ def evaluate_ledger(
         violations=tuple(violations),
         diff=diff_result,
         operator_notices=tuple(dict.fromkeys(notices)),
+        github_issues_verified=github_issues_verified,
+        verified_issues=verified_issues,
     )
 
 
@@ -682,6 +1113,26 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Expected scope when using --verify-id.",
     )
+    parser.add_argument(
+        "--expected-repo",
+        default=None,
+        help="Optional '<owner>/<repo>' that every tracking_issue URL must belong to.",
+    )
+    parser.add_argument(
+        "--verify-github-issues",
+        action="store_true",
+        help="Verify open waiver tracking_issue metadata live via GitHub REST API (open state, label, milestone due date).",
+    )
+    parser.add_argument(
+        "--required-label",
+        default=DEFAULT_REQUIRED_LABEL,
+        help=f"Required GitHub issue label for --verify-github-issues (default: {DEFAULT_REQUIRED_LABEL!r}).",
+    )
+    parser.add_argument(
+        "--github-api-url",
+        default=os.environ.get("GITHUB_API_URL", DEFAULT_GITHUB_API_URL),
+        help=f"GitHub REST API base URL for --verify-github-issues (default: {DEFAULT_GITHUB_API_URL}).",
+    )
     parser.add_argument("--json", action="store_true", dest="json_output")
     return parser
 
@@ -708,6 +1159,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         verify_id=args.verify_id,
         expected_check=args.expected_check,
         expected_scope=args.expected_scope,
+        expected_repo=args.expected_repo,
+        verify_github_issues=bool(args.verify_github_issues),
+        required_label=args.required_label,
+        github_api_url=args.github_api_url,
     )
     if args.json_output:
         sys.stdout.write(json.dumps(evaluation.to_dict(), indent=2) + "\n")

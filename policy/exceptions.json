@@ -11,6 +11,7 @@
       "created_at": "2026-12-17T00:00:00Z",
       "expires_at": "2026-12-31T00:00:00Z",
       "rectification_plan": "Install agy CLI in CI/devbox image or run strict plugin CLI validation on an Antigravity-enabled runner.",
+      "tracking_issue": "https://github.com/aaron-cuddeback/agystack/issues/19",
       "status": "open"
     },
     {
@@ -22,6 +23,7 @@
       "created_at": "2026-12-17T00:00:00Z",
       "expires_at": "2026-12-31T00:00:00Z",
       "rectification_plan": "Keep full multi-slot bounds verified via formal/mailbox/check.sh and review single-slot statechart projection disclosure.",
+      "tracking_issue": "https://github.com/aaron-cuddeback/agystack/issues/20",
       "status": "open"
     }
   ]

@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      issues: read
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
@@ -70,6 +71,31 @@ jobs:
       - name: Check behavioral and formal verification manifests
         run: |
           uv run python scripts/verification_manifest.py --check
+
+      - name: Verify policy exceptions and live GitHub tracking issues
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXC_ARGS=(--file policy/exceptions.json --repo-root . --expected-repo "$GITHUB_REPOSITORY" --verify-github-issues)
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -z "$PR_BASE_SHA" ]; then
+              echo "Missing pull_request base SHA for policy_exceptions check" >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            fi
+            EXC_ARGS+=(--base-ref "$PR_BASE_SHA" --allow-initial-ledger)
+            WAIVER_APPROVED="$(uv run python -s -c 'import json, os, sys; raw = json.loads(os.environ.get("PR_LABELS_JSON") or "[]"); sys.stdout.write("1" if isinstance(raw, list) and "waiver-approved" in raw else "0")')"
+            if [ "$WAIVER_APPROVED" = "1" ]; then
+              EXC_ARGS+=(--approved)
+            fi
+          fi
+          uv run python -s tools/guardrails/policy_exceptions.py "${EXC_ARGS[@]}"
 
       - name: Run shell script checks
         run: |
@@ -296,6 +322,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      issues: read
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -327,10 +354,11 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           uv run python -s tools/guardrails/windows_portability_ast.py --repo-root . --roots tools scripts skills .agents
-          EXC_ARGS=(--file policy/exceptions.json --repo-root .)
+          EXC_ARGS=(--file policy/exceptions.json --repo-root . --expected-repo "$GITHUB_REPOSITORY" --verify-github-issues)
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if [ -z "$PR_BASE_SHA" ]; then
               echo "Missing pull_request base SHA for policy_exceptions check" >&2
@@ -354,6 +382,7 @@ jobs:
   guardrails:
     permissions:
       contents: read
+      issues: read
       id-token: write
     uses: ./.github/workflows/reusable-guardrails.yml
     with:
@@ -362,6 +391,7 @@ jobs:
       portability_roots: "tools scripts skills .agents"
       check_formal_sync: true
       exceptions_file: "policy/exceptions.json"
+      verify_github_issues: true
       wif_provider: ${{ vars.GUARDRAILS_WIF_PROVIDER }}
       service_account: ${{ vars.GUARDRAILS_SERVICE_ACCOUNT }}
       key_version: ${{ vars.GUARDRAILS_KMS_KEY_VERSION }}
