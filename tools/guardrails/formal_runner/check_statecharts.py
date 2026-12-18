@@ -656,9 +656,16 @@ def _find_active_chart_waiver(
         "created_at",
         "expires_at",
         "rectification_plan",
+        "tracking_issue",
         "status",
     )
+    issue_url_re = re.compile(
+        r"^https://github\.com/"
+        r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/"
+        r"([A-Za-z0-9_.-]{1,100})/issues/([1-9][0-9]*)$"
+    )
     seen_ids: set[str] = set()
+    seen_open_issues: dict[str, str] = {}
     open_count = 0
     matched_id: str | None = None
 
@@ -684,6 +691,25 @@ def _find_active_chart_waiver(
         status = item.get("status")
         if not isinstance(status, str) or status not in valid_statuses:
             return None, f"{exc_rel} {exc_id_s}: invalid status {status!r}"
+
+        raw_issue = item.get("tracking_issue")
+        if not isinstance(raw_issue, str):
+            return None, f"{exc_rel} {exc_id_s}: tracking_issue must be a GitHub issue URL string"
+        issue_match = issue_url_re.fullmatch(raw_issue.strip())
+        if issue_match is None:
+            return None, f"{exc_rel} {exc_id_s}: invalid tracking_issue URL {raw_issue!r}"
+        owner_s, repo_s, num_s = issue_match.groups()
+        if repo_s in {".", ".."} or repo_s.lower().endswith(".git"):
+            return None, f"{exc_rel} {exc_id_s}: invalid tracking_issue repo {repo_s!r}"
+        norm_issue = f"https://github.com/{owner_s.lower()}/{repo_s.lower()}/issues/{int(num_s)}"
+        if status == "open":
+            prior_id = seen_open_issues.get(norm_issue)
+            if prior_id is not None:
+                return None, (
+                    f"{exc_rel} {exc_id_s}: open waivers require individual GitHub issues "
+                    f"(duplicate {raw_issue.strip()!r} also used by {prior_id})"
+                )
+            seen_open_issues[norm_issue] = exc_id_s
 
         notified = item.get("owner_notified")
         if type(notified) is not bool:

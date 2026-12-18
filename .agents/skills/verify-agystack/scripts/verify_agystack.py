@@ -1225,6 +1225,7 @@ def _drive_plugin_packaging(
                         now_utc.timestamp() + 7 * 86400, tz=timezone.utc
                     ).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "rectification_plan": "Test with stub agy CLI.",
+                    "tracking_issue": "https://github.com/aaron-cuddeback/agystack/issues/19",
                     "status": "open",
                 }
             ],

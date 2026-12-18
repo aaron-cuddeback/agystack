@@ -991,6 +991,7 @@ def test_item10_degenerate_bound_detection_and_formal_dir_autodetect(
                         "created_at": "2026-12-10T00:00:00Z",
                         "expires_at": "2026-12-24T00:00:00Z",
                         "rectification_plan": "Keep full check.sh verification.",
+                        "tracking_issue": "https://github.com/example-org/toy/issues/1",
                         "status": "open",
                     }
                 ],
@@ -1056,6 +1057,7 @@ def test_item10_degenerate_bound_detection_and_formal_dir_autodetect(
                             "created_at": "2026-12-10T00:00:00Z",
                             "expires_at": "2026-12-24T00:00:00Z",
                             "rectification_plan": "Keep full check.sh verification.",
+                            "tracking_issue": "https://github.com/example-org/toy/issues/2",
                             "status": "open",
                         }
                     ],
@@ -1082,6 +1084,7 @@ def test_item10_degenerate_bound_detection_and_formal_dir_autodetect(
                         "created_at": "2026-12-01T00:00:00Z",
                         "expires_at": "2026-12-24T00:00:00Z",
                         "rectification_plan": "Keep full check.sh verification.",
+                        "tracking_issue": "https://github.com/example-org/toy/issues/3",
                         "status": "open",
                     }
                 ],

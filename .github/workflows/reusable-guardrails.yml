@@ -28,6 +28,11 @@ on:
         type: string
         required: false
         default: "policy/exceptions.json"
+      verify_github_issues:
+        description: Whether to verify open waiver tracking_issue metadata live via GitHub REST API
+        type: boolean
+        required: false
+        default: true
       wif_provider:
         description: GCP Workload Identity Federation provider resource name
         type: string
@@ -53,6 +58,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      issues: read
     outputs:
       head_sha: ${{ steps.run_checks.outputs.head_sha }}
       guardrails_resolved_sha: ${{ steps.run_checks.outputs.guardrails_resolved_sha }}
@@ -109,6 +115,9 @@ jobs:
           PORTABILITY_ROOTS: ${{ inputs.portability_roots }}
           CHECK_FORMAL_SYNC: ${{ inputs.check_formal_sync }}
           EXC_FILE: ${{ inputs.exceptions_file }}
+          VERIFY_GITHUB_ISSUES: ${{ inputs.verify_github_issues }}
+          REPO_NAME: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
@@ -167,6 +176,21 @@ jobs:
           }
 
           POLICY_EXC_SCRIPT="$(pick_base_guardrail_script tools/guardrails/policy_exceptions.py)"
+          EXC_HELP="$(python3 -s "$POLICY_EXC_SCRIPT" --help)"
+          if grep -q -- '--expected-repo' <<<"$EXC_HELP"; then
+            EXC_ARGS+=(--expected-repo "$REPO_NAME")
+          elif [ -n "$GUARDRAILS_REF" ]; then
+            echo "Pinned policy_exceptions.py does not support --expected-repo; failing closed" >&2
+            exit 1
+          fi
+          if [ "$VERIFY_GITHUB_ISSUES" = "true" ]; then
+            if grep -q -- '--verify-github-issues' <<<"$EXC_HELP"; then
+              EXC_ARGS+=(--verify-github-issues)
+            elif [ -n "$GUARDRAILS_REF" ]; then
+              echo "Pinned policy_exceptions.py does not support --verify-github-issues; failing closed" >&2
+              exit 1
+            fi
+          fi
           python3 -s "$POLICY_EXC_SCRIPT" "${EXC_ARGS[@]}" > "$OUT_DIR/policy_exceptions.json"
 
           if [ "$RUN_PORTABILITY" = "true" ]; then
@@ -321,6 +345,7 @@ jobs:
           EXPECTED_HEAD_SHA: ${{ needs.checks.outputs.head_sha }}
           INPUT_RUN_PORTABILITY: ${{ inputs.run_portability }}
           INPUT_CHECK_FORMAL_SYNC: ${{ inputs.check_formal_sync }}
+          INPUT_VERIFY_GITHUB_ISSUES: ${{ inputs.verify_github_issues }}
           WIF_PROVIDER: ${{ inputs.wif_provider }}
           SERVICE_ACCOUNT: ${{ inputs.service_account }}
           KEY_VERSION: ${{ inputs.key_version }}
@@ -350,7 +375,7 @@ jobs:
           OUT_DIR="${RUNNER_TEMP}/guardrails-out"
 
           SKIPPED_CHECKS="$(
-            python3 -s - "$OUT_DIR/guardrails-checks.json" "$EXPECTED_HEAD_SHA" "$INPUT_RUN_PORTABILITY" "$INPUT_CHECK_FORMAL_SYNC" <<'PY'
+            python3 -s - "$OUT_DIR/guardrails-checks.json" "$EXPECTED_HEAD_SHA" "$INPUT_RUN_PORTABILITY" "$INPUT_CHECK_FORMAL_SYNC" "$INPUT_VERIFY_GITHUB_ISSUES" "$GUARDRAILS_REF" <<'PY'
           import json
           import sys
           from pathlib import Path
@@ -359,6 +384,8 @@ jobs:
           expected_sha = sys.argv[2]
           input_run_portability = sys.argv[3]
           input_check_formal_sync = sys.argv[4]
+          input_verify_github_issues = sys.argv[5]
+          guardrails_ref = sys.argv[6]
 
           if doc.get("schema") != "agystack.guardrails.checks.v1":
               raise SystemExit(f"Unexpected schema: {doc.get('schema')!r}")
@@ -375,6 +402,14 @@ jobs:
               raise SystemExit(f"policy_exceptions must not be skipped: {policy_exc!r}")
 
           skipped: list[str] = []
+          if input_verify_github_issues == "false":
+              skipped.append("policy_exceptions_github_issues")
+          elif guardrails_ref or "github_issues_verified" in policy_exc:
+              if policy_exc.get("github_issues_verified") is not True:
+                  raise SystemExit(
+                      f"policy_exceptions did not verify GitHub tracking issues live: {policy_exc!r}"
+                  )
+
           portability = doc["windows_portability"]
           if portability.get("skipped_by_config"):
               if portability.get("skipped_by_config") is not True or input_run_portability != "false":
