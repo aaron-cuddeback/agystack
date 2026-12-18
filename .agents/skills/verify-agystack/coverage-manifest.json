@@ -244,14 +244,14 @@
       "formal_models": []
     },
     "skills/setup-agystack/scripts/session_start_drift_check.py": {
-      "sha256": "1372db5ac39dba4acbae184fcbff12697f8f8e445781383bddc3c70e517347c4",
+      "sha256": "ea97b32bef0775a10cbac649df77ef13d6a193d355ce02aef9af0a5b195eb1d4",
       "features": [
         "runtime-and-model-policy"
       ],
       "formal_models": []
     },
     "skills/setup-agystack/scripts/setup_runtime.py": {
-      "sha256": "433c148a5e8d91b10f86aebbec46babb19a80d13bda48db179ae92dabb197244",
+      "sha256": "f76d89fec16092639b1f2e3d9c719b2c8c3c5cf2c60835e21357ed9230cbf93a",
       "features": [
         "runtime-and-model-policy"
       ],
