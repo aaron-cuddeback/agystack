@@ -404,11 +404,14 @@ jobs:
           skipped: list[str] = []
           if input_verify_github_issues == "false":
               skipped.append("policy_exceptions_github_issues")
-          elif guardrails_ref or "github_issues_verified" in policy_exc:
-              if policy_exc.get("github_issues_verified") is not True:
-                  raise SystemExit(
-                      f"policy_exceptions did not verify GitHub tracking issues live: {policy_exc!r}"
-                  )
+          elif policy_exc.get("github_issues_verified") is True:
+              pass
+          elif not guardrails_ref and "github_issues_verified" not in policy_exc:
+              skipped.append("policy_exceptions_github_issues")
+          else:
+              raise SystemExit(
+                  f"policy_exceptions did not verify GitHub tracking issues live: {policy_exc!r}"
+              )
 
           portability = doc["windows_portability"]
           if portability.get("skipped_by_config"):

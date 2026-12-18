@@ -1746,3 +1746,179 @@ def test_policy_exceptions_live_github_issue_verification_matrix(
         github_token="dummy",
     )
     assert ev_empty_ok.ok and ev_empty_ok.github_issues_verified is True and ev_empty_ok.verified_issues == ()
+
+    # Mismatched issue number rejected
+    ev_bad_num = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(good_payload(), number=99),
+    )
+    assert not ev_bad_num.ok and any("mismatched issue number" in v for v in ev_bad_num.violations)
+
+    # Milestone missing due_on rejected
+    ev_no_due = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: dict(
+            good_payload(),
+            milestone={"title": "No Due Date", "state": "open", "due_on": None},
+        ),
+    )
+    assert not ev_no_due.ok and any("missing valid due_on" in v for v in ev_no_due.violations)
+
+    # Empty required_label fails closed
+    ev_empty_label = policy_exceptions.evaluate_ledger(
+        ledger_path,
+        now=now,
+        verify_github_issues=True,
+        required_label="   ",
+        issue_fetcher=lambda _o, _r, _n: good_payload(),
+    )
+    assert not ev_empty_label.ok and any("--required-label" in v for v in ev_empty_label.violations)
+
+    # Malformed github_api_url variants (userinfo, ;params, ?query, #fragment) rejected
+    for bad_api_url in (
+        "https://user:pass@api.github.com",
+        "https://api.github.com/v3;params=1",
+        "https://api.github.com?foo=bar",
+        "https://api.github.com#frag",
+    ):
+        ev_bad_api = policy_exceptions.evaluate_ledger(
+            empty_ledger,
+            now=now,
+            verify_github_issues=True,
+            github_token="dummy",
+            github_api_url=bad_api_url,
+        )
+        assert not ev_bad_api.ok, f"Expected failure for bad github_api_url={bad_api_url!r}"
+        assert any("--github-api-url" in v for v in ev_bad_api.violations)
+
+    # Schema failure with verify_github_issues=True must keep github_issues_verified=False even if open_items is empty
+    broken_ledger = tmp_path / "broken-exceptions.json"
+    broken_waiver = dict(waiver)
+    del broken_waiver["tracking_issue"]
+    broken_ledger.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [broken_waiver]}, indent=2),
+        encoding="utf-8",
+    )
+    ev_broken = policy_exceptions.evaluate_ledger(
+        broken_ledger,
+        now=now,
+        verify_github_issues=True,
+        issue_fetcher=lambda _o, _r, _n: good_payload(),
+    )
+    assert not ev_broken.ok and ev_broken.github_issues_verified is False
+
+    # Case-insensitive duplicate tracking_issue across open waivers rejected
+    case_dup_ledger = tmp_path / "case-dup-exceptions.json"
+    w2 = dict(waiver, id="EXC-LIVE-2", tracking_issue="https://github.com/Example-Org/Demo/issues/19")
+    case_dup_ledger.write_text(
+        json.dumps({"schema_version": 1, "max_concurrent_open": 2, "exceptions": [waiver, w2]}, indent=2),
+        encoding="utf-8",
+    )
+    ev_case_dup = policy_exceptions.evaluate_ledger(case_dup_ledger, now=now)
+    assert not ev_case_dup.ok and any("individual GitHub issues" in v for v in ev_case_dup.violations)
+
+
+def test_fetch_github_issue_blocks_redirects_without_leaking_bearer_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import email.message
+    import http.client
+    import io
+    import urllib.request
+    import urllib.response
+
+    seen_requests: list[tuple[str, str | None]] = []
+    mode: dict[str, object] = {"kind": "ok"}
+
+    def _make_resp(
+        body: bytes, hdrs: email.message.Message, url: str, code: int, msg: str = "OK"
+    ) -> urllib.response.addinfourl:
+        resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, url, code=code)
+        resp.msg = msg  # type: ignore[attr-defined]
+        return resp
+
+    class FakeHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request):  # type: ignore[override]
+            seen_requests.append((req.full_url, req.get_header("Authorization")))
+            kind = mode["kind"]
+            if kind == "ok":
+                body = json.dumps({"number": 19, "state": "open"}).encode("utf-8")
+                hdrs = email.message.Message()
+                hdrs["Content-Type"] = "application/json"
+                return _make_resp(body, hdrs, req.full_url, 200, "OK")
+            if kind == "redirect":
+                code = int(mode["code"])  # type: ignore[arg-type]
+                hdrs = email.message.Message()
+                hdrs["Location"] = str(mode["location"])
+                return _make_resp(b"", hdrs, req.full_url, code, "Redirect")
+            if kind == "http_404":
+                hdrs = email.message.Message()
+                return _make_resp(b"{}", hdrs, req.full_url, 404, "Not Found")
+            if kind == "http_exc":
+                raise http.client.RemoteDisconnected("simulated disconnect")
+            if kind == "bad_json":
+                hdrs = email.message.Message()
+                return _make_resp(b"not-json", hdrs, req.full_url, 200, "OK")
+            raise AssertionError(f"unexpected mode: {kind}")
+
+    class FailIfPlainHTTPHit(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request):  # type: ignore[override]
+            seen_requests.append((req.full_url, req.get_header("Authorization")))
+            raise AssertionError(f"Plain HTTP redirect target was contacted: {req.full_url}")
+
+    real_build_opener = urllib.request.build_opener
+
+    def patched_build_opener(*handlers: object):
+        return real_build_opener(FakeHTTPSHandler(), FailIfPlainHTTPHit(), *handlers)
+
+    monkeypatch.setattr(policy_exceptions.urllib.request, "build_opener", patched_build_opener)
+
+    # 1. 200 OK returns decoded JSON with Bearer auth sent only to api.github.com
+    res = policy_exceptions._fetch_github_issue(
+        "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+    )
+    assert res == {"number": 19, "state": "open"}
+    assert seen_requests == [
+        ("https://api.github.com/repos/example-org/demo/issues/19", "Bearer SYNTHETIC_TOKEN")
+    ]
+
+    # 2. HTTP 301/302/303/307/308 redirects fail closed and NEVER contact the redirect target
+    for code, target in (
+        (301, "https://api.github.com/repos/other/repo/issues/99"),
+        (302, "http://evil.example.test/steal"),
+        (303, "https://evil.example.test/steal"),
+        (307, "http://evil.example.test/steal"),
+        (308, "https://evil.example.test/steal"),
+    ):
+        seen_requests.clear()
+        mode.update({"kind": "redirect", "code": code, "location": target})
+        with pytest.raises(ValueError, match=f"HTTP {code} redirect refused"):
+            policy_exceptions._fetch_github_issue(
+                "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+            )
+        assert len(seen_requests) == 1
+        assert seen_requests[0][0] == "https://api.github.com/repos/example-org/demo/issues/19"
+
+    # 3. HTTP 404, HTTPException, and invalid JSON fail closed cleanly as ValueError
+    mode["kind"] = "http_404"
+    with pytest.raises(ValueError, match="HTTP 404"):
+        policy_exceptions._fetch_github_issue(
+            "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+        )
+
+    mode["kind"] = "http_exc"
+    with pytest.raises(ValueError, match="request failed"):
+        policy_exceptions._fetch_github_issue(
+            "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+        )
+
+    mode["kind"] = "bad_json"
+    with pytest.raises(ValueError, match="invalid JSON"):
+        policy_exceptions._fetch_github_issue(
+            "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
+        )
+

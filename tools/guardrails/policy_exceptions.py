@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -221,11 +222,12 @@ def validate_github_api_url(raw: str) -> str:
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
+        or parsed.params
         or parsed.query
         or parsed.fragment
     ):
         raise ValueError(
-            f"--github-api-url must be an https:// base URL without credentials, query, or fragment, got {raw!r}"
+            f"--github-api-url must be an https:// base URL without credentials, params, query, or fragment, got {raw!r}"
         )
     return cleaned
 
@@ -629,6 +631,50 @@ def _read_git_base_ledger(repo_root: Path, base_ref: str, rel_path: str) -> obje
         raise ValueError(f"invalid base exceptions JSON at {base_ref}:{rel_path}: {exc}") from exc
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on all HTTP 3xx redirects so Bearer tokens never follow redirects."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"refusing HTTP {code} redirect to {newurl}",
+            headers,  # type: ignore[arg-type]
+            fp,  # type: ignore[arg-type]
+        )
+
+    def _reject_redirect(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+    ) -> object:
+        location = headers.get("Location", "") if hasattr(headers, "get") else ""
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"refusing HTTP {code} redirect to {location}",
+            headers,  # type: ignore[arg-type]
+            fp,  # type: ignore[arg-type]
+        )
+
+    http_error_301 = _reject_redirect
+    http_error_302 = _reject_redirect
+    http_error_303 = _reject_redirect
+    http_error_307 = _reject_redirect
+    http_error_308 = _reject_redirect
+
+
 def _fetch_github_issue(
     owner: str,
     repo: str,
@@ -638,7 +684,8 @@ def _fetch_github_issue(
     token: str,
     timeout: int = GITHUB_API_TIMEOUT_SECONDS,
 ) -> object:
-    endpoint = f"{api_url}/repos/{owner}/{repo}/issues/{number}"
+    validated_api_url = validate_github_api_url(api_url)
+    endpoint = f"{validated_api_url}/repos/{owner}/{repo}/issues/{number}"
     req = urllib.request.Request(
         endpoint,
         headers={
@@ -649,12 +696,23 @@ def _fetch_github_issue(
         },
         method="GET",
     )
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if isinstance(status, int) and 300 <= status < 400:
+                raise ValueError(
+                    f"GitHub API HTTP {status} redirect refused fetching {owner}/{repo}#{number}"
+                )
             raw_body = resp.read()
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise ValueError(
+                f"GitHub API HTTP {exc.code} redirect refused fetching {owner}/{repo}#{number} "
+                "(transferred or redirected issues must be updated in policy/exceptions.json)"
+            ) from exc
         raise ValueError(f"GitHub API HTTP {exc.code} fetching {owner}/{repo}#{number}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise ValueError(f"GitHub API request failed fetching {owner}/{repo}#{number}: {exc}") from exc
     try:
         return json.loads(raw_body.decode("utf-8"))
@@ -969,7 +1027,7 @@ def evaluate_ledger(
             issue_fetcher=issue_fetcher,
         )
         violations.extend(issue_violations)
-        github_issues_verified = (not issue_violations) and (not schema_violations)
+        github_issues_verified = not violations
 
     return LedgerEvaluation(
         now=current_now,
