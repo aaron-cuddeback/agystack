@@ -18,15 +18,16 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import setup_runtime  # noqa: E402
 
-_DEPRECATED_MODEL_PREFIXES = ("gemini-3.8-flash", "gemini-4-argon")
+_DEPRECATED_CANONICAL_MODELS = frozenset({"gemini-3.8-flash", "gemini-4-argon"})
 
 
 def _find_deprecated_roles(roles: dict[str, list[str]]) -> list[str]:
     found: list[str] = []
     for role, models in sorted(roles.items()):
         for raw in models:
-            norm = raw.strip().lower().replace("_", "-")
-            if any(norm == p or norm.startswith(f"{p}-") for p in _DEPRECATED_MODEL_PREFIXES):
+            info = setup_runtime.normalize_model_for_surface(raw, surface="cloud_swarm")
+            base_model = str(info.get("base_model") or "").strip().lower()
+            if base_model in _DEPRECATED_CANONICAL_MODELS:
                 found.append(f"{role}={raw}")
     return found
 
@@ -85,10 +86,11 @@ def evaluate_session_drift(
     if not issues:
         return {}
 
+    setup_script = SCRIPT_DIR / "setup_runtime.py"
     summary = (
         "agystack SessionStart drift check found setup issue(s): "
         + "; ".join(issues)
-        + ". Run `python3 skills/setup-agystack/scripts/setup_runtime.py --bootstrap-local` "
+        + f'. Run `python3 "{setup_script}" --bootstrap-local` '
         "or invoke `/setup-agystack` to repair."
     )
     return {
@@ -118,7 +120,22 @@ def main() -> int:
         except Exception:
             payload = {}
 
-    result = evaluate_session_drift(payload)
+    try:
+        result = evaluate_session_drift(payload)
+    except Exception as exc:
+        setup_script = SCRIPT_DIR / "setup_runtime.py"
+        result = {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": (
+                            f"agystack SessionStart drift check encountered an error ({exc}). "
+                            f'Run `python3 "{setup_script}" --bootstrap-local` or `/setup-agystack`.'
+                        )
+                    }
+                }
+            ]
+        }
     sys.stdout.write(json.dumps(result) + "\n")
     return 0
 

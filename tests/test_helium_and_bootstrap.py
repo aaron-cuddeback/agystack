@@ -174,9 +174,50 @@ class TestBootstrapLocalAndSessionStartDrift(unittest.TestCase):
             self.assertIn("injectSteps", out)
             self.assertIn("hooks.json", out["injectSteps"][0]["systemMessage"]["systemMessage"])
 
+    def test_bootstrap_refuses_symlinked_gemini_ancestor_and_invalid_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
+            (fake_home / ".gemini").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                setup_runtime.bootstrap_local_environment(home=fake_home, plugin_root=REPO_ROOT)
+
+            clean_home = Path(tmp) / "clean_home"
+            clean_home.mkdir()
+            with self.assertRaises(ValueError):
+                setup_runtime.bootstrap_local_environment(
+                    home=clean_home, plugin_root=REPO_ROOT, model="gemini-99-bogus"
+                )
+            with self.assertRaises(ValueError):
+                setup_runtime.bootstrap_local_environment(
+                    home=clean_home, plugin_root=REPO_ROOT, region="global", project_id="demo-123"
+                )
+
+    def test_session_start_drift_catches_short_deprecated_alias_and_uses_abs_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            setup_runtime.bootstrap_local_environment(home=fake_home, plugin_root=REPO_ROOT)
+            models_path = fake_home / ".gemini" / "config" / "plugins" / "agystack" / "agystack-models.md"
+            hooks_path = fake_home / ".gemini" / "config" / "hooks.json"
+            models_path.write_text("swarm workers: argon\n", encoding="utf-8")
+            drifted = session_start_drift_check.evaluate_session_drift(
+                {"cwd": str(fake_home), "hookEventName": "SessionStart"},
+                cwd=fake_home,
+                hooks_json_paths=[hooks_path],
+                model_config_path=models_path,
+            )
+            self.assertIn("injectSteps", drifted)
+            msg = drifted["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("argon", msg)
+            self.assertIn(str(SETUP_SCRIPTS / "setup_runtime.py"), msg)
+
     def test_repo_environment_json_is_valid(self) -> None:
         env_json = json.loads((REPO_ROOT / ".agents" / "environment.json").read_text(encoding="utf-8"))
         self.assertIsInstance(env_json.get("install"), str)
+        self.assertNotIn("pipefail", env_json["install"])
         self.assertIn("--bootstrap-local", env_json["install"])
         self.assertIn("bootstrap_guardrails.py", env_json["install"])
 

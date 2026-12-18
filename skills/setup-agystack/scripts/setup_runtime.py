@@ -2723,6 +2723,12 @@ def build_global_agystack_hooks(plugin_root: Path) -> dict:
     return hooks_doc
 
 
+def _refuse_symlink_chain(paths: list[Path]) -> None:
+    for candidate in paths:
+        if _is_link_or_junction(candidate):
+            raise ValueError(f"Refusing symlinked Antigravity config path: {candidate}")
+
+
 def install_global_hooks(
     plugin_root: str | Path | None = None,
     *,
@@ -2730,18 +2736,19 @@ def install_global_hooks(
 ) -> dict:
     resolved_root = _resolve_bootstrap_plugin_root(plugin_root)
     resolved_home = (Path(home).expanduser() if home is not None else Path.home()).resolve()
-    config_dir = resolved_home / ".gemini" / "config"
-    if _is_link_or_junction(config_dir):
-        raise ValueError(f"Refusing symlinked Antigravity config directory: {config_dir}")
+    gemini_dir = resolved_home / ".gemini"
+    config_dir = gemini_dir / "config"
     hooks_path = config_dir / "hooks.json"
-    if _is_link_or_junction(hooks_path):
-        raise ValueError(f"Refusing symlinked hooks.json: {hooks_path}")
+    _refuse_symlink_chain([gemini_dir, config_dir, hooks_path])
 
     existing: dict = {}
     if hooks_path.exists():
         if not hooks_path.is_file():
             raise ValueError(f"hooks.json must be a regular file: {hooks_path}")
-        parsed = json.loads(hooks_path.read_text(encoding="utf-8"))
+        try:
+            parsed = json.loads(hooks_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Existing {hooks_path} contains invalid JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise ValueError(f"Existing {hooks_path} must be a JSON object")
         existing = dict(parsed)
@@ -2774,13 +2781,26 @@ def bootstrap_local_environment(
     force: bool = False,
 ) -> dict:
     """Idempotently bootstrap agystack models, non-secret runtime config, and hooks for fresh VMs."""
+    if not is_valid_model_token(model):
+        raise ValueError(f"Invalid --model token for bootstrap: {model!r}")
+    cleaned_region = (region or "").strip()
+    if not cleaned_region or cleaned_region.lower() == "global":
+        raise ValueError(
+            f"Invalid --region {region!r} for Artifact Registry / Cloud Run; pass a regional location such as 'us-central1'."
+        )
+
     resolved_root = _resolve_bootstrap_plugin_root(plugin_root)
     resolved_home = (Path(home).expanduser() if home is not None else Path.home()).resolve()
-    plugin_cfg_dir = resolved_home / ".gemini" / "config" / "plugins" / "agystack"
-    if _is_link_or_junction(plugin_cfg_dir):
-        raise ValueError(f"Refusing symlinked agystack config directory: {plugin_cfg_dir}")
-
+    gemini_dir = resolved_home / ".gemini"
+    config_dir = gemini_dir / "config"
+    plugins_dir = config_dir / "plugins"
+    plugin_cfg_dir = plugins_dir / "agystack"
     models_target = plugin_cfg_dir / "agystack-models.md"
+    runtime_target = plugin_cfg_dir / "agystack-runtime.json"
+    _refuse_symlink_chain(
+        [gemini_dir, config_dir, plugins_dir, plugin_cfg_dir, models_target, runtime_target]
+    )
+
     if force or not models_target.is_file():
         models_res = write_models_config(preset, models_target)
         models_action = "written"
@@ -2805,16 +2825,15 @@ def bootstrap_local_environment(
         or os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
         or os.environ.get("CLOUDSDK_CORE_PROJECT", "").strip()
     )
-    runtime_target = plugin_cfg_dir / "agystack-runtime.json"
     runtime_action = "skipped_no_project"
     runtime_path_str: str | None = None
     if eff_project:
         eff_bucket = (bucket_name or "").strip() or f"{eff_project}-swarm-results"
-        eff_image = f"{region}-docker.pkg.dev/{eff_project}/agystack/worker:latest"
+        eff_image = f"{cleaned_region}-docker.pkg.dev/{eff_project}/agystack/worker:latest"
         runtime_doc = {
             "runtime": runtime_mode if runtime_mode in ("local", "cloud-run") else "local",
             "project_id": eff_project,
-            "region": region,
+            "region": cleaned_region,
             "job_name": job_name,
             "image": eff_image,
             "parallelism": 16,
