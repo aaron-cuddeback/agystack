@@ -1143,10 +1143,79 @@ def _drive_cloud_swarm_simulation(
     lines.append("[cloud_dispatch --dry-run] tasks_count=2 OK")
     passed += 1
 
+    router_res = _run(
+        [
+            sys.executable,
+            str(scripts_dir / "exec_router.py"),
+            "--workload-type",
+            "monolithic",
+            "--estimated-s",
+            "400",
+            "--repo-privacy",
+            "zero-pii",
+            "--json",
+        ],
+        cwd=scratch_sub,
+        env=env,
+    )
+    assert router_res.returncode == 0, router_res.stdout + router_res.stderr
+    router_payload = json.loads(router_res.stdout)
+    assert router_payload["target"] == "spot" and router_payload["spot_only"] is True
+    lines.append("[exec_router] monolithic 400s zero-pii -> spot OK")
+    passed += 1
+
+    spot_res = _run(
+        [
+            sys.executable,
+            str(scripts_dir / "spot_runner.py"),
+            "boot",
+            "--project",
+            "example-proj",
+            "--instance",
+            "offline-spot-dryrun",
+            "--image",
+            "agystack-spot-preview",
+            "--dry-run",
+        ],
+        cwd=scratch_sub,
+        env=env,
+    )
+    assert spot_res.returncode == 0, spot_res.stdout + spot_res.stderr
+    spot_payload = json.loads(spot_res.stdout)
+    assert spot_payload["ok"] is True and spot_payload["on_demand_fallback_attempted"] is False
+    lines.append("[spot_runner --dry-run] spot-only failover config OK")
+    passed += 1
+
+    cas_dir = scratch_sub / "cas-sample"
+    cas_dir.mkdir(parents=True, exist_ok=True)
+    (cas_dir / "sample.py").write_text("x = 1\n", encoding="utf-8")
+    cas_res = _run(
+        [
+            sys.executable,
+            str(scripts_dir / "action_cache.py"),
+            "--root",
+            str(cas_dir),
+            "key",
+            "--",
+            "pytest",
+            "-q",
+        ],
+        cwd=scratch_sub,
+        env=env,
+    )
+    assert cas_res.returncode == 0, cas_res.stdout + cas_res.stderr
+    cas_payload = json.loads(cas_res.stdout)
+    assert len(cas_payload["key"]) == 64
+    lines.append(f"[action_cache key] sha256={cas_payload['key'][:12]} OK")
+    passed += 1
+
     user_visible = {
         "simulated_tasks_passed": len(harvested),
         "mailbox_cas_retry_seq": json.loads(mailbox_probe.stdout)["steer_seq"],
         "dry_run_dispatch_tasks": disp_payload["tasks_count"],
+        "router_monolithic_target": router_payload["target"],
+        "spot_dry_run_ok": spot_payload["ok"],
+        "action_cache_key_len": len(cas_payload["key"]),
     }
     side_effects = {
         "harvested_scores_path": str(slices_file),

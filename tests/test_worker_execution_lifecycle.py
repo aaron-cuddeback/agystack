@@ -204,13 +204,18 @@ def test_worker_finalization_preserves_evidence(
     monkeypatch.setenv("GCS_BUCKET", "test-bucket")
     monkeypatch.setenv("GCS_PREFIX", "run")
     monkeypatch.setenv("STORAGE_MESSENGER_LOCAL_DIR", str(storage))
+    monkeypatch.setenv("AGYSTACK_WORK_BASE", str(tmp_path))
+    monkeypatch.delenv("SOURCE_BUNDLE_URI", raising=False)
+    monkeypatch.delenv("MANIFEST_URI", raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cloud_worker.tempfile, "gettempdir", lambda: str(tmp_path))
 
     raw_payload = json.dumps({"status": "verified", "checks": [1, 2, 3], "score": 0.98}, indent=2).encode("utf-8")
+    actual_repo_dirs: list[Path] = []
 
     def clone(**kwargs):
-        repo = kwargs["repo_dir"]
+        repo = Path(kwargs["repo_dir"])
+        actual_repo_dirs.append(repo)
         subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
         for key, value in [("user.email", "test@example.com"), ("user.name", "Test")]:
             subprocess.run(["git", "config", key, value], cwd=repo, check=True)
@@ -271,7 +276,8 @@ def test_worker_finalization_preserves_evidence(
         if candidate:
             assert "+value = 2" in (target / "partial.patch.diff").read_text()
     if status == "PASS":
-        assert (worker_repo / "verification.txt").is_file()
+        assert actual_repo_dirs, "clone was not invoked"
+        assert (actual_repo_dirs[-1] / "verification.txt").is_file()
         assert list((target / "evidence/.agystack/diagnostics").glob("verification-*.log"))
     harvested = result_harvester.harvest_candidate_patches("test-bucket", "run", tmp_path / "harvest")
     assert len(harvested) == 1

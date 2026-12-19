@@ -22,9 +22,10 @@ Open a todolist with one entry per phase before launching anything.
 2. Choose the shape: partition into slices, race N workers on identical briefs, or mix both. For a race, declare `first pass`, `rank all`, or `best-of`.
 3. Set N. N is total workers.
 4. Pick worker model from `swarm workers` in `~/.gemini/config/plugins/agystack/agystack-models.md` (default: `flash`).
-5. Execution routing:
-   - For 8 or fewer workers (and unless `agystack-runtime.json` specifies `"runtime": "cloud-run"`), use local `invoke_subagent` fan-out (see `skills/poteto-mode/references/antigravity-tools.md`).
-   - For more than 8 workers or when `agystack-runtime.json` specifies `"runtime": "cloud-run"`, use Cloud Run dispatch.
+5. Execution routing (`skills/cloud-swarm/scripts/exec_router.py`):
+   - Collaboration skills (`/swarm`, `/cloud-swarm`) are decoupled from compute placement and remain directly invocable with explicit `--runtime` overrides (`local`, `cloud-run`, `spot`), still enforcing zero-PII repo classification, task caps, and spend ceilings.
+   - Calibrated thresholds (no local-vs-Cloud-Run racing): single checks `<= 120s` stay on the free local VM (`$0`, `0s` tail); `4..16+` parallel fan-out routes to Cloud Run Jobs (`2c/2g` LLM or `4c/8g` micro-batch); monolithic sweeps `> 120s` route to pre-baked `c2d-standard-16` Spot (`spot_runner.py`: Spot-only multi-zone failover, `OverlayFS`, 5-minute idle self-delete, zero idle disk).
+   - Shared inner-loop action cache (`action_cache.py`): hermetic GCS CAS (`ifGenerationMatch=0`, `payload_sha256` verified) is strictly for inner-loop edit turns and refuses under `CI=true` or `--strict-uncached`.
 6. **Exact SHAs and measurement method.** When workers verify or measure commits, name the exact SHAs in each brief. When a worker measures performance or counts, also name the method (sample count, what one sample is, and execution order). Require every worker to echo both in its result.
 
 ## Phase B: Fan out (Cloud Run Dispatch)
