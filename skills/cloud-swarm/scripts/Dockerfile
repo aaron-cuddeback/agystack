@@ -11,6 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
 ARG TLA2TOOLS_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 ARG NODE_VERSION=22.24.0
 ARG BUN_VERSION=1.3.14
+ARG ESLINT_VERSION=10.17.0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
@@ -46,6 +47,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
     && rm -f /tmp/node.tar.xz \
     && node --version && npm --version \
+    && npm install -g --no-audit --no-fund --ignore-scripts "eslint@${ESLINT_VERSION}" \
+    && eslint --version \
+    && npm cache clean --force \
     && curl -fsSL -o /tmp/bun.zip "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${bun_dir}.zip" \
     && echo "${bun_sha}  /tmp/bun.zip" | sha256sum -c - \
     && unzip -j /tmp/bun.zip "${bun_dir}/bun" -d /usr/local/bin \
@@ -68,6 +72,9 @@ RUN pip install --no-cache-dir -r /app/requirements.txt \
     && pip install --no-cache-dir --require-hashes -r /app/requirements-tools.txt
 
 COPY cloud_worker.py /app/cloud_worker.py
+COPY exec_router.py /app/exec_router.py
+COPY spot_runner.py /app/spot_runner.py
+COPY action_cache.py /app/action_cache.py
 COPY storage_uploader.py /app/storage_uploader.py
 COPY storage_messenger.py /app/storage_messenger.py
 COPY worker /app/worker

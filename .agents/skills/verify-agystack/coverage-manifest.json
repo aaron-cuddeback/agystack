@@ -59,6 +59,13 @@
       ],
       "formal_models": []
     },
+    "skills/cloud-swarm/scripts/action_cache.py": {
+      "sha256": "256a21ecfee0067548897db4c42bc87a4a7c0d375c734f3c51a3583e1832b727",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
     "skills/cloud-swarm/scripts/cloud_dispatch.py": {
       "sha256": "eaabacc4e8a3c8e1e23ad67f9fd5c6c6816eab1eddc5f6ae386295335e743bc4",
       "features": [
@@ -67,7 +74,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/cloud_worker.py": {
-      "sha256": "32d90fb6c1b2f9f3807a40f99ebc349991cbc1a6ff1a8e5316dc936bc0319c01",
+      "sha256": "3996018a1fed19050c07ccf6df9547db0a1e72f69768e5d70c4a73bfce6629c5",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -82,6 +89,13 @@
     },
     "skills/cloud-swarm/scripts/dispatch/mailbox_controller.py": {
       "sha256": "92b409e381974641707960782532fe4c6727e0e4eb58f6989aa2d6378a111bc3",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/exec_router.py": {
+      "sha256": "aace8cd5f09793be6c211d87a4735c047d591dba8b28c402631f16d822dd8161",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -103,6 +117,13 @@
     },
     "skills/cloud-swarm/scripts/simulate_cloud_swarm.py": {
       "sha256": "da9697aa5ac0b9787a646a978440ee942dcee02d3fa28609a68cc17a3443e98b",
+      "features": [
+        "cloud-swarm-simulation"
+      ],
+      "formal_models": []
+    },
+    "skills/cloud-swarm/scripts/spot_runner.py": {
+      "sha256": "cbca669e00eed647c036b1bbd47800d27fb3b8f0ae981647d2f0d065b055e4a3",
       "features": [
         "cloud-swarm-simulation"
       ],
@@ -167,7 +188,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/worker/partner_engine.py": {
-      "sha256": "3687417b6df8a25533067bace00ed617062b5967de461980da77e66e9d9b09a1",
+      "sha256": "3569c5eac415e3d48088c5651d8d1b9090fafba72ece26be614e03afc437d478",
       "features": [
         "cloud-swarm-simulation"
       ],

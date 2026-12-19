@@ -10,6 +10,7 @@ and outputs a structured report.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -805,13 +807,16 @@ from worker.partner_engine import (
     PARTNER_MODEL_ALIASES as PARTNER_MODEL_ALIASES,
     PARTNER_MODELS as PARTNER_MODELS,
     WORKSPACE_TOOLS as WORKSPACE_TOOLS,
+    call_with_rate_limit_retry as call_with_rate_limit_retry,
     execute_claude_model_agent as execute_claude_model_agent,
     execute_deepseek_model_agent as execute_deepseek_model_agent,
     execute_fable_model_agent as execute_fable_model_agent,
+    execute_openai_compat_agent as execute_openai_compat_agent,
     execute_partner_model_agent as execute_partner_model_agent,
     execute_workspace_tool as execute_workspace_tool,
     is_deepseek_model as is_deepseek_model,
     is_fable_model as is_fable_model,
+    is_openai_compat_model as is_openai_compat_model,
     is_partner_model as is_partner_model,
     measure_partner_client_startup as measure_partner_client_startup,
 )
@@ -1008,6 +1013,17 @@ def execute_task(
         return ("PASS" if res.returncode == 0 else "ISSUES"), output
 
     resolved_model = resolve_worker_model(raw_model=model_override, task_item=task_item)
+    if is_openai_compat_model(resolved_model):
+        emit_milestone(task_index, "RUNNING_AGENT", f"OpenAI-compatible agent ({resolved_model})")
+        return execute_openai_compat_agent(
+            model=resolved_model,
+            task_brief=task_brief,
+            repo_dir=repo_dir,
+            task_item=task_item,
+            task_index=task_index,
+            limits=limits,
+        )
+
     if is_deepseek_model(resolved_model):
         location_override = _resolve_worker_vertex_location(resolved_model, location) or "global"
         emit_milestone(task_index, "RUNNING_AGENT", f"Vertex Model Garden agent ({resolved_model})")
@@ -1075,76 +1091,86 @@ def execute_task(
             )
             custom_tools.append(ask_tool)
 
-        config_kwargs = {
-            "model": resolved_model,
-            "capabilities": capabilities,
-            "workspace_dir": str(repo_dir),
-            "policies": policies,
-            "system_prompt": os.environ.get("AGYSTACK_WORKER_SYSTEM_PROMPT") or POTETO_WORKER_SYSTEM_PROMPT,
-        }
-        if custom_tools:
-            config_kwargs["custom_tools"] = custom_tools
+        def _build_local_agent_config(target_model: str) -> Any:
+            cfg_kwargs: Dict[str, Any] = {
+                "model": target_model,
+                "capabilities": capabilities,
+                "workspace_dir": str(repo_dir),
+                "policies": policies,
+                "system_prompt": os.environ.get("AGYSTACK_WORKER_SYSTEM_PROMPT") or POTETO_WORKER_SYSTEM_PROMPT,
+            }
+            if custom_tools:
+                cfg_kwargs["custom_tools"] = custom_tools
 
-        if hooks is not None and types is not None:
-            agent_hooks = create_agent_hooks(
-                messenger=messenger,
-                task_index=task_index,
-                tracker=tracker,
-                hooks_module=hooks,
-                types_module=types,
-            )
-            if agent_hooks:
-                config_kwargs["hooks"] = agent_hooks
+            if hooks is not None and types is not None:
+                agent_hooks = create_agent_hooks(
+                    messenger=messenger,
+                    task_index=task_index,
+                    tracker=tracker,
+                    hooks_module=hooks,
+                    types_module=types,
+                )
+                if agent_hooks:
+                    cfg_kwargs["hooks"] = agent_hooks
 
-        if use_vertex:
-            resolved_project = (
-                project
-                or os.environ.get("VERTEXAI_PROJECT")
-                or os.environ.get("GCP_PROJECT")
-                or os.environ.get("PROJECT_ID")
-            )
-            resolved_location = _resolve_worker_vertex_location(resolved_model, location) or "us-central1"
-            config_kwargs["vertex"] = True
-            config_kwargs["project"] = resolved_project
-            config_kwargs["location"] = resolved_location
-            if api_key:
-                config_kwargs["api_key"] = api_key
-        else:
-            config_kwargs["api_key"] = api_key
+            if use_vertex:
+                resolved_project = (
+                    project
+                    or os.environ.get("VERTEXAI_PROJECT")
+                    or os.environ.get("GCP_PROJECT")
+                    or os.environ.get("PROJECT_ID")
+                )
+                resolved_location = _resolve_worker_vertex_location(target_model, location) or "us-central1"
+                cfg_kwargs["vertex"] = True
+                cfg_kwargs["project"] = resolved_project
+                cfg_kwargs["location"] = resolved_location
+                if api_key:
+                    cfg_kwargs["api_key"] = api_key
+            else:
+                cfg_kwargs["api_key"] = api_key
 
-        try:
-            config = LocalAgentConfig(**config_kwargs)
-        except TypeError as exc:
-            emit_milestone(task_index, "AGENT_FALLBACK", f"Dropped optional capabilities: {exc}")
-            print(
-                f"Warning: LocalAgentConfig initialization failed with TypeError ({exc}). "
-                "Dropping custom_tools, system_prompt, and hooks for fallback compatibility.",
-                file=sys.stderr,
-            )
-            config_kwargs.pop("custom_tools", None)
-            config_kwargs.pop("system_prompt", None)
-            config_kwargs.pop("hooks", None)
-            config = LocalAgentConfig(**config_kwargs)
+            try:
+                return LocalAgentConfig(**cfg_kwargs)
+            except TypeError as exc:
+                emit_milestone(task_index, "AGENT_FALLBACK", f"Dropped optional capabilities: {exc}")
+                print(
+                    f"Warning: LocalAgentConfig initialization failed with TypeError ({exc}). "
+                    "Dropping custom_tools, system_prompt, and hooks for fallback compatibility.",
+                    file=sys.stderr,
+                )
+                cfg_kwargs.pop("custom_tools", None)
+                cfg_kwargs.pop("system_prompt", None)
+                cfg_kwargs.pop("hooks", None)
+                return LocalAgentConfig(**cfg_kwargs)
 
         emit_user_input(task_index, task_brief)
 
-        async def _run_agent_turn() -> str:
-            async with Agent(config=config) as agent:
-                resp = await agent.chat(task_brief)
-                if hasattr(resp, "thinking") and resp.thinking:
-                    emit_thought(task_index, str(resp.thinking))
-                elif hasattr(resp, "thoughts") and resp.thoughts:
-                    emit_thought(task_index, str(resp.thoughts))
-                if hasattr(resp, "text"):
-                    res = resp.text() if callable(resp.text) else resp.text
-                    text = await res if asyncio.iscoroutine(res) else str(res)
-                else:
-                    text = str(resp)
-                emit_agent_response(task_index, text)
-                return text
+        def _invoke_antigravity(target_model: str) -> str:
+            cfg = _build_local_agent_config(target_model)
+
+            async def _run_agent_turn() -> str:
+                async with Agent(config=cfg) as agent:
+                    resp = await agent.chat(task_brief)
+                    if hasattr(resp, "thinking") and resp.thinking:
+                        emit_thought(task_index, str(resp.thinking))
+                    elif hasattr(resp, "thoughts") and resp.thoughts:
+                        emit_thought(task_index, str(resp.thoughts))
+                    if hasattr(resp, "text"):
+                        res = resp.text() if callable(resp.text) else resp.text
+                        text = await res if asyncio.iscoroutine(res) else str(res)
+                    else:
+                        text = str(resp)
+                    emit_agent_response(task_index, text)
+                    return text
+
+            return asyncio.run(_run_agent_turn())
 
         with TokenShield(task_index=task_index):
-            agent_text = asyncio.run(_run_agent_turn())
+            agent_text, _effective_model = call_with_rate_limit_retry(
+                _invoke_antigravity,
+                primary_model=resolved_model,
+                on_retry=lambda msg: emit_milestone(task_index, "RETRY", msg),
+            )
         return evaluate_agent_status(agent_text)
     except ImportError:
         return "BLOCKED", "Missing dependency: google.antigravity Python package is not installed."
@@ -1154,6 +1180,8 @@ def execute_task(
 
 def resolve_use_vertex(task_model: str, environ: Optional[Mapping[str, str]] = None) -> bool:
     env = os.environ if environ is None else environ
+    if is_openai_compat_model(task_model):
+        return False
     raw_flag = env.get("USE_VERTEX_AI", "").strip().lower()
     is_vertex_only = is_partner_model(task_model) or is_deepseek_model(task_model)
     if raw_flag in ("0", "false", "no"):
@@ -1169,6 +1197,72 @@ def resolve_use_vertex(task_model: str, environ: Optional[Mapping[str, str]] = N
         or bool(env.get("VERTEXAI_PROJECT", "").strip())
         or bool(env.get("GCP_PROJECT", "").strip())
     )
+
+
+def _sanitize_run_token(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (raw or "").strip()).strip(".-")
+    return cleaned[:48] or uuid.uuid4().hex[:12]
+
+
+def _assert_safe_rmtree_target(target: Path, *, cwd: Optional[Path] = None) -> None:
+    resolved_target = target.resolve()
+    resolved_cwd = (cwd if cwd is not None else Path.cwd()).resolve()
+    forbidden = {Path("/").resolve(), Path("/workspace").resolve()}
+    try:
+        forbidden.add(Path.home().resolve())
+    except RuntimeError:
+        pass
+    if resolved_target in forbidden:
+        raise RuntimeError(f"Refusing to delete protected workspace directory: {resolved_target}")
+    if resolved_target == resolved_cwd or resolved_target in resolved_cwd.parents:
+        raise RuntimeError(
+            f"Refusing to delete active working directory or ancestor: {resolved_target} (cwd={resolved_cwd})"
+        )
+
+
+def _safe_cleanup_repo_dir(repo_dir: Path, *, cwd: Optional[Path] = None) -> None:
+    if not repo_dir.exists():
+        return
+    _assert_safe_rmtree_target(repo_dir, cwd=cwd)
+    import stat as _stat
+
+    def _handle_rm_readonly(func, path_str, _exc):
+        try:
+            os.chmod(path_str, _stat.S_IWRITE | _stat.S_IREAD)
+        except OSError:
+            pass
+        try:
+            func(path_str)
+        except OSError:
+            pass
+
+    try:
+        shutil.rmtree(repo_dir, onexc=_handle_rm_readonly)
+    except TypeError:
+        shutil.rmtree(repo_dir, onerror=_handle_rm_readonly)
+
+
+def allocate_worker_repo_dir(
+    task_index: int,
+    *,
+    session_id: Optional[str] = None,
+    work_base: Optional[Path] = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Path:
+    env = os.environ if environ is None else environ
+    if work_base is not None:
+        base = Path(work_base)
+    else:
+        explicit_base = (env.get("AGYSTACK_WORK_BASE") or "").strip()
+        if explicit_base:
+            base = Path(explicit_base)
+        elif Path("/workspace").exists() and not env.get("PYTEST_CURRENT_TEST"):
+            base = Path("/workspace")
+        else:
+            base = Path(tempfile.gettempdir())
+    raw_run_id = session_id or env.get("SWARM_SESSION_ID") or env.get("CLOUD_RUN_EXECUTION") or ""
+    run_token = _sanitize_run_token(raw_run_id)
+    return base / f"run-{run_token}-{os.getpid()}" / f"repo-task-{task_index}"
 
 
 def main() -> None:
@@ -1227,7 +1321,18 @@ def main() -> None:
         )
         sys.exit(1)
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not use_vertex and not gemini_api_key:
+    openai_compat_base_url = (
+        os.environ.get("OPENAI_COMPAT_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+    ).strip()
+    if is_openai_compat_model(task_model):
+        if not openai_compat_base_url:
+            emit_milestone(task_index, "COMPLETE", "BLOCKED")
+            print(
+                "[STATUS: BLOCKED]\nEvidence: Missing OPENAI_COMPAT_BASE_URL (or OPENAI_BASE_URL) for openai-compat model.\nSummary: Authentication configuration error.",
+                flush=True,
+            )
+            sys.exit(1)
+    elif not use_vertex and not gemini_api_key:
         emit_milestone(task_index, "COMPLETE", "BLOCKED")
         print(
             "[STATUS: BLOCKED]\nEvidence: Missing authentication. Neither USE_VERTEX_AI nor GEMINI_API_KEY is provided.\nSummary: Authentication configuration error.",
@@ -1239,25 +1344,8 @@ def main() -> None:
 
     base_branch = os.environ.get("BASE_BRANCH", "").strip() or None
 
-    work_base = Path("/workspace") if Path("/workspace").exists() else Path(tempfile.gettempdir())
-    repo_dir = work_base / f"repo-task-{task_index}"
-    if repo_dir.exists():
-        import stat as _stat
-
-        def _handle_rm_readonly(func, path_str, _exc):
-            try:
-                os.chmod(path_str, _stat.S_IWRITE | _stat.S_IREAD)
-            except OSError:
-                pass
-            try:
-                func(path_str)
-            except OSError:
-                pass
-
-        try:
-            shutil.rmtree(repo_dir, onexc=_handle_rm_readonly)
-        except TypeError:
-            shutil.rmtree(repo_dir, onerror=_handle_rm_readonly)
+    repo_dir = allocate_worker_repo_dir(task_index)
+    _safe_cleanup_repo_dir(repo_dir)
     repo_dir.mkdir(parents=True, exist_ok=True)
     telemetry_log_path = Path(tempfile.gettempdir()) / f"agystack_telemetry_{task_index}_{os.getpid()}.json"
     os.environ.setdefault("AGYSTACK_TELEMETRY_LOG", str(telemetry_log_path))

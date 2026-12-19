@@ -13,6 +13,14 @@ sys.path.insert(0, str(REPO_ROOT / "skills" / "setup-agystack" / "scripts"))
 import setup_runtime
 
 
+_OK_REQUIRED_DEPS = {
+    "bun": {"installed": True, "version": "1.3.14", "ok": True, "error": None, "required": True},
+    "gh": {"installed": True, "version": "2.97.0", "ok": True, "error": None, "required": True},
+    "gt": {"installed": False, "version": None, "ok": False, "error": "not found", "required": False},
+    "gcloud": {"installed": False, "version": None, "ok": False, "error": "not found", "required": False},
+}
+
+
 @contextlib.contextmanager
 def isolated_home():
     with tempfile.TemporaryDirectory() as tmp_home:
@@ -20,13 +28,24 @@ def isolated_home():
         clean_env["HOME"] = tmp_home
         clean_env["USERPROFILE"] = tmp_home
         clean_env["APPDATA"] = str(Path(tmp_home) / ".config")
-        clean_env.pop("HOMEDRIVE", None)
-        clean_env.pop("HOMEPATH", None)
-        clean_env.pop("ANTIGRAVITY_APP_DATA_DIR", None)
-        clean_env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
-        clean_env.pop("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE", None)
-        clean_env.pop("CLOUDSDK_AUTH_ACCESS_TOKEN", None)
-        clean_env.pop("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", None)
+        for key in (
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "ANTIGRAVITY_APP_DATA_DIR",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+            "CLOUDSDK_AUTH_ACCESS_TOKEN",
+            "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE",
+            "CLOUDSDK_CORE_PROJECT",
+            "CLOUDSDK_BILLING_QUOTA_PROJECT",
+            "CLOUDSDK_ACTIVE_CONFIG_NAME",
+            "GCP_PROJECT",
+            "GOOGLE_CLOUD_PROJECT",
+            "VERTEXAI_PROJECT",
+            "PROJECT_ID",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ):
+            clean_env.pop(key, None)
         with patch.dict(os.environ, clean_env, clear=True):
             yield Path(tmp_home).resolve()
 
@@ -694,7 +713,8 @@ class TestSetupRuntimePlatformValidation(unittest.TestCase):
             self.assertTrue(res["skill_collisions"]["ok"])
             self.assertFalse(res["skill_collisions"]["collision"])
 
-    def test_doctor_platform_overall_status_ok_exit_0(self):
+    @patch("setup_runtime.check_dependencies", return_value=_OK_REQUIRED_DEPS)
+    def test_doctor_platform_overall_status_ok_exit_0(self, _mock_deps):
         with isolated_home() as tmp_home:
             with patch("sys.argv", ["setup_runtime.py", "--doctor"]):
                 with patch("sys.stdout", new_callable=io.StringIO) as mock_out:
@@ -1309,7 +1329,8 @@ class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
         exe.chmod(0o755)
         return exe
 
-    def test_adc_missing_without_vertex_config_passes_for_isolated_ci(self):
+    @patch("setup_runtime.check_dependencies", return_value=_OK_REQUIRED_DEPS)
+    def test_adc_missing_without_vertex_config_passes_for_isolated_ci(self, _mock_deps):
         with isolated_home() as tmp_home:
             res = setup_runtime.check_adc_quota_project(
                 adc_path=tmp_home / "missing_adc.json",
@@ -1333,7 +1354,8 @@ class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
                     self.assertFalse(report["adc_quota_project"]["adc_found"])
                     self.assertIn("python_path", report)
 
-    def test_adc_missing_with_vertex_config_warns_without_failing_doctor(self):
+    @patch("setup_runtime.check_dependencies", return_value=_OK_REQUIRED_DEPS)
+    def test_adc_missing_with_vertex_config_warns_without_failing_doctor(self, _mock_deps):
         with isolated_home() as tmp_home:
             rt_cfg = tmp_home / ".gemini" / "config" / "plugins" / "agystack" / "agystack-runtime.json"
             rt_cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -1404,7 +1426,8 @@ class TestSetupRuntimeAdcAndPythonPath(unittest.TestCase):
             self.assertEqual(res["quota_project_id"], "sa-proj-42")
             self.assertIsNone(res["warning"])
 
-    def test_python_shim_precedence_detects_pyenv_shims_and_direct_precedence(self):
+    @patch("setup_runtime.check_dependencies", return_value=_OK_REQUIRED_DEPS)
+    def test_python_shim_precedence_detects_pyenv_shims_and_direct_precedence(self, _mock_deps):
         with isolated_home() as tmp_home:
             shims_dir = tmp_home / "opt" / "pyenv" / "shims"
             direct_dir = tmp_home / "opt" / "pyenv" / "versions" / "3.12.16" / "bin"
