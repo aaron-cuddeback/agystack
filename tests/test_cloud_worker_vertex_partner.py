@@ -177,6 +177,8 @@ class TestVertexPartnerExecution(unittest.TestCase):
         mock_anthropic.AnthropicVertex.return_value = mock_client
 
         env = {
+            "VERTEXAI_PROJECT": "",
+            "GOOGLE_CLOUD_PROJECT": "",
             "GCP_PROJECT": "env-gcp-project",
             "REGION": "",
             "VERTEXAI_LOCATION": "",

@@ -773,10 +773,11 @@ class TestConversationalSteeringTool(unittest.TestCase):
         orig_cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp_ws:
             ws_root = Path(tmp_ws)
-            expected_repo_dir = ws_root / "repo-task-0"
             captured_heads: dict[str, str] = {}
+            captured_repo_dirs: list[Path] = []
 
             def fake_clone(*, repo_dir, **_kwargs):
+                captured_repo_dirs.append(Path(repo_dir))
                 subprocess.run(["git", "init", "-b", "main", str(repo_dir)], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
                 subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@example.com"], check=True)
@@ -809,7 +810,13 @@ class TestConversationalSteeringTool(unittest.TestCase):
                 "TASK_BRIEF": "Test late steer",
                 "SWARM_SESSION_ID": "worker-late-sess",
                 "GCS_BUCKET": self.bucket_name,
+                "GCS_PREFIX": "",
+                "MANIFEST_URI": "",
+                "MANIFEST_JSON": "",
+                "SOURCE_BUNDLE_URI": "",
+                "MODEL_OVERRIDE": "",
                 "STORAGE_MESSENGER_LOCAL_DIR": str(self.storage_root),
+                "AGYSTACK_WORK_BASE": str(ws_root),
                 "USE_VERTEX_AI": "0",
                 "GEMINI_API_KEY": "fake-key",
             }
@@ -867,8 +874,11 @@ class TestConversationalSteeringTool(unittest.TestCase):
                         cloud_worker.main()
                 self.assertEqual(sys_exit.exception.code, 1)
                 self.assertIn("[STATUS: BLOCKED]", out_abort.getvalue())
+                self.assertTrue(captured_repo_dirs)
+                abort_repo_dir = captured_repo_dirs[-1]
+                self.assertTrue(abort_repo_dir.resolve().is_relative_to(ws_root.resolve()))
                 head_after = subprocess.run(
-                    ["git", "-C", str(expected_repo_dir), "rev-parse", "HEAD"],
+                    ["git", "-C", str(abort_repo_dir), "rev-parse", "HEAD"],
                     check=True,
                     capture_output=True,
                     text=True,
