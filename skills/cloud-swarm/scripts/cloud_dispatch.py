@@ -43,6 +43,10 @@ except ImportError:
     TERMINAL_STATES = set()
     resolve_execution_limits = None
 
+import action_cache
+import exec_router
+import spot_runner
+
 
 TIER3_DEDICATED_MODELS = {
     "glm-5-3-flash",
@@ -2243,10 +2247,19 @@ def validate_cloud_admission(
         else:
             warnings.append(msg)
 
+    raw_privacy = policy_data.get("privacy_tier") if isinstance(policy_data, dict) else None
+    if isinstance(raw_privacy, str) and raw_privacy.strip().lower() in ("zero-pii", "restricted"):
+        privacy_tier = raw_privacy.strip().lower()
+    elif isinstance(policy_data, dict) and policy_data.get("cloud_swarm_allowed") is False:
+        privacy_tier = "restricted"
+    else:
+        privacy_tier = "unknown"
+
     live_ready = (
         not violations
         and policy_present
         and bool(policy_data and policy_data.get("cloud_swarm_allowed") is True)
+        and privacy_tier == "zero-pii"
         and cost_confirmed
         and source_auth_mode != "none"
         and 1 <= task_count <= effective_cap
@@ -2259,6 +2272,7 @@ def validate_cloud_admission(
         "policy_present": policy_present,
         "policy_path": str(found_policy) if found_policy else None,
         "policy_allowed": bool(policy_data.get("cloud_swarm_allowed")) if isinstance(policy_data, dict) else None,
+        "privacy_tier": privacy_tier,
         "effective_max_tasks": effective_cap,
         "ceiling_max_tasks": ceiling,
         "task_count": task_count,
@@ -2266,6 +2280,47 @@ def validate_cloud_admission(
         "violations": violations,
         "warnings": warnings,
     }
+
+
+def resolve_dispatch_route(
+    *,
+    runtime_arg: str,
+    workload_kind: str,
+    estimated_local_s: float,
+    task_count: int,
+    admission: Dict[str, Any],
+    skill: Optional[str] = None,
+    cloud_auth_ready: bool = True,
+) -> exec_router.RouteDecision:
+    """Resolve placement via exec_router using strict privacy_tier from cloud policy."""
+    raw_privacy = str(admission.get("privacy_tier") or "unknown").lower()
+    repo_privacy: exec_router.RepoPrivacy
+    if raw_privacy == "zero-pii":
+        repo_privacy = "zero-pii"
+    elif raw_privacy == "restricted":
+        repo_privacy = "restricted"
+    else:
+        repo_privacy = "unknown"
+    explicit_runtime: Optional[exec_router.RuntimeTarget] = None
+    if runtime_arg != "auto":
+        explicit_runtime = runtime_arg  # type: ignore[assignment]
+    kind_val: exec_router.WorkloadKind = workload_kind  # type: ignore[assignment]
+    policy = exec_router.RouterPolicy(
+        max_cloud_tasks=max(
+            exec_router.DEFAULT_MAX_CLOUD_TASKS,
+            int(admission.get("effective_max_tasks") or exec_router.DEFAULT_MAX_CLOUD_TASKS),
+        )
+    )
+    spec = exec_router.WorkloadSpec(
+        kind=kind_val,
+        estimated_local_s=estimated_local_s,
+        task_count=task_count,
+        repo_privacy=repo_privacy,
+        skill=skill,
+        explicit_runtime=explicit_runtime,
+        cloud_auth_ready=cloud_auth_ready,
+    )
+    return exec_router.route_workload(spec, policy=policy)
 
 
 def main() -> None:
@@ -2312,6 +2367,12 @@ def main() -> None:
     parser.add_argument("--conversation-id", type=str, default=None, help="Coordinator conversation ID for swarm dashboard artifact.")
     parser.add_argument("--ignore-partial-failures", action="store_true", help="Allow promotion of candidate patches from partially-failed swarm executions.")
     parser.add_argument("--list-models", action="store_true", help="List supported cloud swarm models and their Model Garden friction tiers.")
+    parser.add_argument("--runtime", choices=("auto", "local", "cloud-run", "spot"), default="auto", help="Execution runtime placement (default: auto calibrated router).")
+    parser.add_argument("--workload-kind", choices=("verify", "sweep", "llm-fanout", "monolithic"), default="verify", help="Workload shape for calibrated auto-routing.")
+    parser.add_argument("--estimated-local-s", type=float, default=60.0, help="Estimated local single-VM duration in seconds for calibrated routing.")
+    parser.add_argument("--skill", type=str, default=None, help="Invoked skill name (e.g. swarm, cloud-swarm).")
+    parser.add_argument("--spot-image", type=str, default=None, help="Override GCE image name for Spot execution.")
+    parser.add_argument("--action-cache-bucket", type=str, default=None, help="Optional GCS CAS action cache bucket for inner-loop command tasks.")
     parser.set_defaults(wait=True)
 
     subparsers = parser.add_subparsers(dest="subcommand", help="Optional subcommand")
@@ -2689,6 +2750,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
     secret_backed_gh_token = any(str(k).strip().upper() == "GH_TOKEN" for k in active_secret_keys)
 
     live_dispatch = not args.dry_run and not args.preflight and not getattr(args, "show_policy", False)
+    explicit_cloud_mode = bool(args.preflight or getattr(args, "show_policy", False))
     admission = validate_cloud_admission(
         repo_dir=Path.cwd(),
         policy_path=getattr(args, "cloud_policy", None),
@@ -2702,7 +2764,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         gcs_bucket=gcs_bucket,
         confirm_cloud_cost=bool(getattr(args, "confirm_cloud_cost", False)),
         max_tasks_cap_arg=getattr(args, "max_tasks_cap", None),
-        live_dispatch=live_dispatch,
+        live_dispatch=live_dispatch if explicit_cloud_mode else False,
         require_policy=bool(getattr(args, "show_policy", False)),
         local_origin_url=local_origin_url,
     )
@@ -2715,12 +2777,143 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             sys.exit(1)
         return
 
-    if admission["violations"]:
-        for err in admission["violations"]:
-            print(f"Error [Admission]: {err}", file=sys.stderr)
-        sys.exit(1)
-    for warn in admission["warnings"]:
-        print(f"Warning [Admission]: {warn}", file=sys.stderr)
+    if explicit_cloud_mode:
+        if admission["violations"]:
+            for err in admission["violations"]:
+                print(f"Error [Admission]: {err}", file=sys.stderr)
+            sys.exit(1)
+        for warn in admission["warnings"]:
+            print(f"Warning [Admission]: {warn}", file=sys.stderr)
+        route_decision = None
+    else:
+        route_decision = resolve_dispatch_route(
+            runtime_arg=args.runtime,
+            workload_kind=args.workload_kind,
+            estimated_local_s=args.estimated_local_s,
+            task_count=task_count,
+            admission=admission,
+            skill=args.skill,
+            cloud_auth_ready=bool(use_vertex or gemini_api_key or secret_backed_api_key or args.dry_run),
+        )
+        if route_decision.target == "local" and route_decision.admitted:
+            payload = {
+                "runtime": "local",
+                "tasks_count": task_count,
+                "route_decision": route_decision.to_dict(),
+                "admission": admission,
+                "gcloud_command": None,
+            }
+            print(json.dumps(payload, indent=2))
+            return
+
+        if live_dispatch and not admission["policy_present"] and args.runtime in ("cloud-run", "spot"):
+            print(
+                f"Error [Admission]: Missing repo cloud policy {CLOUD_POLICY_FILENAME} "
+                f'with {{"cloud_swarm_allowed": true, "privacy_tier": "zero-pii"}}.',
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if admission["violations"]:
+            for err in admission["violations"]:
+                print(f"Error [Admission]: {err}", file=sys.stderr)
+            sys.exit(1)
+        if not route_decision.admitted:
+            allow_unpolicied_dry_run = bool(
+                args.dry_run
+                and args.runtime in ("cloud-run", "spot")
+                and not admission["policy_present"]
+            )
+            if not allow_unpolicied_dry_run:
+                print(f"Error [Router]: {route_decision.reason}", file=sys.stderr)
+                for v in route_decision.policy_violations:
+                    print(f"Error [Router]: {v}", file=sys.stderr)
+                sys.exit(1)
+
+        if live_dispatch:
+            admission = validate_cloud_admission(
+                repo_dir=Path.cwd(),
+                policy_path=getattr(args, "cloud_policy", None),
+                task_count=task_count,
+                model=model,
+                tasks=tasks_list,
+                repo_url=repo_url,
+                active_secret_keys=active_secret_keys,
+                secrets_mapping=secrets_mapping,
+                source_bundle_gcs=bool(getattr(args, "source_bundle_gcs", False)),
+                gcs_bucket=gcs_bucket,
+                confirm_cloud_cost=bool(getattr(args, "confirm_cloud_cost", False)),
+                max_tasks_cap_arg=getattr(args, "max_tasks_cap", None),
+                live_dispatch=True,
+                require_policy=True,
+                local_origin_url=local_origin_url,
+            )
+            if admission["violations"]:
+                for err in admission["violations"]:
+                    print(f"Error [Admission]: {err}", file=sys.stderr)
+                sys.exit(1)
+        for warn in admission["warnings"]:
+            print(f"Warning [Admission]: {warn}", file=sys.stderr)
+
+        if route_decision.target == "spot":
+            if not project and not args.dry_run:
+                print("Error: GCP project is required for Spot execution.", file=sys.stderr)
+                sys.exit(1)
+            spot_project = project or "dry-run-project"
+            spot_session = args.session_id or f"spot-{int(time.time())}"
+            spot_instance = re.sub(r"[^a-z0-9-]", "-", f"agystack-{spot_session}".lower()).strip("-")[:60]
+            if len(spot_instance) < 2 or not spot_instance[0].isalpha():
+                spot_instance = f"agystack-{spot_instance}"[:60]
+            spot_instance = spot_instance.rstrip("-") or "agystack-spot-run"
+            spot_image = args.spot_image or runtime_cfg.get("spot_image") or spot_runner.PRODUCTION_IMAGE_NAME
+            spot_cfg = spot_runner.SpotBootConfig(
+                project_id=spot_project,
+                instance_name=spot_instance,
+                image_name=spot_image,
+            )
+            if not tasks_list:
+                print(
+                    "Error [Spot]: Spot execution requires at least one command task.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            spot_commands: list[str] = []
+            for task_entry in tasks_list:
+                raw_cmd = task_entry.get("command") if isinstance(task_entry, dict) else None
+                if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                    print(
+                        "Error [Spot]: Spot runner supports command tasks only; "
+                        "use --runtime cloud-run for agent tasks.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                spot_commands.append(raw_cmd)
+            spot_cmd = spot_commands[0] if len(spot_commands) == 1 else "\n".join(spot_commands)
+            spot_log_uri = (
+                f"gs://{gcs_bucket.removeprefix('gs://').strip('/')}/spot/{spot_session}/job.log"
+                if gcs_bucket
+                else None
+            )
+            spot_res = spot_runner.boot_spot_instance(
+                spot_cfg,
+                dry_run=args.dry_run,
+                job_command=spot_cmd,
+                gcs_log_uri=spot_log_uri,
+            )
+            print(
+                json.dumps(
+                    {
+                        "runtime": "spot",
+                        "tasks_count": task_count,
+                        "route_decision": route_decision.to_dict(),
+                        "spot_boot": spot_res.to_dict(),
+                        "admission": admission,
+                    },
+                    indent=2,
+                )
+            )
+            if not spot_res.ok:
+                sys.exit(1)
+            return
 
     # For standalone --preflight only: preserve legacy optional env GH_TOKEN probe if present,
     # never calling `gh auth token` and never forwarding GH_TOKEN into Cloud Run env vars.
@@ -2796,6 +2989,18 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
         env_vars["ORCHESTRATOR_TIMEOUT"] = str(args.orchestrator_timeout)
     if args.base_branch:
         env_vars["BASE_BRANCH"] = args.base_branch
+
+    cache_bucket = (
+        getattr(args, "action_cache_bucket", None)
+        or runtime_cfg.get("action_cache_bucket")
+        or ""
+    ).strip()
+    if cache_bucket:
+        try:
+            action_cache.enforce_inner_loop_only(environ=os.environ)
+            env_vars["AGYSTACK_ACTION_CACHE_BUCKET"] = cache_bucket
+        except action_cache.CacheTrustBoundaryError as exc:
+            print(f"Warning [ActionCache]: {exc}", file=sys.stderr)
 
     gcs_bucket = args.gcs_bucket if args.gcs_bucket is not None else runtime_cfg.get("gcs_bucket", "")
     gcs_prefix = args.gcs_prefix if args.gcs_prefix is not None else runtime_cfg.get("gcs_prefix")
@@ -2885,6 +3090,7 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             auth_mode="vertex" if use_vertex else "api_key",
         )
         payload = {
+            "runtime": "cloud-run",
             "job_name": job_name,
             "tasks_count": task_count,
             "parallelism": parallelism,
@@ -2895,6 +3101,8 @@ Tier 3: Dedicated GPU Cluster Endpoints (Self-Hosted, Not Serverless)
             "gcloud_command": " ".join(display_cmd),
             "admission": admission,
         }
+        if route_decision is not None:
+            payload["route_decision"] = route_decision.to_dict()
         if secrets_mapping:
             payload["secrets_mapping"] = secrets_mapping
         print(json.dumps(payload, indent=2))

@@ -90,7 +90,7 @@ jobs:
           git -C _agystack_guardrails remote add origin https://github.com/aaron-cuddeback/agystack.git
           git -C _agystack_guardrails fetch -q --depth=1 origin "$GUARDRAILS_REF"
           git -C _agystack_guardrails sparse-checkout init --no-cone
-          git -C _agystack_guardrails sparse-checkout set /tools/guardrails/
+          git -C _agystack_guardrails sparse-checkout set /tools/guardrails/ /.github/workflows/reusable-guardrails.yml
           git -C _agystack_guardrails checkout -q FETCH_HEAD
           RESOLVED_SHA="$(git -C _agystack_guardrails rev-parse HEAD)"
           if [ "$RESOLVED_SHA" != "$GUARDRAILS_REF" ]; then
@@ -215,6 +215,16 @@ jobs:
             printf '{"ok": true, "skipped_by_config": true, "reason": "no_formal_lib"}\n' > "$OUT_DIR/formal_sync.json"
           fi
 
+          WF_PERM_SCRIPT="$(pick_base_guardrail_script tools/guardrails/workflow_permissions_check.py)"
+          if [ -f "$WF_PERM_SCRIPT" ]; then
+            python3 -s "$WF_PERM_SCRIPT" \
+              --repo-root "$PWD" \
+              --reusable-workflow "$GUARDRAILS_ROOT/.github/workflows/reusable-guardrails.yml" \
+              --json > "$OUT_DIR/workflow_permissions.json"
+          else
+            printf '{"ok": true, "skipped_by_config": true, "reason": "not_in_pinned_ref"}\n' > "$OUT_DIR/workflow_permissions.json"
+          fi
+
           HEAD_SHA="$(git rev-parse HEAD)"
           python3 -s - "$OUT_DIR" "$HEAD_SHA" <<'PY'
           import json
@@ -229,6 +239,7 @@ jobs:
               "policy_exceptions": json.loads((out_dir / "policy_exceptions.json").read_text(encoding="utf-8")),
               "windows_portability": json.loads((out_dir / "windows_portability.json").read_text(encoding="utf-8")),
               "formal_sync": json.loads((out_dir / "formal_sync.json").read_text(encoding="utf-8")),
+              "workflow_permissions": json.loads((out_dir / "workflow_permissions.json").read_text(encoding="utf-8")),
           }
           (out_dir / "guardrails-checks.json").write_text(json.dumps(combined, indent=2) + "\n", encoding="utf-8")
           PY
@@ -392,7 +403,7 @@ jobs:
           if doc.get("head_sha") != expected_sha:
               raise SystemExit(f"HEAD SHA mismatch: {doc.get('head_sha')!r} != {expected_sha!r}")
 
-          for key in ("policy_exceptions", "windows_portability", "formal_sync"):
+          for key in ("policy_exceptions", "windows_portability", "formal_sync", "workflow_permissions"):
               section = doc.get(key)
               if not isinstance(section, dict) or section.get("ok") is not True:
                   raise SystemExit(f"Checks bundle section {key!r} did not pass: {section!r}")

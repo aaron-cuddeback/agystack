@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import type * as T from "./types.ts";
 import { nonEmpty, parsePrNumber } from "./types.ts";
 export const REVIEW_THREADS_QUERY =
-  "\nquery ReviewThreads($owner: String!, $repo: String!, $pr: Int!, $after: String) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $pr) {\n      reviewThreads(first: 100, after: $after) {\n        pageInfo {\n          hasNextPage\n          endCursor\n        }\n        nodes {\n          id\n          isResolved\n          comments(first: 10) {\n            nodes {\n              body\n              createdAt\n              path\n              line\n              author { login }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n";
+  "\nquery ReviewThreads($owner: String!, $repo: String!, $pr: Int!, $after: String) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $pr) {\n      comments(last: 50) {\n        nodes {\n          body\n          createdAt\n          author { login }\n        }\n      }\n      reviewThreads(first: 100, after: $after) {\n        pageInfo {\n          hasNextPage\n          endCursor\n        }\n        nodes {\n          id\n          isResolved\n          comments(first: 10) {\n            nodes {\n              body\n              createdAt\n              path\n              line\n              author { login }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n";
 export const PR_COMMIT_STATUS_QUERY =
   "\nquery PrCommitStatuses($owner: String!, $repo: String!, $pr: Int!) {\n  repository(owner: $owner, name: $repo) {\n    pullRequest(number: $pr) {\n      commits(last: 50) {\n        nodes {\n          commit {\n            oid\n            statusCheckRollup {\n              state\n            }\n          }\n        }\n      }\n    }\n  }\n}\n";
 export const PR_CHECK_ROLLUP_QUERY =
@@ -884,10 +884,45 @@ interface CachedHeadSha {
   readonly usedBy: Set<ShaConsumer>;
 }
 
+const DEGRADED_BOT_BANNER_RE =
+  /(?:couldn['’]t run|usage limit reached|rate limit exceeded|review skipped)/i;
+
+const KNOWN_REVIEW_BOT_LOGINS = new Set([
+  "cursor",
+  "bugbot",
+  "copilot",
+  "coderabbit",
+]);
+
+function isKnownReviewBotLogin(login: string | null): boolean {
+  if (!login) return false;
+  const lower = login.toLowerCase();
+  if (KNOWN_REVIEW_BOT_LOGINS.has(lower)) return true;
+  if (!lower.endsWith("[bot]")) return false;
+  return (
+    lower.includes("bugbot") ||
+    lower.includes("cursor") ||
+    lower.includes("copilot") ||
+    lower.includes("coderabbit")
+  );
+}
+
+function detectDegradedBotBanner(
+  authorLogin: string | null,
+  body: string
+): string | null {
+  if (!isKnownReviewBotLogin(authorLogin)) return null;
+  const match = DEGRADED_BOT_BANNER_RE.exec(body);
+  if (!match) return null;
+  const snippet = body.replace(/\s+/g, " ").trim().slice(0, 120);
+  return `${authorLogin ?? "bot"}: ${snippet}`;
+}
+
 export class GhGitHubReader implements T.GitHubReader {
   private readonly runner: GhRunner;
   private readonly headShaCache = new Map<string, CachedHeadSha>();
   private readonly unobservableExternalCheckPrs = new Set<T.PrNumber>();
+  private readonly degradedExternalReviews = new Map<T.PrNumber, string[]>();
 
   constructor(runner: GhRunner = run) {
     this.runner = runner;
@@ -899,6 +934,33 @@ export class GhGitHubReader implements T.GitHubReader {
 
   anyUnobservableExternalChecks(): boolean {
     return this.unobservableExternalCheckPrs.size > 0;
+  }
+
+  getDegradedExternalReviews(pr: T.PrNumber): readonly string[] {
+    return this.degradedExternalReviews.get(pr) ?? [];
+  }
+
+  anyDegradedExternalReviews(): boolean {
+    return this.degradedExternalReviews.size > 0;
+  }
+
+  getAllDegradedExternalReviewReasons(): readonly string[] {
+    const out: string[] = [];
+    for (const reasons of this.degradedExternalReviews.values()) {
+      for (const reason of reasons) out.push(reason);
+    }
+    return out;
+  }
+
+  private recordDegradedReviewReasons(
+    pr: T.PrNumber,
+    reasons: readonly string[]
+  ): void {
+    if (reasons.length === 0) {
+      this.degradedExternalReviews.delete(pr);
+    } else {
+      this.degradedExternalReviews.set(pr, [...new Set(reasons)]);
+    }
   }
 
   private runJson(argv: readonly [string, ...string[]]): Promise<unknown> {
@@ -1310,6 +1372,7 @@ export class GhGitHubReader implements T.GitHubReader {
         resolved: false,
       });
     }
+    const degradedReasons: string[] = [];
     for (let index = 0; index < rawIssueComments.length; index += 1) {
       const object = record(
         rawIssueComments[index],
@@ -1331,6 +1394,8 @@ export class GhGitHubReader implements T.GitHubReader {
           `issue_comments[${index}].created_at`
         ),
       };
+      const degraded = detectDegradedBotBanner(comment.authorLogin, body);
+      if (degraded !== null) degradedReasons.push(degraded);
       if (!isBugbot(comment)) continue;
       const key = passKey(comment);
       const bugIds = extractBugbotBugIds(body);
@@ -1354,6 +1419,7 @@ export class GhGitHubReader implements T.GitHubReader {
         resolved: false,
       });
     }
+    this.recordDegradedReviewReasons(context.number, degradedReasons);
     return { threads, endCursor: null };
   }
 
@@ -1534,7 +1600,38 @@ export class GhGitHubReader implements T.GitHubReader {
     try {
       const value = await this.runJson(argv);
       if (hasGraphqlErrors(value)) throw graphqlError(value.errors);
-      return parseReviewThreadPage(value);
+      const parsed = parseReviewThreadPage(value);
+      if (after === null) {
+        const degradedReasons: string[] = [];
+        try {
+          const prObj = at(value, ["data", "repository", "pullRequest"]);
+          if (prObj && typeof prObj === "object" && "comments" in prObj) {
+            const nodes = list(
+              at(prObj, ["comments", "nodes"]),
+              "pullRequest.comments.nodes"
+            );
+            for (const rawNode of nodes) {
+              if (!rawNode || typeof rawNode !== "object") continue;
+              const node = rawNode as Record<string, unknown>;
+              const body = typeof node.body === "string" ? node.body : "";
+              const authorObj =
+                node.author && typeof node.author === "object"
+                  ? (node.author as Record<string, unknown>)
+                  : null;
+              const login =
+                authorObj && typeof authorObj.login === "string"
+                  ? authorObj.login
+                  : null;
+              const degraded = detectDegradedBotBanner(login, body);
+              if (degraded !== null) degradedReasons.push(degraded);
+            }
+          }
+        } catch {
+          // Optional comments field absent or malformed in partial responses.
+        }
+        this.recordDegradedReviewReasons(context.number, degradedReasons);
+      }
+      return parsed;
     } catch (error) {
       if (after !== null || !isGraphqlRejection(error, "threads")) throw error;
     }

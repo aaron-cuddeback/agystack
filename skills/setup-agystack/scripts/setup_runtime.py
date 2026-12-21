@@ -2109,6 +2109,199 @@ def check_hooks_registration(hooks_json_paths=None, cwd=None):
     }
 
 
+_PARITY_MANAGED_SKILLS = (
+    "setup-agystack",
+    "cloud-swarm",
+    "poteto-mode",
+    "aaron-mode",
+    "decision-cards",
+    "archive-decisions",
+)
+_PARITY_IGNORE_DIRS = frozenset({"__pycache__", "node_modules"})
+
+
+def _split_skill_frontmatter(text):
+    normalized = text.replace("\r\n", "\n")
+    match = re.match(r"^---\n(.*?)\n---\n(.*)$", normalized, re.S)
+    if not match:
+        return {}, normalized.strip()
+    fm = {}
+    for line in match.group(1).splitlines():
+        if ":" in line:
+            key, val = line.split(":", 1)
+            cleaned_val = val.strip().strip('"').strip("'")
+            if cleaned_val:
+                fm[key.strip()] = cleaned_val
+    return fm, match.group(2).strip()
+
+
+def check_installed_skills_parity(
+    skills_dir=None,
+    source_roots=None,
+    managed_skills=_PARITY_MANAGED_SKILLS,
+):
+    target_dir = Path(skills_dir) if skills_dir is not None else (Path.home() / ".gemini" / "skills")
+    if source_roots is None:
+        agystack_root = Path(__file__).resolve().parents[3]
+        roots = [agystack_root / "skills"]
+        sibling_skills = agystack_root.parent / "aaron-skills" / "skills"
+        if sibling_skills.is_dir():
+            roots.append(sibling_skills)
+    else:
+        roots = [Path(r) for r in source_roots]
+
+    if not target_dir.is_dir():
+        return {
+            "ok": True,
+            "required": False,
+            "skills_dir": str(target_dir),
+            "checked": [],
+            "symlinks": [],
+            "drifted": [],
+            "bytecode": [],
+            "warning": None,
+        }
+
+    checked = []
+    symlinks = []
+    drifted = []
+    bytecode = []
+
+    _text_exts = {
+        ".md",
+        ".py",
+        ".json",
+        ".ts",
+        ".js",
+        ".mjs",
+        ".sh",
+        ".txt",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".cfg",
+        ".tla",
+    }
+
+    def _is_link(path: Path) -> bool:
+        return path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+
+    def _read_norm(path: Path) -> bytes:
+        raw = path.read_bytes()
+        if path.suffix.lower() in _text_exts:
+            return raw.replace(b"\r\n", b"\n")
+        return raw
+
+    for name in managed_skills:
+        src = None
+        for root in roots:
+            cand = root / name
+            if cand.is_dir() and (cand / "SKILL.md").is_file():
+                src = cand
+                break
+        if src is None:
+            continue
+        dst = target_dir / name
+        if not os.path.lexists(dst):
+            continue
+        checked.append(name)
+        if _is_link(dst):
+            symlinks.append(name)
+            continue
+        if not dst.is_dir():
+            drifted.append(f"{name}:not-a-directory")
+            continue
+
+        src_fm, src_body = _split_skill_frontmatter((src / "SKILL.md").read_text(encoding="utf-8"))
+        dst_md = dst / "SKILL.md"
+        if _is_link(dst_md):
+            symlinks.append(f"{name}/SKILL.md")
+        elif not dst_md.is_file():
+            drifted.append(f"{name}:missing-SKILL.md")
+        else:
+            try:
+                dst_fm, dst_body = _split_skill_frontmatter(dst_md.read_text(encoding="utf-8"))
+                if src_fm != dst_fm or src_body != dst_body:
+                    drifted.append(f"{name}:SKILL.md")
+            except OSError:
+                drifted.append(f"{name}:unreadable:SKILL.md")
+
+        for scan_label, scan_root in (("source", src), ("installed", dst)):
+            for dirpath, dirnames, filenames in os.walk(scan_root):
+                if "node_modules" in dirnames:
+                    dirnames.remove("node_modules")
+                if "__pycache__" in dirnames:
+                    bytecode.append(f"{scan_label}:{name}/__pycache__")
+                    dirnames.remove("__pycache__")
+                for fname in filenames:
+                    if fname.endswith(".pyc"):
+                        rel = (Path(dirpath) / fname).relative_to(scan_root).as_posix()
+                        bytecode.append(f"{scan_label}:{name}/{rel}")
+
+        src_files = {}
+        for dirpath, dirnames, filenames in os.walk(src):
+            dirnames[:] = [d for d in dirnames if d not in _PARITY_IGNORE_DIRS]
+            for fname in filenames:
+                if fname.endswith(".pyc"):
+                    continue
+                fp = Path(dirpath) / fname
+                rel = fp.relative_to(src).as_posix()
+                if rel == "SKILL.md":
+                    continue
+                if _is_link(fp):
+                    symlinks.append(f"source:{name}/{rel}")
+                    continue
+                try:
+                    src_files[rel] = _read_norm(fp)
+                except OSError:
+                    drifted.append(f"source:{name}:unreadable:{rel}")
+
+        dst_files = {}
+        for dirpath, dirnames, filenames in os.walk(dst):
+            dirnames[:] = [d for d in dirnames if d not in _PARITY_IGNORE_DIRS]
+            for fname in filenames:
+                if fname.endswith(".pyc"):
+                    continue
+                fp = Path(dirpath) / fname
+                rel = fp.relative_to(dst).as_posix()
+                if rel == "SKILL.md":
+                    continue
+                if _is_link(fp):
+                    symlinks.append(f"{name}/{rel}")
+                    continue
+                try:
+                    dst_files[rel] = _read_norm(fp)
+                except OSError:
+                    drifted.append(f"{name}:unreadable:{rel}")
+
+        for rel, content in sorted(src_files.items()):
+            if rel not in dst_files:
+                drifted.append(f"{name}:missing:{rel}")
+            elif dst_files[rel] != content:
+                drifted.append(f"{name}:diff:{rel}")
+        for rel in sorted(set(dst_files) - set(src_files)):
+            drifted.append(f"{name}:extra:{rel}")
+
+    ok = not symlinks and not drifted and not bytecode
+    parts = []
+    if symlinks:
+        parts.append(f"symlinked skill(s): {', '.join(symlinks)}")
+    if drifted:
+        parts.append(f"drifted skill file(s): {', '.join(drifted[:6])}")
+    if bytecode:
+        parts.append(f"stray bytecode: {', '.join(bytecode[:6])}")
+    return {
+        "ok": ok,
+        "required": False,
+        "skills_dir": str(target_dir),
+        "checked": checked,
+        "symlinks": symlinks,
+        "drifted": drifted,
+        "bytecode": bytecode,
+        "warning": "; ".join(parts) if parts else None,
+    }
+
+
 def check_platform(
     hook_path=None,
     brain_dir=None,
@@ -2121,6 +2314,8 @@ def check_platform(
     which_fn=None,
     model_policy_hook_path=None,
     hooks_json_paths=None,
+    skills_dir=None,
+    skill_source_roots=None,
 ):
     hook_result = check_hook_contract(hook_path=hook_path, run_cmd_fn=run_cmd_fn)
     model_policy_result = check_model_policy_hook_contract(
@@ -2136,6 +2331,9 @@ def check_platform(
         adc_path=adc_path, runtime_config_path=runtime_config_path, run_cmd_fn=run_cmd_fn
     )
     python_result = check_python_shim_precedence(path_env=path_env, which_fn=which_fn)
+    skills_parity_result = check_installed_skills_parity(
+        skills_dir=skills_dir, source_roots=skill_source_roots
+    )
 
     checks = {
         "hook_contract": hook_result,
@@ -2148,6 +2346,7 @@ def check_platform(
         "skill_collisions": collision_result,
         "adc_quota_project": adc_result,
         "python_path": python_result,
+        "skills_parity": skills_parity_result,
     }
     all_ok = all(c.get("ok", False) for c in checks.values() if isinstance(c, dict) and c.get("required"))
     checks["ok"] = all_ok
@@ -2168,6 +2367,8 @@ def run_doctor(
     which_fn=None,
     model_policy_hook_path=None,
     hooks_json_paths=None,
+    skills_dir=None,
+    skill_source_roots=None,
 ):
     deps = check_dependencies(run_cmd_fn=run_cmd_fn, include_python=include_python, import_fn=import_fn)
     platform = check_platform(
@@ -2182,6 +2383,8 @@ def run_doctor(
         which_fn=which_fn,
         model_policy_hook_path=model_policy_hook_path,
         hooks_json_paths=hooks_json_paths,
+        skills_dir=skills_dir,
+        skill_source_roots=skill_source_roots,
     )
 
     result = dict(deps)
@@ -2196,6 +2399,7 @@ def run_doctor(
     result["skill_collisions"] = platform["skill_collisions"]
     result["adc_quota_project"] = platform["adc_quota_project"]
     result["python_path"] = platform["python_path"]
+    result["skills_parity"] = platform["skills_parity"]
 
     all_deps_ok = all(dep.get("ok", False) for dep in deps.values() if isinstance(dep, dict) and dep.get("required"))
     platform_ok = platform.get("ok", False)

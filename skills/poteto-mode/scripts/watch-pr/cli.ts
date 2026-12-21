@@ -181,6 +181,9 @@ function realRuntime(): CliRuntime {
 type UnobservableCheckReader = T.GitHubReader & {
   hasUnobservableExternalChecks?(pr: T.PrNumber): boolean;
   anyUnobservableExternalChecks?(): boolean;
+  getDegradedExternalReviews?(pr: T.PrNumber): readonly string[];
+  anyDegradedExternalReviews?(): boolean;
+  getAllDegradedExternalReviewReasons?(): readonly string[];
 };
 
 const CONFIRMED_CLEAN_MERGE_STATES: ReadonlySet<T.MergeStateStatus> = new Set([
@@ -226,21 +229,56 @@ function hasBlockedUnobservableState(
   return false;
 }
 
+function collectDegradedReviewReasons(
+  verdict: T.WatcherVerdict,
+  reader: UnobservableCheckReader
+): readonly string[] {
+  const collected = new Set<string>();
+  const addForPr = (pr: T.PrNumber): void => {
+    for (const reason of reader.getDegradedExternalReviews?.(pr) ?? []) {
+      collected.add(reason);
+    }
+  };
+  if (verdict.kind === "READY") {
+    const prs =
+      verdict.scope.kind === "single" ? [verdict.scope.pr] : verdict.scope.prs;
+    for (const pr of prs) addForPr(pr.context.number);
+  } else if (verdict.kind === "STATUS") {
+    for (const row of verdict.rows) {
+      if (row.kind === "open") addForPr(row.context.number);
+    }
+  }
+  if (collected.size === 0) {
+    for (const reason of reader.getAllDegradedExternalReviewReasons?.() ?? []) {
+      collected.add(reason);
+    }
+  }
+  return [...collected];
+}
+
 function formatVerdict(
   verdict: T.WatcherVerdict,
   reader: UnobservableCheckReader,
   pretty: boolean
 ): { readonly output: string; readonly exitCode: number } {
   const anyUnobservable = reader.anyUnobservableExternalChecks?.() ?? false;
-  if (!anyUnobservable) {
+  const anyDegraded = reader.anyDegradedExternalReviews?.() ?? false;
+  const degradedReasons = anyDegraded
+    ? collectDegradedReviewReasons(verdict, reader)
+    : [];
+  if (!anyUnobservable && !anyDegraded) {
     return {
       output: pretty ? renderPretty(verdict) : renderJson(verdict),
       exitCode: verdict.terminal ? verdict.exitCode : 0,
     };
   }
-  const blockedUnobservable = hasBlockedUnobservableState(verdict, reader);
+  const blockedUnobservable =
+    anyUnobservable && hasBlockedUnobservableState(verdict, reader);
   const overrideExit =
-    blockedUnobservable && verdict.terminal && verdict.exitCode === 0 && verdict.kind === "READY"
+    blockedUnobservable &&
+    verdict.terminal &&
+    verdict.exitCode === 0 &&
+    verdict.kind === "READY"
       ? 4
       : verdict.terminal
         ? verdict.exitCode
@@ -249,19 +287,37 @@ function formatVerdict(
     const payload = {
       ...verdict,
       ...(verdict.terminal ? { exitCode: overrideExit } : {}),
-      external_checks_unobservable: true,
+      ...(anyUnobservable ? { external_checks_unobservable: true } : {}),
       ...(blockedUnobservable ? { blocked_unobservable_checks: true } : {}),
+      ...(anyDegraded
+        ? {
+            external_review_degraded: true,
+            external_review_degraded_reasons: degradedReasons,
+          }
+        : {}),
     };
     return {
       output: `${JSON.stringify(payload)}\n`,
       exitCode: overrideExit,
     };
   }
-  const banner = blockedUnobservable
-    ? `BLOCKER: external checks were unobservable (HTTP 403 on check-runs) while merge state is blocked or unconfirmed (exitCode=${overrideExit})\n`
-    : "WARNING: external checks were unobservable (HTTP 403 on check-runs); external GitHub App checks could not be verified\n";
+  const banners: string[] = [];
+  if (anyUnobservable) {
+    banners.push(
+      blockedUnobservable
+        ? `BLOCKER: external checks were unobservable (HTTP 403 on check-runs) while merge state is blocked or unconfirmed (exitCode=${overrideExit})`
+        : "WARNING: external checks were unobservable (HTTP 403 on check-runs); external GitHub App checks could not be verified"
+    );
+  }
+  if (anyDegraded) {
+    const detail =
+      degradedReasons.length > 0
+        ? degradedReasons.join("; ")
+        : "external review bot reported outage or quota limit";
+    banners.push(`WARNING: external review bot degraded (${detail})`);
+  }
   return {
-    output: `${banner}${renderPretty(verdict)}`,
+    output: `${banners.join("\n")}\n${renderPretty(verdict)}`,
     exitCode: overrideExit,
   };
 }

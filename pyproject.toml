@@ -52,3 +52,6 @@ ignore = ["E402", "E501"]
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["F401", "F841"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]

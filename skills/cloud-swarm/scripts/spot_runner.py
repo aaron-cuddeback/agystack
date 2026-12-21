@@ -203,6 +203,101 @@ touch /run/agystack-overlay-ready
 """
 
 
+_SAFE_RUN_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_SAFE_GCS_URI_RE = re.compile(r"^gs://[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]/[^\s'\"\\;|&$`<>]+$")
+_VALID_LIFECYCLES = frozenset({"ephemeral", "persistent"})
+
+
+def build_spot_job_startup_script(
+    *,
+    job_command: str,
+    gcs_log_uri: Optional[str] = None,
+    idle_timeout_s: int = DEFAULT_IDLE_TIMEOUT_S,
+    lower_dir: str = "/opt/agystack/lower",
+    mount_dir: str = "/mnt/work",
+    run_user: str = "agystack",
+) -> str:
+    """Return a Spot startup script that mounts OverlayFS, traps logs to GCS, and launches job detached."""
+    import base64
+
+    if not job_command.strip():
+        raise ValueError("job_command must not be empty")
+    if "\x00" in job_command:
+        raise ValueError("job_command must not contain NUL bytes")
+    if _SAFE_RUN_USER_RE.fullmatch(run_user) is None:
+        raise ValueError(f"invalid run_user: {run_user!r}")
+    if any(ch in mount_dir for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"invalid mount_dir: {mount_dir!r}")
+    if any(ch in lower_dir for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"invalid lower_dir: {lower_dir!r}")
+    if gcs_log_uri is not None and _SAFE_GCS_URI_RE.fullmatch(gcs_log_uri) is None:
+        raise ValueError(f"invalid gcs_log_uri: {gcs_log_uri!r}")
+
+    base = build_overlayfs_and_watchdog_startup_script(
+        idle_timeout_s=idle_timeout_s,
+        lower_dir=lower_dir,
+        mount_dir=mount_dir,
+    )
+    quoted_user = shlex.quote(run_user)
+    quoted_mount = shlex.quote(mount_dir)
+    cmd_b64 = base64.b64encode(job_command.encode("utf-8")).decode("ascii")
+    outer_log_block = ""
+    entry_log_block = ""
+    chown_log_line = ""
+    if gcs_log_uri is not None:
+        quoted_gcs = shlex.quote(gcs_log_uri)
+        outer_log_block = f"""
+BOOT_LOG_FILE="/var/log/agystack-spot-job.log"
+touch "${{BOOT_LOG_FILE}}"
+flush_boot_logs() {{
+  local rc=$?
+  if command -v gcloud >/dev/null 2>&1; then
+    gcloud storage cp "${{BOOT_LOG_FILE}}" {quoted_gcs} >/dev/null 2>&1 || true
+  fi
+  return "${{rc}}"
+}}
+trap flush_boot_logs ERR
+exec >>"${{BOOT_LOG_FILE}}" 2>&1
+"""
+        chown_log_line = f'chown {quoted_user}:{quoted_user} "${{BOOT_LOG_FILE}}"\n'
+        entry_log_block = f"""LOG_FILE="/var/log/agystack-spot-job.log"
+touch "${{LOG_FILE}}"
+flush_spot_logs() {{
+  local rc=$?
+  if command -v gcloud >/dev/null 2>&1; then
+    gcloud storage cp "${{LOG_FILE}}" {quoted_gcs} >/dev/null 2>&1 || true
+  fi
+  return "${{rc}}"
+}}
+trap flush_spot_logs EXIT
+exec >>"${{LOG_FILE}}" 2>&1
+"""
+    return f"""{base}
+{outer_log_block}
+if ! id -u {quoted_user} >/dev/null 2>&1; then
+  useradd -m -s /bin/bash {quoted_user}
+fi
+chown {quoted_user}:{quoted_user} /run/agystack-last-activity
+{chown_log_line}chown {quoted_user}:{quoted_user} {quoted_mount} || true
+
+cat >/usr/local/bin/agystack-spot-job-entry.sh <<'JOBENTRY'
+#!/usr/bin/env bash
+set -euo pipefail
+{entry_log_block}touch /run/agystack-last-activity
+cd {quoted_mount}
+DECODED_CMD="$(printf '%s' '{cmd_b64}' | base64 -d)"
+bash -lc "${{DECODED_CMD}}"
+JOBENTRY
+chmod 0755 /usr/local/bin/agystack-spot-job-entry.sh
+
+systemd-run --unit=agystack-spot-job.service \
+  --property=TimeoutStartSec=infinity \
+  --property=KillMode=process \
+  --property=User={run_user} \
+  /usr/local/bin/agystack-spot-job-entry.sh
+"""
+
+
 def build_spot_create_command(
     config: SpotBootConfig,
     *,
@@ -240,7 +335,7 @@ def build_spot_create_command(
         "--boot-disk-auto-delete",
         f"--scopes={config.scopes}",
         f"--metadata-from-file=startup-script={path_str}",
-        "--labels=managed-by=agystack-spot-runner,spot-only=true",
+        "--labels=managed-by=agystack-spot-runner,spot-only=true,lifecycle=ephemeral",
         "--format=json",
     ]
     if config.service_account:
@@ -259,17 +354,24 @@ def boot_spot_instance(
     run_cmd_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
     dry_run: bool = False,
     startup_script: Optional[str] = None,
+    job_command: Optional[str] = None,
+    gcs_log_uri: Optional[str] = None,
     gcloud_bin: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
 ) -> SpotBootResult:
     """Boot a Spot-only instance across zones with zero On-Demand fallback."""
     config.validate()
     runner = run_cmd_fn or _default_run_cmd
-    script = (
-        startup_script
-        if startup_script is not None
-        else build_overlayfs_and_watchdog_startup_script(idle_timeout_s=config.idle_timeout_s)
-    )
+    if startup_script is not None:
+        script = startup_script
+    elif job_command is not None:
+        script = build_spot_job_startup_script(
+            job_command=job_command,
+            gcs_log_uri=gcs_log_uri,
+            idle_timeout_s=config.idle_timeout_s,
+        )
+    else:
+        script = build_overlayfs_and_watchdog_startup_script(idle_timeout_s=config.idle_timeout_s)
     normalized_script = script.replace("\r\n", "\n").replace("\r", "\n")
     attempted: list[str] = []
     last_err = ""
@@ -396,6 +498,7 @@ def build_image_create_command(
     source_zone: str,
     *,
     allow_production_overwrite: bool = False,
+    lifecycle: Optional[str] = None,
     gcloud_bin: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
 ) -> list[str]:
@@ -410,6 +513,13 @@ def build_image_create_command(
             f"Refusing to overwrite production image {PRODUCTION_IMAGE_NAME!r} without --allow-production-overwrite; "
             f"use a preview image name instead."
         )
+    resolved_lifecycle = (
+        lifecycle
+        if lifecycle is not None
+        else ("persistent" if image_name == PRODUCTION_IMAGE_NAME and allow_production_overwrite else "ephemeral")
+    )
+    if resolved_lifecycle not in _VALID_LIFECYCLES:
+        raise ValueError(f"invalid lifecycle label {resolved_lifecycle!r}; expected one of {sorted(_VALID_LIFECYCLES)}")
     exe = gcloud_bin or shutil.which("gcloud") or "gcloud"
     return _with_billing_project(
         [
@@ -422,7 +532,7 @@ def build_image_create_command(
             f"--source-disk={source_disk}",
             f"--source-disk-zone={source_zone}",
             "--storage-location=us-central1",
-            "--labels=managed-by=agystack-spot-runner",
+            f"--labels=managed-by=agystack-spot-runner,lifecycle={resolved_lifecycle}",
             "--format=json",
         ],
         project_id,
@@ -433,6 +543,7 @@ def build_image_create_command(
 def audit_spot_residue(
     project_id: str,
     *,
+    include_persistent: bool = False,
     run_cmd_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
     gcloud_bin: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
@@ -442,10 +553,15 @@ def audit_spot_residue(
     exe = gcloud_bin or shutil.which("gcloud") or "gcloud"
     runner = run_cmd_fn or _default_run_cmd
     results: dict[str, Any] = {"project_id": project_id, "instances": [], "disks": [], "images": [], "clean": True}
+    image_filter = (
+        "--filter=labels.managed-by=agystack-spot-runner"
+        if include_persistent
+        else "--filter=labels.managed-by=agystack-spot-runner AND NOT labels.lifecycle=persistent"
+    )
     queries = (
         ("instances", ["compute", "instances", "list", "--filter=labels.managed-by=agystack-spot-runner"]),
         ("disks", ["compute", "disks", "list", "--filter=labels.managed-by=agystack-spot-runner"]),
-        ("images", ["compute", "images", "list", "--no-standard-images", "--filter=labels.managed-by=agystack-spot-runner"]),
+        ("images", ["compute", "images", "list", "--no-standard-images", image_filter]),
     )
     for key, subcmd in queries:
         cmd = _with_billing_project(
@@ -497,6 +613,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     p_audit = sub.add_parser("audit-residue", help="Verify zero lingering managed Spot VMs/disks/images.")
     p_audit.add_argument("--project", required=True)
+    p_audit.add_argument("--include-persistent", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "boot":
@@ -521,7 +638,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0 if ok else 1
 
     if args.cmd == "audit-residue":
-        res = audit_spot_residue(args.project)
+        res = audit_spot_residue(args.project, include_persistent=bool(args.include_persistent))
         print(json.dumps(res, indent=2))
         return 0 if res["clean"] else 1
 

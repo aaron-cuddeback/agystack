@@ -3665,5 +3665,100 @@ describe("interrogate hardening fixes", () => {
     expect(rollups[100]).toEqual({ oid: "sha-p2-prev", state: null });
     expect(rollups[101]).toEqual({ oid: "sha-p2-head", state: "SUCCESS" });
   });
+
+  it("records degraded external review banners in GraphQL and REST comment paths and ignores human comments", async () => {
+    const { runner: gqlRunner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "api" && argv[2] === "graphql",
+        reply: () => ({
+          stdout: {
+            data: {
+              repository: {
+                pullRequest: {
+                  comments: {
+                    nodes: [
+                      {
+                        body: "rate limit exceeded in my local test",
+                        createdAt: "2026-12-21T00:00:00Z",
+                        author: { login: "alice" },
+                      },
+                      {
+                        body: "Bugbot couldn't run - usage limit reached",
+                        createdAt: "2026-12-21T00:00:30Z",
+                        author: { login: "cursor_fan" },
+                      },
+                      {
+                        body: "Bugbot couldn't run - usage limit reached",
+                        createdAt: "2026-12-21T00:01:00Z",
+                        author: { login: "cursor" },
+                      },
+                      {
+                        body: "Bugbot couldn't run - usage limit reached",
+                        createdAt: "2026-12-21T00:01:30Z",
+                        author: { login: "cursor[bot]" },
+                      },
+                    ],
+                  },
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    nodes: [],
+                  },
+                },
+              },
+            },
+          },
+        }),
+      },
+    ]);
+    const gqlReader = new GhGitHubReader(gqlRunner);
+    await gqlReader.reviewThreadPage(context, null);
+    expect(gqlReader.anyDegradedExternalReviews()).toBe(true);
+    expect(gqlReader.getDegradedExternalReviews(context.number)).toEqual([
+      "cursor: Bugbot couldn't run - usage limit reached",
+      "cursor[bot]: Bugbot couldn't run - usage limit reached",
+    ]);
+
+    const { runner: restRunner } = createFakeRunner([
+      {
+        match: (argv) => argv[0] === "gh" && argv[1] === "api" && argv[2] === "graphql",
+        reply: () => ({ code: 1, stderr: "FORBIDDEN" }),
+      },
+      {
+        match: (argv) => restEndpoint(argv) === "repos/owner/repo/pulls/42",
+        reply: () => ({ stdout: { head: { sha: "sha-degraded" } } }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/comments?per_page=100",
+        reply: () => ({ stdout: [] }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) === "repos/owner/repo/pulls/42/reviews?per_page=100",
+        reply: () => ({ stdout: [] }),
+      },
+      {
+        match: (argv) =>
+          restEndpoint(argv) === "repos/owner/repo/issues/42/comments?per_page=100",
+        reply: () => ({
+          stdout: [
+            {
+              id: 7,
+              body: "Review skipped due to rate limit exceeded",
+              user: { login: "coderabbitai[bot]" },
+              created_at: "2026-12-21T00:02:00Z",
+            },
+          ],
+        }),
+      },
+    ]);
+    const restReader = new GhGitHubReader(restRunner);
+    await restReader.reviewThreadPage(context, null);
+    expect(restReader.anyDegradedExternalReviews()).toBe(true);
+    expect(restReader.getDegradedExternalReviews(context.number)).toEqual([
+      "coderabbitai[bot]: Review skipped due to rate limit exceeded",
+    ]);
+  });
 });
+
 
