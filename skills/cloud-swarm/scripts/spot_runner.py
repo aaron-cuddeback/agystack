@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -206,15 +207,20 @@ def build_spot_create_command(
     config: SpotBootConfig,
     *,
     zone: str,
-    startup_script: Optional[str] = None,
+    startup_script_file: Path | str,
     gcloud_bin: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
 ) -> list[str]:
     config.validate()
+    path_str = str(startup_script_file)
+    if not path_str.strip():
+        raise ValueError("startup_script_file must not be empty")
+    if any(ch in path_str for ch in (",", "\n", "\r")):
+        raise ValueError(f"startup_script_file contains forbidden delimiter characters: {path_str!r}")
+    script_path = Path(path_str)
+    if script_path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(script_path)):
+        raise ValueError(f"startup_script_file must not be a symlink or junction: {path_str!r}")
     exe = gcloud_bin or shutil.which("gcloud") or "gcloud"
-    script = startup_script or build_overlayfs_and_watchdog_startup_script(
-        idle_timeout_s=config.idle_timeout_s
-    )
     cmd = [
         exe,
         "compute",
@@ -233,7 +239,7 @@ def build_spot_create_command(
         "--boot-disk-type=pd-balanced",
         "--boot-disk-auto-delete",
         f"--scopes={config.scopes}",
-        f"--metadata=startup-script={script}",
+        f"--metadata-from-file=startup-script={path_str}",
         "--labels=managed-by=agystack-spot-runner,spot-only=true",
         "--format=json",
     ]
@@ -252,65 +258,96 @@ def boot_spot_instance(
     *,
     run_cmd_fn: Optional[Callable[..., subprocess.CompletedProcess[str]]] = None,
     dry_run: bool = False,
+    startup_script: Optional[str] = None,
     gcloud_bin: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
 ) -> SpotBootResult:
     """Boot a Spot-only instance across zones with zero On-Demand fallback."""
     config.validate()
     runner = run_cmd_fn or _default_run_cmd
+    script = (
+        startup_script
+        if startup_script is not None
+        else build_overlayfs_and_watchdog_startup_script(idle_timeout_s=config.idle_timeout_s)
+    )
+    normalized_script = script.replace("\r\n", "\n").replace("\r", "\n")
     attempted: list[str] = []
     last_err = ""
+    script_path: Optional[Path] = None
 
-    for zone in config.zones:
-        attempted.append(zone)
-        cmd = build_spot_create_command(
-            config,
-            zone=zone,
-            gcloud_bin=gcloud_bin,
-            environ=environ,
-        )
-        # Hard invariant: never create an On-Demand VM.
-        if "--provisioning-model=SPOT" not in cmd or "--boot-disk-auto-delete" not in cmd:
-            raise RuntimeError("Invariant violation: Spot command missing SPOT or boot-disk-auto-delete")
-        if dry_run:
-            return SpotBootResult(
-                ok=True,
-                instance_name=config.instance_name,
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="agystack-spot-startup-",
+            suffix=".sh",
+            newline="\n",
+            delete=False,
+        ) as handle:
+            script_path = Path(handle.name)
+            handle.write(normalized_script)
+
+        for zone in config.zones:
+            attempted.append(zone)
+            cmd = build_spot_create_command(
+                config,
                 zone=zone,
+                startup_script_file=script_path,
+                gcloud_bin=gcloud_bin,
+                environ=environ,
+            )
+            if (
+                "--provisioning-model=SPOT" not in cmd
+                or "--boot-disk-auto-delete" not in cmd
+                or not any(a.startswith("--metadata-from-file=startup-script=") for a in cmd)
+                or any(a == "--metadata" or a.startswith("--metadata=") for a in cmd)
+            ):
+                raise RuntimeError(
+                    "Invariant violation: Spot command missing SPOT, boot-disk-auto-delete, "
+                    "or --metadata-from-file=startup-script"
+                )
+            if dry_run:
+                return SpotBootResult(
+                    ok=True,
+                    instance_name=config.instance_name,
+                    zone=zone,
+                    attempted_zones=tuple(attempted),
+                    on_demand_fallback_attempted=False,
+                    error=None,
+                )
+            proc = runner(cmd)
+            if proc.returncode == 0:
+                return SpotBootResult(
+                    ok=True,
+                    instance_name=config.instance_name,
+                    zone=zone,
+                    attempted_zones=tuple(attempted),
+                    on_demand_fallback_attempted=False,
+                    error=None,
+                )
+            last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            if is_zone_pool_exhausted(proc.stderr or "", proc.stdout or ""):
+                continue
+            return SpotBootResult(
+                ok=False,
+                instance_name=config.instance_name,
+                zone=None,
                 attempted_zones=tuple(attempted),
                 on_demand_fallback_attempted=False,
-                error=None,
+                error=last_err,
             )
-        proc = runner(cmd)
-        if proc.returncode == 0:
-            return SpotBootResult(
-                ok=True,
-                instance_name=config.instance_name,
-                zone=zone,
-                attempted_zones=tuple(attempted),
-                on_demand_fallback_attempted=False,
-                error=None,
-            )
-        last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        if is_zone_pool_exhausted(proc.stderr or "", proc.stdout or ""):
-            continue
+
         return SpotBootResult(
             ok=False,
             instance_name=config.instance_name,
             zone=None,
             attempted_zones=tuple(attempted),
             on_demand_fallback_attempted=False,
-            error=last_err,
+            error=f"All Spot zones exhausted ({', '.join(attempted)}); On-Demand fallback forbidden: {last_err}",
         )
-
-    return SpotBootResult(
-        ok=False,
-        instance_name=config.instance_name,
-        zone=None,
-        attempted_zones=tuple(attempted),
-        on_demand_fallback_attempted=False,
-        error=f"All Spot zones exhausted ({', '.join(attempted)}); On-Demand fallback forbidden: {last_err}",
-    )
+    finally:
+        if script_path is not None:
+            script_path.unlink(missing_ok=True)
 
 
 def delete_spot_instance(
