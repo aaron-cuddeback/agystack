@@ -28,8 +28,8 @@ class _FakeHTTPResponse:
     def __init__(self, body: bytes) -> None:
         self._body = body
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, _n: int = -1) -> bytes:
+        return self._body if _n < 0 else self._body[:_n]
 
     def __enter__(self) -> _FakeHTTPResponse:
         return self
@@ -689,3 +689,117 @@ def test_spot_runner_metadata_from_file_avoids_comma_splitting(
                 startup_script_file=link_path,
                 gcloud_bin="gcloud",
             )
+
+
+def test_resolve_gcp_access_token_metadata_fallback_without_gcloud(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    class _StatusResp(_FakeHTTPResponse):
+        status = 200
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _StatusResp:
+        assert timeout == 1.5
+        calls.append((req.full_url, req.get_header("Metadata-flavor")))
+        return _StatusResp(json.dumps({"access_token": "meta-tok-123"}).encode("utf-8"))
+
+    monkeypatch.setattr(action_cache.shutil, "which", lambda _name: None)
+    token = action_cache.resolve_gcp_access_token(environ={}, urlopen_fn=_fake_urlopen)
+    assert token == "meta-tok-123"
+    assert calls == [
+        (
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+            "Google",
+        )
+    ]
+
+
+def test_resolve_gcp_access_token_offline_skips_metadata_and_missing_gcloud(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail_urlopen(_req: object, timeout: float = 0.0) -> None:
+        raise AssertionError(f"metadata server must not be contacted (timeout={timeout})")
+
+    monkeypatch.setattr(action_cache.shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="Unable to acquire GCP access token"):
+        action_cache.resolve_gcp_access_token(
+            environ={"CLOUDSDK_CORE_CHECK_GCE_METADATA": "false"},
+            urlopen_fn=_fail_urlopen,
+        )
+
+
+def test_resolve_gcp_access_token_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    token_file = tmp_path / "tok.txt"
+    token_file.write_text("file-tok\n", encoding="utf-8")
+
+    def _fail_urlopen(_req: object, timeout: float = 0.0) -> None:
+        raise AssertionError(f"metadata server must not be contacted (timeout={timeout})")
+
+    monkeypatch.setattr(action_cache.shutil, "which", lambda _name: None)
+    assert (
+        action_cache.resolve_gcp_access_token(
+            environ={
+                "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": str(token_file),
+                "GCS_OAUTH_TOKEN": "gcs-tok",
+                "GOOGLE_OAUTH_ACCESS_TOKEN": "google-tok",
+                "CLOUDSDK_AUTH_ACCESS_TOKEN": "cloudsdk-tok",
+                "CLOUDSDK_CORE_CHECK_GCE_METADATA": "false",
+            },
+            urlopen_fn=_fail_urlopen,
+        )
+        == "file-tok"
+    )
+    assert (
+        action_cache.resolve_gcp_access_token(
+            environ={
+                "GCS_OAUTH_TOKEN": "gcs-tok",
+                "GOOGLE_OAUTH_ACCESS_TOKEN": "google-tok",
+                "CLOUDSDK_AUTH_ACCESS_TOKEN": "cloudsdk-tok",
+                "CLOUDSDK_CORE_CHECK_GCE_METADATA": "false",
+            },
+            urlopen_fn=_fail_urlopen,
+        )
+        == "gcs-tok"
+    )
+    assert (
+        action_cache.resolve_gcp_access_token(
+            environ={
+                "GOOGLE_OAUTH_ACCESS_TOKEN": "google-tok",
+                "CLOUDSDK_AUTH_ACCESS_TOKEN": "cloudsdk-tok",
+                "CLOUDSDK_CORE_CHECK_GCE_METADATA": "false",
+            },
+            urlopen_fn=_fail_urlopen,
+        )
+        == "google-tok"
+    )
+    assert (
+        action_cache.resolve_gcp_access_token(
+            environ={
+                "CLOUDSDK_AUTH_ACCESS_TOKEN": "cloudsdk-tok",
+                "CLOUDSDK_CORE_CHECK_GCE_METADATA": "false",
+            },
+            urlopen_fn=_fail_urlopen,
+        )
+        == "cloudsdk-tok"
+    )
+
+
+def test_gcs_action_cache_forwards_environ_to_token_resolver() -> None:
+    seen_auth: list[str] = []
+    cached = action_cache.make_result("env-key-" + "b" * 56, 0, "ok\n", "", 0.01)
+
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 0.0) -> _FakeHTTPResponse:
+        seen_auth.append(req.get_header("Authorization") or "")
+        if req.get_method() == "GET":
+            return _FakeHTTPResponse(cached.to_envelope_bytes())
+        return _FakeHTTPResponse(b"{}")
+
+    client = action_cache.GCSActionCache(bucket="test-bkt", urlopen_fn=_fake_urlopen)
+    env = {"GCS_OAUTH_TOKEN": "env-override-tok", "CLOUDSDK_CORE_CHECK_GCE_METADATA": "false"}
+    assert client.put(cached, environ=env) == "created"
+    got = client.get(cached.key, environ=env)
+    assert got is not None and got.stdout == "ok\n"
+    assert client.delete(cached.key, environ=env) is True
+    assert seen_auth == [
+        "Bearer env-override-tok",
+        "Bearer env-override-tok",
+        "Bearer env-override-tok",
+    ]
+

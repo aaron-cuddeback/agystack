@@ -140,6 +140,7 @@ class TestBootstrapLocalAndSessionStartDrift(unittest.TestCase):
                 hooks_json_paths=[hooks_path],
                 model_config_path=models_path,
                 runtime_config_path=runtime_path,
+                skills_dir=fake_home / ".gemini" / "skills",
             )
             self.assertEqual(healthy, {})
 

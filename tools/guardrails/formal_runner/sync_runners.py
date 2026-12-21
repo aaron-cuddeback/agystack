@@ -154,6 +154,48 @@ def check_or_sync_runners(
     )
 
 
+def check_or_sync_rts(
+    *,
+    canonical_rts: Path | None = None,
+    target_root: Path,
+    sync: bool = False,
+) -> RunnerFileStatus:
+    src = (canonical_rts or Path(__file__).resolve().parents[1] / "inner_loop_rts.py").resolve()
+    if is_link_or_junction(src) or not src.is_file():
+        raise RuntimeError(f"missing or symlinked canonical inner_loop_rts.py: {src}")
+    src_bytes = src.read_bytes()
+    canon_sha = _sha256_bytes(src_bytes)
+
+    dst = target_root.resolve() / "scripts" / "inner_loop_rts.py"
+    if is_link_or_junction(dst.parent):
+        raise RuntimeError(f"target scripts directory must not be a symlink: {dst.parent}")
+    if is_link_or_junction(dst):
+        return RunnerFileStatus(
+            name="scripts/inner_loop_rts.py",
+            canonical_sha256=canon_sha,
+            target_sha256=None,
+            status="symlink",
+        )
+    if sync:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(dst, src_bytes)
+        _set_exec_if_posix(dst)
+    if not dst.is_file():
+        return RunnerFileStatus(
+            name="scripts/inner_loop_rts.py",
+            canonical_sha256=canon_sha,
+            target_sha256=None,
+            status="missing",
+        )
+    dst_sha = _sha256_bytes(dst.read_bytes())
+    return RunnerFileStatus(
+        name="scripts/inner_loop_rts.py",
+        canonical_sha256=canon_sha,
+        target_sha256=dst_sha,
+        status="match" if dst_sha == canon_sha else "drifted",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Check or sync canonical formal runner scripts using offline SHA-256 manifests."
@@ -170,6 +212,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path(__file__).resolve().parents[3],
         help="Target repo root or formal/lib directory.",
     )
+    parser.add_argument(
+        "--include-rts",
+        action="store_true",
+        help="Also check or sync canonical inner_loop_rts.py to target scripts/inner_loop_rts.py.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Verify SHA-256 parity (default).")
     mode.add_argument("--sync", action="store_true", help="Sync canonical runners to target.")
@@ -185,6 +232,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_root=args.target_root,
             sync=bool(args.sync),
         )
+        if args.include_rts:
+            rts_status = check_or_sync_rts(
+                canonical_rts=args.canonical_root.resolve().parent / "inner_loop_rts.py",
+                target_root=args.target_root,
+                sync=bool(args.sync),
+            )
+            report = SyncRunnersReport(
+                canonical_root=report.canonical_root,
+                target_dir=report.target_dir,
+                synced=report.synced,
+                files=(*report.files, rts_status),
+            )
     except (OSError, RuntimeError) as exc:
         if args.json_output:
             sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, indent=2) + "\n")

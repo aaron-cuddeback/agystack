@@ -39,6 +39,8 @@ def evaluate_session_drift(
     hooks_json_paths: list[Path] | None = None,
     model_config_path: str | Path | None = None,
     runtime_config_path: str | Path | None = None,
+    skills_dir: str | Path | None = None,
+    skill_source_roots: list[Path] | None = None,
 ) -> dict:
     data = payload if isinstance(payload, dict) else {}
     effective_cwd = cwd
@@ -82,6 +84,13 @@ def evaluate_session_drift(
     )
     if runtime_cfg.get("installed") and not runtime_cfg.get("ok"):
         issues.append(str(runtime_cfg.get("error") or "agystack-runtime.json is invalid"))
+
+    skills_parity = setup_runtime.check_installed_skills_parity(
+        skills_dir=skills_dir,
+        source_roots=skill_source_roots,
+    )
+    if not skills_parity.get("ok") and skills_parity.get("warning"):
+        issues.append(f"installed skills parity drift ({skills_parity['warning']})")
 
     if not issues:
         return {}

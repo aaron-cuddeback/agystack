@@ -32,6 +32,11 @@ try:
 except ImportError:
     StorageMessenger = None
 
+try:
+    import action_cache
+except ImportError:
+    action_cache = None
+
 POTETO_WORKER_SYSTEM_PROMPT = """You are a specialized poteto coding delegate for agystack executing inside an isolated cloud worker container.
 You implement surgical code edits, run test suites, verify outputs, and keep code and diffs clean and unslopped.
 
@@ -1004,11 +1009,62 @@ def execute_task(
         if not cmd_str:
             cmd_str = task_brief
 
+        cache_bucket = ""
+        disable_cache = False
+        input_paths: Any = (".",)
+        if isinstance(task_item, dict):
+            cache_bucket = str(task_item.get("action_cache_bucket") or "").strip()
+            disable_cache = bool(task_item.get("disable_action_cache"))
+            if task_item.get("cache_input_paths"):
+                input_paths = tuple(str(p) for p in task_item["cache_input_paths"])
+        if not cache_bucket:
+            cache_bucket = (os.environ.get("AGYSTACK_ACTION_CACHE_BUCKET") or "").strip()
+
+        cache_client = None
+        cache_key = None
+        if action_cache is not None and cache_bucket and not disable_cache:
+            try:
+                action_cache.enforce_inner_loop_only(environ=os.environ)
+                key_spec = action_cache.build_action_key(
+                    [cmd_str],
+                    root=repo_dir,
+                    input_paths=input_paths,
+                )
+                cache_key = key_spec.digest()
+                cache_client = action_cache.GCSActionCache(
+                    cache_bucket,
+                    project_id=project or os.environ.get("VERTEXAI_PROJECT") or None,
+                )
+                cached = cache_client.get(cache_key, environ=os.environ)
+                if cached is not None:
+                    cached_out = cached.stdout + cached.stderr
+                    emit_milestone(task_index, "CACHE_HIT", f"key={cache_key[:12]}")
+                    emit_tool_result(task_index, "run_command", cached_out, success=cached.returncode == 0)
+                    return ("PASS" if cached.returncode == 0 else "ISSUES"), cached_out
+            except action_cache.CacheTrustBoundaryError as exc:
+                emit_milestone(task_index, "CACHE_BYPASS", str(exc))
+                cache_client = None
+                cache_key = None
+            except Exception as exc:
+                print(f"Warning: action_cache read failed; running uncached: {exc}", flush=True)
+                cache_client = None
+                cache_key = None
+
         emit_user_input(task_index, cmd_str)
         emit_tool_invocation(task_index, "run_command", {"command": cmd_str})
         emit_milestone(task_index, "RUNNING_COMMAND", cmd_str)
         print(f"Executing command task: {cmd_str}", flush=True)
+        t_start = time.monotonic()
         res, output = run_bounded_shell(cmd_str, repo_dir, limits.command_timeout_s)
+        duration_s = max(0.0, time.monotonic() - t_start)
+        if cache_client is not None and cache_key is not None and action_cache is not None:
+            try:
+                cache_client.put(
+                    action_cache.make_result(cache_key, res.returncode, output, "", duration_s),
+                    environ=os.environ,
+                )
+            except Exception as exc:
+                print(f"Warning: action_cache put failed (non-fatal): {exc}", flush=True)
         emit_tool_result(task_index, "run_command", output, success=res.returncode == 0)
         return ("PASS" if res.returncode == 0 else "ISSUES"), output
 

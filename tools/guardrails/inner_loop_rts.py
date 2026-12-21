@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""Subprocess-aware coverage-context inner-loop Regression Test Selection (RTS).
+
+Combines COVERAGE_PROCESS_START subprocess tracing, static AST imports, and static
+CLI/script path-reference scanning across tests/ to select fast inner-loop pytest
+subsets while failing closed to the full suite under CI, --strict-full, shared
+config edits, or unmapped source changes (Decision D6).
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import importlib.util
+import json
+import os
+import posixpath
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+INDEX_SCHEMA_VERSION = 1
+DEFAULT_INDEX_REL = ".rts-coverage-index.json"
+
+EXCLUDED_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "node_modules",
+        ".audit-tools",
+        ".quarantine",
+    }
+)
+
+FULL_SUITE_TRIGGER_NAMES: frozenset[str] = frozenset(
+    {
+        "conftest.py",
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.cfg",
+        "setup.py",
+        "Makefile",
+    }
+)
+
+FULL_SUITE_TRIGGER_PREFIXES: tuple[str, ...] = (
+    ".github/",
+    "policy/",
+    "requirements",
+)
+
+_PY_SCRIPT_LITERAL_RE = re.compile(r"([A-Za-z0-9_./-]+\.py)\b")
+
+
+@dataclass(frozen=True)
+class SelectionPlan:
+    selected_tests: tuple[str, ...]
+    all_tests: tuple[str, ...]
+    changed_files: tuple[str, ...]
+    fallback_full_suite: bool
+    reason: str
+    sources: dict[str, list[str]]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "selected_tests": list(self.selected_tests),
+            "all_tests": list(self.all_tests),
+            "changed_files": list(self.changed_files),
+            "fallback_full_suite": self.fallback_full_suite,
+            "reason": self.reason,
+            "sources": self.sources,
+        }
+
+
+def _is_truthy(raw: str | None) -> bool:
+    return bool(raw and raw.strip().lower() in ("1", "true", "yes", "on"))
+
+
+def _normalize_rel_posix(root: Path, raw: str | Path) -> str:
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        try:
+            rel = candidate.resolve().relative_to(root.resolve())
+            return rel.as_posix()
+        except ValueError:
+            return f"../{candidate.name or 'escaped'}"
+    text = str(raw).replace("\\", "/").strip()
+    if not text:
+        return ""
+    norm = posixpath.normpath(text)
+    if norm == ".":
+        return ""
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def discover_test_files(root: Path, test_roots: Sequence[str] = ("tests",)) -> list[str]:
+    resolved_root = root.resolve()
+    found: set[str] = set()
+    for tr in test_roots:
+        base = resolved_root / tr
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith("test_") and fname.endswith(".py"):
+                    rel = (cur / fname).resolve().relative_to(resolved_root).as_posix()
+                    found.add(rel)
+    return sorted(found)
+
+
+def discover_source_files(root: Path) -> list[str]:
+    resolved_root = root.resolve()
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(resolved_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_DIRS)
+        cur = Path(dirpath)
+        for fname in sorted(filenames):
+            if not fname.endswith(".py"):
+                continue
+            rel = (cur / fname).resolve().relative_to(resolved_root).as_posix()
+            if rel.startswith("tests/") or "/tests/" in rel:
+                continue
+            found.append(rel)
+    return sorted(found)
+
+
+def _is_full_suite_trigger(rel_posix: str) -> bool:
+    if not rel_posix or rel_posix in (".", "..") or rel_posix.startswith(("../", "/")):
+        return True
+    name = Path(rel_posix).name
+    if name in FULL_SUITE_TRIGGER_NAMES:
+        return True
+    if name.startswith("requirements") and name.endswith(".txt"):
+        return True
+    return any(rel_posix.startswith(prefix) for prefix in FULL_SUITE_TRIGGER_PREFIXES)
+
+
+def _extract_string_literals_and_imports(test_path: Path) -> tuple[set[str], set[str]]:
+    try:
+        tree = ast.parse(test_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return set(), set()
+
+    imports: set[str] = set()
+    strings: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imports.add(node.module)
+                for alias in node.names:
+                    imports.add(f"{node.module}.{alias.name}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            strings.add(node.value)
+    return imports, strings
+
+
+def scan_static_dependency_map(
+    root: Path,
+    *,
+    test_files: Sequence[str] | None = None,
+    source_files: Sequence[str] | None = None,
+) -> dict[str, list[str]]:
+    resolved_root = root.resolve()
+    tests = list(test_files) if test_files is not None else discover_test_files(resolved_root)
+    sources = (
+        list(source_files) if source_files is not None else discover_source_files(resolved_root)
+    )
+
+    by_module: dict[str, set[str]] = {}
+    by_basename: dict[str, set[str]] = {}
+    source_set = set(sources)
+    for src in sources:
+        rel_no_ext = src[:-3]
+        dotted = rel_no_ext.replace("/", ".")
+        by_module.setdefault(dotted, set()).add(src)
+        stem = Path(src).stem
+        if stem != "__init__":
+            by_module.setdefault(stem, set()).add(src)
+        by_basename.setdefault(Path(src).name, set()).add(src)
+        if dotted.endswith(".__init__"):
+            by_module.setdefault(dotted[: -len(".__init__")], set()).add(src)
+
+    reverse_map: dict[str, set[str]] = {src: set() for src in sources}
+    for test_rel in tests:
+        imports, strings = _extract_string_literals_and_imports(resolved_root / test_rel)
+        for mod_name in imports:
+            parts = mod_name.split(".")
+            for idx in range(len(parts), 0, -1):
+                prefix = ".".join(parts[:idx])
+                for src in by_module.get(prefix, ()):
+                    reverse_map[src].add(test_rel)
+            leaf = parts[-1]
+            for src in by_module.get(leaf, ()):
+                reverse_map[src].add(test_rel)
+
+        for lit in strings:
+            norm = lit.replace("\\", "/")
+            if norm in source_set:
+                reverse_map[norm].add(test_rel)
+            if norm in by_basename:
+                for src in by_basename[norm]:
+                    reverse_map[src].add(test_rel)
+            for match in _PY_SCRIPT_LITERAL_RE.findall(norm):
+                cleaned = match.lstrip("./")
+                if cleaned in source_set:
+                    reverse_map[cleaned].add(test_rel)
+                bname = Path(cleaned).name
+                if bname in by_basename:
+                    for src in by_basename[bname]:
+                        reverse_map[src].add(test_rel)
+
+    return {src: sorted(mapped) for src, mapped in sorted(reverse_map.items()) if mapped}
+
+
+def _extract_test_rel_from_context(
+    context: str,
+    test_by_module: Mapping[str, str],
+) -> str | None:
+    if not context:
+        return None
+    left = context.split("|", 1)[0].strip()
+    if not left:
+        return None
+    if "::" in left:
+        node_file = left.split("::", 1)[0].replace("\\", "/").lstrip("./")
+        if node_file in test_by_module.values():
+            return node_file
+        stem = Path(node_file).stem
+        if stem in test_by_module:
+            return test_by_module[stem]
+    parts = left.split(".")
+    for idx in range(len(parts), 0, -1):
+        candidate = ".".join(parts[:idx])
+        if candidate in test_by_module:
+            return test_by_module[candidate]
+    return None
+
+
+def parse_coverage_sqlite(
+    db_path: Path,
+    root: Path,
+    *,
+    test_files: Sequence[str] | None = None,
+) -> dict[str, list[str]]:
+    resolved_root = root.resolve()
+    tests = list(test_files) if test_files is not None else discover_test_files(resolved_root)
+    test_by_module: dict[str, str] = {}
+    for tref in tests:
+        dotted = tref[:-3].replace("/", ".")
+        test_by_module[dotted] = tref
+        test_by_module[Path(tref).stem] = tref
+
+    reverse_map: dict[str, set[str]] = {}
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT f.path, c.context
+            FROM line_bits lb
+            JOIN file f ON f.id = lb.file_id
+            JOIN context c ON c.id = lb.context_id
+            WHERE c.context != ''
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    for raw_file, context in rows:
+        if not isinstance(raw_file, str):
+            continue
+        try:
+            rel_src = Path(raw_file).resolve().relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        if rel_src.startswith("tests/") or "/tests/" in rel_src:
+            continue
+        test_rel = _extract_test_rel_from_context(str(context), test_by_module)
+        if test_rel is not None:
+            reverse_map.setdefault(rel_src, set()).add(test_rel)
+    return {src: sorted(mapped) for src, mapped in sorted(reverse_map.items()) if mapped}
+
+
+def build_subprocess_aware_coverage_index(
+    root: Path,
+    *,
+    output_path: Path | None = None,
+    test_roots: Sequence[str] = ("tests",),
+    python_executable: str | None = None,
+) -> dict[str, object]:
+    resolved_root = root.resolve()
+    py_exe = python_executable or sys.executable
+    test_files = discover_test_files(resolved_root, test_roots)
+    static_map = scan_static_dependency_map(resolved_root, test_files=test_files)
+
+    with tempfile.TemporaryDirectory(prefix="rts-cov-index-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        cov_data = tmp_dir / ".coverage"
+        parent_rc = tmp_dir / ".coveragerc.parent"
+        child_rc = tmp_dir / ".coveragerc.child"
+        boot_dir = tmp_dir / "pyboot"
+        boot_dir.mkdir(parents=True, exist_ok=True)
+
+        omit_block = [
+            "omit =",
+            "    */tests/*",
+            "    */.venv/*",
+            "    */.audit-tools/*",
+            "",
+        ]
+        parent_rc.write_text(
+            "\n".join(
+                [
+                    "[run]",
+                    f"data_file = {cov_data}",
+                    "parallel = True",
+                    "dynamic_context = test_function",
+                    *omit_block,
+                ]
+            ),
+            encoding="utf-8",
+        )
+        child_rc.write_text(
+            "\n".join(
+                [
+                    "[run]",
+                    f"data_file = {cov_data}",
+                    "parallel = True",
+                    "context = ${RTS_ACTIVE_TEST_CONTEXT}",
+                    *omit_block,
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (boot_dir / "rts_cov_plugin.py").write_text(
+            "import os\n"
+            "def pytest_runtest_setup(item):\n"
+            "    os.environ['RTS_ACTIVE_TEST_CONTEXT'] = f'{item.nodeid}|run'\n"
+            "def pytest_runtest_teardown(item, nextitem):\n"
+            "    os.environ.pop('RTS_ACTIVE_TEST_CONTEXT', None)\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        chain_sc = [
+            str(Path(entry) / "sitecustomize.py")
+            for entry in existing_pp.split(os.pathsep)
+            if entry and (Path(entry) / "sitecustomize.py").is_file()
+        ]
+        sc_lines = [
+            "import importlib.util as _ilu",
+            "import os as _os",
+            f"for _idx, _sc in enumerate({chain_sc!r}):",
+            "    _spec = _ilu.spec_from_file_location(f'_rts_chain_sc_{_idx}', _sc)",
+            "    if _spec is not None and _spec.loader is not None:",
+            "        _mod = _ilu.module_from_spec(_spec)",
+            "        _spec.loader.exec_module(_mod)",
+            "if _os.environ.get('RTS_ACTIVE_TEST_CONTEXT'):",
+            "    import coverage",
+            "    coverage.process_startup()",
+            "",
+        ]
+        (boot_dir / "sitecustomize.py").write_text("\n".join(sc_lines), encoding="utf-8")
+
+        env["COVERAGE_PROCESS_START"] = str(child_rc)
+        env["COVERAGE_FILE"] = str(cov_data)
+        env["PYTHONPATH"] = os.pathsep.join([str(boot_dir), str(resolved_root)])
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        run_proc = subprocess.run(
+            [
+                py_exe,
+                "-m",
+                "coverage",
+                "run",
+                f"--rcfile={parent_rc}",
+                "-m",
+                "pytest",
+                "-p",
+                "rts_cov_plugin",
+                "-q",
+                *test_files,
+            ],
+            cwd=resolved_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if run_proc.returncode != 0:
+            raise RuntimeError(
+                f"coverage pytest run failed (rc={run_proc.returncode}):\n"
+                f"{run_proc.stdout}\n{run_proc.stderr}"
+            )
+
+        combine_proc = subprocess.run(
+            [py_exe, "-m", "coverage", "combine", f"--rcfile={parent_rc}"],
+            cwd=resolved_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if combine_proc.returncode != 0:
+            raise RuntimeError(
+                f"coverage combine failed (rc={combine_proc.returncode}): {combine_proc.stderr}"
+            )
+
+        cov_map = parse_coverage_sqlite(cov_data, resolved_root, test_files=test_files)
+
+    merged: dict[str, list[str]] = {}
+    for src in sorted(set(cov_map) | set(static_map)):
+        merged[src] = sorted(set(cov_map.get(src, ())) | set(static_map.get(src, ())))
+
+    index_doc: dict[str, object] = {
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "subprocess_tracing": True,
+        "test_files": test_files,
+        "coverage_map": cov_map,
+        "static_map": static_map,
+        "merged_map": merged,
+    }
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(index_doc, indent=2) + "\n", encoding="utf-8")
+    return index_doc
+
+
+def _extract_str_list_map(raw: object) -> dict[str, list[str]]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, list[str]] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, list):
+            out[key] = [str(item) for item in val if isinstance(item, str)]
+    return out
+
+
+def _find_doc_referencing_tests(
+    resolved_root: Path,
+    all_tests: Sequence[str],
+    rel_posix: str,
+) -> set[str]:
+    target_name = Path(rel_posix).name
+    hits: set[str] = set()
+    for test_rel in all_tests:
+        content = (resolved_root / test_rel).read_text(encoding="utf-8", errors="ignore")
+        if target_name in content:
+            hits.add(test_rel)
+    return hits
+
+
+def select_tests_for_changes(
+    root: Path,
+    changed_files: Sequence[str],
+    *,
+    index_data: Mapping[str, object] | None = None,
+    test_roots: Sequence[str] = ("tests",),
+    strict_full: bool = False,
+    environ: Mapping[str, str] | None = None,
+) -> SelectionPlan:
+    resolved_root = root.resolve()
+    env = os.environ if environ is None else environ
+    all_tests = tuple(discover_test_files(resolved_root, test_roots))
+    norm_changed = tuple(
+        sorted(
+            {
+                _normalize_rel_posix(resolved_root, item)
+                for item in changed_files
+                if str(item).strip()
+            }
+        )
+    )
+
+    if strict_full:
+        return SelectionPlan(
+            selected_tests=all_tests,
+            all_tests=all_tests,
+            changed_files=norm_changed,
+            fallback_full_suite=True,
+            reason="Full suite forced by --strict-full (Decision D6)",
+            sources={},
+        )
+    for ci_var in ("CI", "GITHUB_ACTIONS", "AGYSTACK_STRICT_UNCACHED"):
+        if _is_truthy(env.get(ci_var)):
+            return SelectionPlan(
+                selected_tests=all_tests,
+                all_tests=all_tests,
+                changed_files=norm_changed,
+                fallback_full_suite=True,
+                reason=f"Full suite forced because {ci_var}={env.get(ci_var)!r} (Decision D6)",
+                sources={},
+            )
+
+    if not norm_changed:
+        return SelectionPlan(
+            selected_tests=all_tests,
+            all_tests=all_tests,
+            changed_files=norm_changed,
+            fallback_full_suite=True,
+            reason="No changed files supplied; failing closed to full suite",
+            sources={},
+        )
+
+    for rel in norm_changed:
+        if _is_full_suite_trigger(rel):
+            return SelectionPlan(
+                selected_tests=all_tests,
+                all_tests=all_tests,
+                changed_files=norm_changed,
+                fallback_full_suite=True,
+                reason=(
+                    f"Shared config/infrastructure file changed ({rel}); "
+                    "failing closed to full suite"
+                ),
+                sources={},
+            )
+
+    static_map = scan_static_dependency_map(resolved_root, test_files=all_tests)
+    cov_map = (
+        _extract_str_list_map(index_data.get("coverage_map")) if index_data is not None else {}
+    )
+
+    all_tests_set = set(all_tests)
+    selected: set[str] = set()
+    per_source: dict[str, list[str]] = {}
+
+    for rel in norm_changed:
+        if rel in all_tests_set:
+            selected.add(rel)
+            per_source[rel] = [rel]
+            continue
+
+        if rel.endswith(".md"):
+            doc_hits = _find_doc_referencing_tests(resolved_root, all_tests, rel)
+            if not doc_hits:
+                return SelectionPlan(
+                    selected_tests=all_tests,
+                    all_tests=all_tests,
+                    changed_files=norm_changed,
+                    fallback_full_suite=True,
+                    reason=f"Unmapped markdown file ({rel}); failing closed to full suite",
+                    sources={},
+                )
+            selected.update(doc_hits)
+            per_source[rel] = sorted(doc_hits)
+            continue
+
+        cov_hits = [t for t in cov_map.get(rel, ()) if t in all_tests_set]
+        stat_hits = [t for t in static_map.get(rel, ()) if t in all_tests_set]
+        hits = sorted(set(cov_hits) | set(stat_hits))
+        if not hits:
+            return SelectionPlan(
+                selected_tests=all_tests,
+                all_tests=all_tests,
+                changed_files=norm_changed,
+                fallback_full_suite=True,
+                reason=f"Unmapped changed file ({rel}); failing closed to full suite",
+                sources={},
+            )
+        selected.update(hits)
+        per_source[rel] = hits
+
+    return SelectionPlan(
+        selected_tests=tuple(sorted(selected)),
+        all_tests=all_tests,
+        changed_files=norm_changed,
+        fallback_full_suite=False,
+        reason=(
+            f"Inner-loop RTS selected {len(selected)}/{len(all_tests)} test file(s) "
+            f"for {len(norm_changed)} changed file(s)"
+        ),
+        sources=per_source,
+    )
+
+
+def git_changed_files(root: Path, base_ref: str = "HEAD") -> list[str] | None:
+    diff_proc = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", base_ref],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        return None
+    untracked_proc = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if untracked_proc.returncode != 0:
+        return None
+    found = {
+        line.strip()
+        for line in (diff_proc.stdout.splitlines() + untracked_proc.stdout.splitlines())
+        if line.strip()
+    }
+    return sorted(found)
+
+
+def build_pytest_command(
+    tests: Sequence[str],
+    *,
+    python_executable: str | None = None,
+    parallel: bool = True,
+) -> list[str]:
+    py_exe = python_executable or sys.executable
+    cmd = [py_exe, "-m", "pytest", "-q"]
+    if parallel and len(tests) > 1 and importlib.util.find_spec("xdist") is not None:
+        cmd.extend(["-n", "auto", "--dist", "loadfile"])
+    cmd.extend(tests)
+    return cmd
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Subprocess-aware inner-loop Regression Test Selection (RTS)."
+    )
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--index", type=Path, default=None)
+    parser.add_argument("--strict-full", action="store_true")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_build = sub.add_parser("build-index", help="Build subprocess-aware coverage-context index.")
+    p_build.add_argument("--output", type=Path, default=None)
+
+    p_sel = sub.add_parser("select", help="Select inner-loop test files for changed paths.")
+    p_sel.add_argument("--changed", nargs="*", default=[])
+    p_sel.add_argument("--git-diff", default=None)
+    p_sel.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser("run", help="Select and run inner-loop pytest.")
+    p_run.add_argument("--changed", nargs="*", default=[])
+    p_run.add_argument("--git-diff", default="HEAD")
+    p_run.add_argument("--no-parallel", action="store_true")
+
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    index_path = args.index or (root / DEFAULT_INDEX_REL)
+
+    if args.cmd == "build-index":
+        out = args.output or index_path
+        doc = build_subprocess_aware_coverage_index(root, output_path=out)
+        test_files_val = doc.get("test_files")
+        merged_val = doc.get("merged_map")
+        t_count = len(test_files_val) if isinstance(test_files_val, list) else 0
+        m_count = len(merged_val) if isinstance(merged_val, dict) else 0
+        print(
+            json.dumps(
+                {"ok": True, "output": str(out), "test_files": t_count, "mapped_sources": m_count},
+                indent=2,
+            )
+        )
+        return 0
+
+    index_data: dict[str, object] | None = None
+    if index_path.is_file():
+        loaded = json.loads(index_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            index_data = loaded
+
+    changed = list(args.changed)
+    strict_full = bool(args.strict_full)
+    if args.git_diff:
+        git_files = git_changed_files(root, args.git_diff)
+        if git_files is None:
+            strict_full = True
+        else:
+            changed.extend(git_files)
+
+    plan = select_tests_for_changes(
+        root,
+        changed,
+        index_data=index_data,
+        strict_full=strict_full,
+    )
+
+    if args.cmd == "select":
+        if args.json:
+            print(json.dumps(plan.to_dict(), indent=2))
+        else:
+            print(plan.reason)
+            for test_path in plan.selected_tests:
+                print(test_path)
+        return 0
+
+    if args.cmd == "run":
+        cmd = build_pytest_command(plan.selected_tests, parallel=not bool(args.no_parallel))
+        print(f"[inner_loop_rts] {plan.reason}", flush=True)
+        proc = subprocess.run(cmd, cwd=root, check=False)
+        return proc.returncode
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

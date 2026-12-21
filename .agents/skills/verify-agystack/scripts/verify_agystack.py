@@ -1123,6 +1123,8 @@ def _drive_cloud_swarm_simulation(
             sys.executable,
             str(scripts_dir / "cloud_dispatch.py"),
             "--dry-run",
+            "--runtime",
+            "cloud-run",
             "--manifest",
             str(manifest_file),
             "--repo",
@@ -1140,7 +1142,70 @@ def _drive_cloud_swarm_simulation(
     assert disp_res.returncode == 0, disp_res.stdout + disp_res.stderr
     disp_payload = json.loads(disp_res.stdout)
     assert disp_payload["tasks_count"] == 2
-    lines.append("[cloud_dispatch --dry-run] tasks_count=2 OK")
+    assert disp_payload["runtime"] == "cloud-run"
+    lines.append("[cloud_dispatch --dry-run --runtime cloud-run] tasks_count=2 OK")
+    passed += 1
+
+    # Also verify default --runtime auto routes 1-task <= 120s to local without gcloud
+    auto_manifest = scratch_sub / "single_manifest.json"
+    auto_manifest.write_text(json.dumps([{"type": "command", "command": "echo ok"}]), encoding="utf-8")
+    auto_res = _run(
+        [
+            sys.executable,
+            str(scripts_dir / "cloud_dispatch.py"),
+            "--dry-run",
+            "--manifest",
+            str(auto_manifest),
+            "--repo",
+            "https://github.com/example/agystack.git",
+            "--project",
+            "example-proj",
+            "--gcs-bucket",
+            "example-bucket",
+            "--session",
+            "offline-auto",
+        ],
+        cwd=scratch_sub,
+        env=env,
+    )
+    assert auto_res.returncode == 0, auto_res.stdout + auto_res.stderr
+    auto_payload = json.loads(auto_res.stdout)
+    assert auto_payload["runtime"] == "local"
+    assert auto_payload["gcloud_command"] is None
+    lines.append("[cloud_dispatch --dry-run auto] 1-task -> local OK")
+    passed += 1
+
+    # AST caller-path reachability gate: confirm production entrypoints import AND call wired modules
+    import ast as _ast
+
+    def _imports_and_calls(py_path: Path, module_name: str, attr_names: tuple[str, ...]) -> None:
+        tree = _ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        imported = False
+        called = False
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import) and any(a.name == module_name for a in node.names):
+                imported = True
+            elif isinstance(node, _ast.ImportFrom) and node.module == module_name:
+                imported = True
+            elif isinstance(node, _ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, _ast.Attribute)
+                    and isinstance(func.value, _ast.Name)
+                    and func.value.id == module_name
+                    and func.attr in attr_names
+                ):
+                    called = True
+        assert imported and called, f"{py_path.name} missing import/call for {module_name}.{attr_names}"
+
+    _imports_and_calls(scripts_dir / "cloud_dispatch.py", "exec_router", ("route_workload",))
+    _imports_and_calls(scripts_dir / "cloud_dispatch.py", "spot_runner", ("boot_spot_instance",))
+    _imports_and_calls(
+        scripts_dir / "cloud_worker.py",
+        "action_cache",
+        ("enforce_inner_loop_only", "build_action_key", "GCSActionCache"),
+    )
+    lines.append("[reachability AST] dispatch->{exec_router,spot_runner}, worker->{action_cache} OK")
     passed += 1
 
     router_res = _run(
@@ -1482,6 +1547,83 @@ def _drive_guardrails_core(
         if idx == 1:
             assert boot_data["created"] == [] and boot_data["updated"] == []
     lines.append("[bootstrap_guardrails] idempotent=True")
+    passed += 1
+
+    wf_res = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "workflow_permissions_check.py"),
+            "--repo-root",
+            str(REPO_ROOT),
+            "--reusable-workflow",
+            str(REPO_ROOT / ".github" / "workflows" / "reusable-guardrails.yml"),
+            "--json",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert wf_res.returncode == 0, wf_res.stdout + wf_res.stderr
+    lines.append("[workflow_permissions_check] ok=True")
+    passed += 1
+
+    ledger_path = scratch_sub / "spend_ledger.json"
+    l_init = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "spend_ledger.py"),
+            "init",
+            "--file",
+            str(ledger_path),
+            "--cap-usd",
+            "10.0",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert l_init.returncode == 0, l_init.stdout + l_init.stderr
+    l_rec = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "spend_ledger.py"),
+            "record",
+            "--file",
+            str(ledger_path),
+            "--id",
+            "r1",
+            "--category",
+            "cloud-run",
+            "--cost-usd",
+            "0.25",
+            "--description",
+            "offline smoke",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert l_rec.returncode == 0, l_rec.stdout + l_rec.stderr
+    l_sum = json.loads(l_rec.stdout)
+    assert l_sum["total_spend_usd"] == 0.25 and l_sum["remaining_usd"] == 9.75
+    lines.append("[spend_ledger] v2 record+summary OK")
+    passed += 1
+
+    rts_res = _run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "inner_loop_rts.py"),
+            "--root",
+            str(REPO_ROOT),
+            "select",
+            "--changed",
+            "tools/guardrails/spend_ledger.py",
+            "--json",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+    )
+    assert rts_res.returncode == 0, rts_res.stdout + rts_res.stderr
+    rts_data = json.loads(rts_res.stdout)
+    assert isinstance(rts_data["selected_tests"], list) and rts_data["selected_tests"]
+    lines.append("[inner_loop_rts] select OK")
     passed += 1
 
     pytest_cmd = _resolve_pytest_cmd()

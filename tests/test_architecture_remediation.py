@@ -43,7 +43,7 @@ class TestArchitectureRemediation(unittest.TestCase):
         cmd = [
             sys.executable,
             str(dispatch_script),
-            "--dry-run",
+            "--dry-run", "--runtime", "cloud-run",
             "--manifest", str(manifest_file),
             "--repo", "https://github.com/test/repo.git",
             "--project", "test-project",
@@ -67,7 +67,7 @@ class TestArchitectureRemediation(unittest.TestCase):
         cmd_fallback = [
             sys.executable,
             str(dispatch_script),
-            "--dry-run",
+            "--dry-run", "--runtime", "cloud-run",
             "--manifest", str(manifest_file),
             "--repo", "https://github.com/test/repo.git",
             "--project", "test-project",

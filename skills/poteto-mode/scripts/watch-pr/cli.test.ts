@@ -340,4 +340,46 @@ describe("main", () => {
       "WARNING: external checks were unobservable"
     );
   });
+
+  it("emits external_review_degraded JSON and pretty warning banner when review bots hit usage limits", async () => {
+    const base = fakeReader({
+      facts: { mergeStateStatus: "CLEAN", reviewDecision: "APPROVED" },
+      fastPath: { kind: "checks", checks: [passingCheck("unit")] },
+      commitRollups: [{ oid: "head", state: "SUCCESS" }],
+    });
+    const reader: GitHubReader & {
+      hasUnobservableExternalChecks(pr: ReturnType<typeof parsePrNumber>): boolean;
+      anyUnobservableExternalChecks(): boolean;
+      getDegradedExternalReviews(pr: ReturnType<typeof parsePrNumber>): readonly string[];
+      anyDegradedExternalReviews(): boolean;
+      getAllDegradedExternalReviewReasons(): readonly string[];
+    } = {
+      ...base,
+      hasUnobservableExternalChecks: () => true,
+      anyUnobservableExternalChecks: () => true,
+      getDegradedExternalReviews: () => ["cursor[bot]: Bugbot couldn't run - usage limit reached"],
+      anyDegradedExternalReviews: () => true,
+      getAllDegradedExternalReviewReasons: () => ["cursor[bot]: Bugbot couldn't run - usage limit reached"],
+    };
+
+    const jsonHarness = testRuntime(reader);
+    expect(
+      await main(["--owner", "owner", "--repo", "repo", "--pr", "1"], jsonHarness.runtime)
+    ).toBe(0);
+    const parsed = JSON.parse(jsonHarness.stdout[0]);
+    expect(parsed.external_checks_unobservable).toBe(true);
+    expect(parsed.external_review_degraded).toBe(true);
+    expect(parsed.external_review_degraded_reasons).toEqual([
+      "cursor[bot]: Bugbot couldn't run - usage limit reached",
+    ]);
+
+    const prettyHarness = testRuntime(reader);
+    expect(
+      await main(["--owner", "owner", "--repo", "repo", "--pr", "1", "--pretty"], prettyHarness.runtime)
+    ).toBe(0);
+    const prettyOut = prettyHarness.stdout.join("");
+    expect(prettyOut).toContain("WARNING: external checks were unobservable");
+    expect(prettyOut).toContain("WARNING: external review bot degraded");
+  });
 });
+

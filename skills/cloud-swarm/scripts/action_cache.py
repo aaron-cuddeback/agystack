@@ -267,7 +267,10 @@ def verify_and_decode_envelope(raw_bytes: bytes, expected_key: str) -> Optional[
         return None
 
 
-def resolve_gcp_access_token(environ: Optional[Mapping[str, str]] = None) -> str:
+def resolve_gcp_access_token(
+    environ: Optional[Mapping[str, str]] = None,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+) -> str:
     env = os.environ if environ is None else environ
     token_file = (env.get("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") or "").strip()
     if token_file:
@@ -276,19 +279,69 @@ def resolve_gcp_access_token(environ: Optional[Mapping[str, str]] = None) -> str
             tok = tf.read_text(encoding="utf-8").strip()
             if tok:
                 return tok
-    direct = (env.get("CLOUDSDK_AUTH_ACCESS_TOKEN") or "").strip()
-    if direct:
-        return direct
-    gcloud_bin = shutil.which("gcloud") or "gcloud"
-    proc = subprocess.run(
-        [gcloud_bin, "auth", "print-access-token"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
+    for env_key in (
+        "GCS_OAUTH_TOKEN",
+        "GOOGLE_OAUTH_ACCESS_TOKEN",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    ):
+        direct = (env.get(env_key) or "").strip()
+        if direct:
+            return direct
+
+    check_metadata = (env.get("CLOUDSDK_CORE_CHECK_GCE_METADATA") or "").strip().lower() not in (
+        "false",
+        "0",
+        "no",
     )
-    if proc.returncode == 0 and proc.stdout.strip():
-        return proc.stdout.strip()
+    if check_metadata:
+        opener = urlopen_fn or urllib.request.urlopen
+        try:
+            req = urllib.request.Request(
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                headers={"Metadata-Flavor": "Google"},
+            )
+            with opener(req, timeout=1.5) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read(65536).decode("utf-8"))
+                    tok = str(payload.get("access_token") or "").strip()
+                    if tok:
+                        return tok
+        except Exception:
+            pass
+
+    if urlopen_fn is None and (
+        check_metadata or (env.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+    ):
+        try:
+            import google.auth
+            import google.auth.transport.requests
+
+            credentials, _ = google.auth.default(
+                scopes=["https://www.googleapis.com/auth/devstorage.read_write"]
+            )
+            credentials.refresh(google.auth.transport.requests.Request())
+            tok = str(credentials.token or "").strip()
+            if tok:
+                return tok
+        except Exception:
+            pass
+
+    if urlopen_fn is None:
+        gcloud_bin = shutil.which("gcloud")
+        if gcloud_bin is not None:
+            try:
+                proc = subprocess.run(
+                    [gcloud_bin, "auth", "print-access-token"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return proc.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+
     raise RuntimeError("Unable to acquire GCP access token for GCS CAS action cache.")
 
 
@@ -323,8 +376,18 @@ class GCSActionCache:
     def object_name(self, key: str) -> str:
         return f"{self.prefix}/{key}.json" if self.prefix else f"{key}.json"
 
-    def _headers(self, *, content_type: Optional[str] = None) -> dict[str, str]:
-        headers = {"Authorization": f"Bearer {self._token_fn()}"}
+    def _headers(
+        self,
+        *,
+        content_type: Optional[str] = None,
+        environ: Optional[Mapping[str, str]] = None,
+    ) -> dict[str, str]:
+        token = (
+            resolve_gcp_access_token(environ=environ)
+            if self._token_fn is resolve_gcp_access_token
+            else self._token_fn()
+        )
+        headers = {"Authorization": f"Bearer {token}"}
         if self.project_id:
             headers["X-Goog-User-Project"] = self.project_id
         if content_type:
@@ -341,7 +404,11 @@ class GCSActionCache:
         enforce_inner_loop_only(strict_uncached=strict_uncached, environ=environ)
         obj = urllib.parse.quote(self.object_name(key), safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{obj}?alt=media"
-        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        req = urllib.request.Request(
+            url,
+            headers=self._headers(environ=environ),
+            method="GET",
+        )
         try:
             with self._urlopen(req, timeout=self.timeout_s) as resp:
                 raw = resp.read()
@@ -369,7 +436,7 @@ class GCSActionCache:
         req = urllib.request.Request(
             url,
             data=payload,
-            headers=self._headers(content_type="application/json"),
+            headers=self._headers(content_type="application/json", environ=environ),
             method="POST",
         )
         try:
@@ -391,7 +458,11 @@ class GCSActionCache:
         enforce_inner_loop_only(strict_uncached=strict_uncached, environ=environ)
         obj = urllib.parse.quote(self.object_name(key), safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{obj}"
-        req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
+        req = urllib.request.Request(
+            url,
+            headers=self._headers(environ=environ),
+            method="DELETE",
+        )
         try:
             with self._urlopen(req, timeout=self.timeout_s) as resp:
                 resp.read()

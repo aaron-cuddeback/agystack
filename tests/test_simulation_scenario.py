@@ -115,6 +115,7 @@ class TestCloudDispatchGemini25Preflight(unittest.TestCase):
                 sys.executable,
                 str(SCRIPTS_DIR / "cloud_dispatch.py"),
                 "--dry-run",
+                "--runtime", "cloud-run",
                 "--repo", "https://github.com/test/repo.git",
                 "--model", "gemini-2.5-flash",
                 "--vertex",

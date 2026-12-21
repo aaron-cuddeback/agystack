@@ -1,6 +1,6 @@
 ---
 name: setup-agystack
-description: Configure models and execution runtime for agystack. Configures Antigravity model tiers per role and Cloud Run runtime settings for up to 100+ parallel workers.
+description: Configure models and execution runtime for agystack. Configures Antigravity model tiers per role and calibrated local, Cloud Run, and Spot execution routing.
 ---
 
 # Setup agystack
@@ -38,7 +38,7 @@ If Cloud Run is selected, never print manual commands with placeholders for the 
 
 1. **Verify Quotas and Permissions:**
    - **Google AI Studio (`GEMINI_API_KEY`):** Confirm paid billing (Pay-as-you-go or Tier 1+). Free-tier keys (5 RPM) fail under parallel workers.
-   - **Vertex AI Mode:** Confirm `aiplatform.googleapis.com` is enabled and the caller holds `roles/aiplatform.user`. Gemini 3.x (`gemini-3.8-flash`) requires `locations/global` because regional endpoints return HTTP 404.
+   - **Vertex AI Mode:** Confirm `aiplatform.googleapis.com` is enabled and the caller holds `roles/aiplatform.user`. Global-only serverless models (`gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, legacy `gemini-4-hydrogen`, legacy `gemini-3.8-flash`, and `deepseek-v4.1-flash`) require `locations/global` because regional endpoints return HTTP 404. Before adopting or renaming any model ID, run a live read-only Vertex model-ID probe against `locations/global` with `X-Goog-User-Project` so unverified aliases are never assumed available.
 2. **Check Requirements**: Run `python3 "$SETUP_RUNTIME" --check` to verify `gcloud`. In headless or remote-VM sessions where `gcloud` is unauthenticated, sign in with `gcloud auth login --no-browser --update-adc` (or `gcloud auth login --no-launch-browser --update-adc`), warn the user upfront that the `localhost` redirect will show "connection refused", and paste the full address-bar redirect URL back into the prompt. Immediately after headless login completes and before running Vertex AI preflight checks, run `gcloud config set project <PROJECT_ID>` and `gcloud auth application-default set-quota-project <PROJECT_ID>`.
 3. **Select Project**: Run `python3 "$SETUP_RUNTIME" --list-projects`, then ask the user which project to use or whether to create a new one.
 4. **Provisioning**: Run `python3 "$SETUP_RUNTIME" --project <PROJECT_ID> --auto-provision`, or pass `--create-project <PROJECT_ID>` when creating a new project. Pass `--scripts-dir "$(dirname "$(find ~/.gemini/config/plugins/agystack ~/.gemini/skills .agents/plugins/agystack skills/cloud-swarm -name "Dockerfile" 2>/dev/null | head -1)")"` if needed, or let `setup_runtime.py` resolve `cloud-swarm/scripts`.

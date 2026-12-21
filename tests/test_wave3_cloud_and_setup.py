@@ -99,9 +99,11 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         )
 
     def test_live_dispatch_requires_cost_confirmation(self):
-        self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": True}), encoding="utf-8")
+        self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": True, "privacy_tier": "zero-pii"}), encoding="utf-8")
         res = self._run_dispatch_cli(
             [
+                "--runtime",
+                "cloud-run",
                 "--manifest",
                 str(self.manifest_file),
                 "--repo",
@@ -116,6 +118,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         # 1. Missing .agystack-cloud-policy.json fails closed before any preflight/launch
         res_missing = self._run_dispatch_cli(
             [
+                "--runtime",
+                "cloud-run",
                 "--manifest",
                 str(self.manifest_file),
                 "--repo",
@@ -130,6 +134,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": False}), encoding="utf-8")
         res_denied = self._run_dispatch_cli(
             [
+                "--runtime",
+                "cloud-run",
                 "--manifest",
                 str(self.manifest_file),
                 "--repo",
@@ -143,6 +149,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         res_dry_denied = self._run_dispatch_cli(
             [
                 "--dry-run",
+                "--runtime",
+                "cloud-run",
                 "--manifest",
                 str(self.manifest_file),
                 "--repo",
@@ -156,6 +164,7 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
             json.dumps(
                 {
                     "cloud_swarm_allowed": True,
+                    "privacy_tier": "zero-pii",
                     "max_tasks": 12,
                     "allowed_models": ["gemini-4-hydrogen"],
                     "allowed_repos": ["org/allowed-repo"],
@@ -166,6 +175,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         res_bad_model = self._run_dispatch_cli(
             [
                 "--dry-run",
+                "--runtime",
+                "cloud-run",
                 "--model",
                 "gemini-4-neon",
                 "--repo",
@@ -180,6 +191,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         res_bad_repo = self._run_dispatch_cli(
             [
                 "--dry-run",
+                "--runtime",
+                "cloud-run",
                 "--model",
                 "gemini-4-hydrogen",
                 "--repo",
@@ -214,6 +227,7 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
             json.dumps(
                 {
                     "cloud_swarm_allowed": True,
+                    "privacy_tier": "zero-pii",
                     "max_tasks": 4,
                     "allowed_models": ["gemini-4-hydrogen"],
                     "allowed_repos": ["org/allowed-repo"],
@@ -238,6 +252,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         res_bundle_no_origin = self._run_dispatch_cli(
             [
                 "--dry-run",
+                "--runtime",
+                "cloud-run",
                 "--source-bundle-gcs",
                 "--model",
                 "gemini-4-hydrogen",
@@ -271,6 +287,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         res_spoof = self._run_dispatch_cli(
             [
                 "--dry-run",
+                "--runtime",
+                "cloud-run",
                 "--source-bundle-gcs",
                 "--gcs-bucket",
                 "test-swarm-bkt",
@@ -296,6 +314,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         res_legit = self._run_dispatch_cli(
             [
                 "--dry-run",
+                "--runtime",
+                "cloud-run",
                 "--source-bundle-gcs",
                 "--gcs-bucket",
                 "test-swarm-bkt",
@@ -344,7 +364,7 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         self.assertIn("Ignoring invalid runtime config", res.stderr)
 
     def test_hard_task_cap_and_policy_ceiling(self):
-        self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": True}), encoding="utf-8")
+        self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": True, "privacy_tier": "zero-pii"}), encoding="utf-8")
 
         # Default cap 16 rejects 17 tasks
         res_17 = cloud_dispatch.validate_cloud_admission(
@@ -403,6 +423,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         )
         res_49_cli = self._run_dispatch_cli(
             [
+                "--runtime",
+                "cloud-run",
                 "--manifest",
                 str(big_manifest),
                 "--repo",
@@ -440,7 +462,7 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         self.assertNotIn("ghp_", joined)
 
         # 3. Live dispatch without Secret Manager GH_TOKEN or --source-bundle-gcs fails even if VM GH_TOKEN is set
-        self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": True}), encoding="utf-8")
+        self.policy_file.write_text(json.dumps({"cloud_swarm_allowed": True, "privacy_tier": "zero-pii"}), encoding="utf-8")
         (self.tmp / "agystack-runtime.json").write_text(
             json.dumps(
                 {
@@ -454,6 +476,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         )
         res_vm_tok = self._run_dispatch_cli(
             [
+                "--runtime",
+                "cloud-run",
                 "--manifest",
                 str(self.manifest_file),
                 "--repo",
@@ -469,6 +493,8 @@ class TestWave3CloudAdmissionAndSecurity(unittest.TestCase):
         res_dry = self._run_dispatch_cli(
             [
                 "--dry-run",
+                "--runtime",
+                "cloud-run",
                 "--manifest",
                 str(self.manifest_file),
                 "--repo",
@@ -965,7 +991,7 @@ class TestWave3ModelPolicyAndSetupRuntime(unittest.TestCase):
         subprocess.run(["git", "add", "mod.py"], cwd=repo_dir, check=True)
         subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
         (repo_dir / ".agystack-cloud-policy.json").write_text(
-            json.dumps({"cloud_swarm_allowed": True}),
+            json.dumps({"cloud_swarm_allowed": True, "privacy_tier": "zero-pii"}),
             encoding="utf-8",
         )
         manifest_path = repo_dir / "manifest.json"
@@ -1021,6 +1047,8 @@ class TestWave3ModelPolicyAndSetupRuntime(unittest.TestCase):
                 "argv",
                 [
                     "cloud_dispatch.py",
+                    "--runtime",
+                    "cloud-run",
                     "--manifest",
                     str(manifest_path),
                     "--gcs-bucket",
@@ -1440,6 +1468,8 @@ class TestWave3ExecutionRedactionAndDockerfile(unittest.TestCase):
                     sys.executable,
                     str(CLOUD_SCRIPTS / "cloud_dispatch.py"),
                     "--dry-run",
+                    "--runtime",
+                    "cloud-run",
                     "--model",
                     "hydrogen",
                     "--repo",

@@ -350,6 +350,7 @@ def test_dispatch_env_forwarding(tmp_path):
             sys.executable,
             str(SCRIPTS / "cloud_dispatch.py"),
             "--dry-run",
+            "--runtime", "cloud-run",
             "--repo",
             "https://example.com/repo",
             "--vertex",
