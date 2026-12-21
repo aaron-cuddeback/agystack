@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -541,3 +542,150 @@ def test_pro_audit_security_and_validation_regressions(tmp_path: Path) -> None:
         cache.delete("abc", environ={"CI": "true"})
 
 
+def test_spot_runner_metadata_from_file_avoids_comma_splitting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    temp_root = tmp_path / "spot-tmp"
+    temp_root.mkdir()
+    for env_var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(env_var, str(temp_root))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    cfg = spot_runner.SpotBootConfig(
+        project_id="test-proj",
+        instance_name="waveb-preview-vm",
+        image_name="agystack-spot-preview-1",
+        zones=("us-central1-a", "us-central1-b"),
+    )
+
+    observed_paths: list[Path] = []
+
+    def capture_success(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        assert not any(a == "--metadata" or a.startswith("--metadata=") for a in cmd)
+        meta_file_args = [a for a in cmd if a.startswith("--metadata-from-file=startup-script=")]
+        assert len(meta_file_args) == 1
+        script_path = Path(meta_file_args[0].removeprefix("--metadata-from-file=startup-script="))
+        assert script_path.is_file()
+        raw = script_path.read_bytes()
+        assert b"\r" not in raw
+        text = raw.decode("utf-8")
+        assert (
+            "lowerdir=${LOWER_DIR},upperdir=${TMPFS_ROOT}/upper,workdir=${TMPFS_ROOT}/work,volatile"
+            in text
+        )
+        assert "import json,sys" in text
+        observed_paths.append(script_path)
+        if "--zone=us-central1-a" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "ZONE_RESOURCE_POOL_EXHAUSTED")
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+    res = spot_runner.boot_spot_instance(cfg, run_cmd_fn=capture_success, gcloud_bin="gcloud")
+    assert res.ok is True
+    assert len(observed_paths) == 2
+    assert all(not p.exists() for p in observed_paths)
+    assert list(temp_root.iterdir()) == []
+
+    exhausted_paths: list[Path] = []
+
+    def capture_exhausted(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        meta_file_args = [a for a in cmd if a.startswith("--metadata-from-file=startup-script=")]
+        assert len(meta_file_args) == 1
+        script_path = Path(meta_file_args[0].removeprefix("--metadata-from-file=startup-script="))
+        assert script_path.is_file()
+        exhausted_paths.append(script_path)
+        return subprocess.CompletedProcess(cmd, 1, "", "ZONE_RESOURCE_POOL_EXHAUSTED")
+
+    res_exhausted = spot_runner.boot_spot_instance(cfg, run_cmd_fn=capture_exhausted, gcloud_bin="gcloud")
+    assert res_exhausted.ok is False
+    assert len(exhausted_paths) == 2
+    assert all(not p.exists() for p in exhausted_paths)
+    assert list(temp_root.iterdir()) == []
+
+    def fail_if_called(_cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("runner must not execute during dry_run")
+
+    res_dry = spot_runner.boot_spot_instance(cfg, run_cmd_fn=fail_if_called, dry_run=True, gcloud_bin="gcloud")
+    assert res_dry.ok is True
+    assert list(temp_root.iterdir()) == []
+
+    def capture_crash(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        meta_file_args = [a for a in cmd if a.startswith("--metadata-from-file=startup-script=")]
+        assert len(meta_file_args) == 1
+        assert Path(meta_file_args[0].removeprefix("--metadata-from-file=startup-script=")).is_file()
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        spot_runner.boot_spot_instance(cfg, run_cmd_fn=capture_crash, gcloud_bin="gcloud")
+    assert list(temp_root.iterdir()) == []
+
+    custom_raw: list[bytes] = []
+    custom_paths: list[Path] = []
+
+    def capture_custom(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        assert not any(a == "--metadata" or a.startswith("--metadata=") for a in cmd)
+        meta_file_args = [a for a in cmd if a.startswith("--metadata-from-file=startup-script=")]
+        assert len(meta_file_args) == 1
+        script_path = Path(meta_file_args[0].removeprefix("--metadata-from-file=startup-script="))
+        assert script_path.is_file()
+        custom_paths.append(script_path)
+        custom_raw.append(script_path.read_bytes())
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+    res_custom = spot_runner.boot_spot_instance(
+        cfg,
+        run_cmd_fn=capture_custom,
+        startup_script="#!/usr/bin/env bash\r\necho a,b,c\r\n",
+        gcloud_bin="gcloud",
+    )
+    assert res_custom.ok is True
+    assert custom_raw == [b"#!/usr/bin/env bash\necho a,b,c\n"]
+    assert all(not p.exists() for p in custom_paths)
+    assert list(temp_root.iterdir()) == []
+
+    valid_script = tmp_path / "startup.sh"
+    valid_script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+    for script_arg in (valid_script, str(valid_script)):
+        cmd = spot_runner.build_spot_create_command(
+            cfg,
+            zone="us-central1-a",
+            startup_script_file=script_arg,
+            gcloud_bin="gcloud",
+        )
+        assert f"--metadata-from-file=startup-script={valid_script}" in cmd
+        assert not any(a == "--metadata" or a.startswith("--metadata=") for a in cmd)
+
+    with pytest.raises(TypeError):
+        spot_runner.build_spot_create_command(cfg, zone="us-central1-a", gcloud_bin="gcloud")  # type: ignore[call-arg]
+
+    with pytest.raises(TypeError):
+        spot_runner.build_spot_create_command(
+            cfg,
+            zone="us-central1-a",
+            startup_script="echo inline",  # type: ignore[call-arg]
+            gcloud_bin="gcloud",
+        )
+
+    for bad_path in ("", "   ", "/tmp/a,b.sh", "/tmp/a\nb.sh", "/tmp/a\rb.sh"):
+        with pytest.raises(ValueError):
+            spot_runner.build_spot_create_command(
+                cfg,
+                zone="us-central1-a",
+                startup_script_file=bad_path,
+                gcloud_bin="gcloud",
+            )
+
+    link_path = tmp_path / "startup-link.sh"
+    try:
+        link_path.symlink_to(valid_script)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(ValueError):
+            spot_runner.build_spot_create_command(
+                cfg,
+                zone="us-central1-a",
+                startup_script_file=link_path,
+                gcloud_bin="gcloud",
+            )

@@ -123,7 +123,7 @@
       "formal_models": []
     },
     "skills/cloud-swarm/scripts/spot_runner.py": {
-      "sha256": "cbca669e00eed647c036b1bbd47800d27fb3b8f0ae981647d2f0d065b055e4a3",
+      "sha256": "f80db98654745cfbe8707246d05e036ae57e39507ca0b75b62f9e0ca4c5d9ed3",
       "features": [
         "cloud-swarm-simulation"
       ],
