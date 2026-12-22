@@ -33,7 +33,7 @@ Enforce strict separation between coordination and code execution:
 
 ## Surface Precedence Hierarchy
 
-1. **Filesystem Tools (`view_file`, `grep_search`, `find_by_name`):** Read code, configs, ASTs, tests, and docs directly.
+1. **Filesystem Tools (`view_file`, `grep_search`, `find_by_name`):** Authoritative ground truth for local code, configs, ASTs, tests, docs, uncommitted edits, and worktrees. When an optional read-only code-intelligence MCP is connected and the question targets pushed default-branch code, query it first for orientation, callers, history, or risk, then verify cited lines with Filesystem Tools before editing or asserting behavior. Degrade silently when absent or unindexed.
 2. **CLI / Runtime Tools (`run_command`):** Run tests, builds, endpoints, and process checks.
 3. **Browser Tools (`browser_subagent`):** Use strictly for live UI interaction, DOM layout, CSS, and visual screenshots.
 
