@@ -49,12 +49,42 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$OUT_DIR"
-          .venv/bin/python -s -m cProfile \
-            -o "${OUT_DIR}/check-upstream-purity.prof" \
-            scripts/check_upstream_purity.py --fail-on-skip
-          .venv/bin/python -s -m cProfile \
-            -o "${OUT_DIR}/verification-manifest.prof" \
-            scripts/verification_manifest.py --check
+          profile_script() {
+            local out_prof="$1"
+            shift
+            .venv/bin/python -s - "$out_prof" "$@" <<'PY'
+          import cProfile
+          import runpy
+          import sys
+          from pathlib import Path
+
+          out_prof, script, *args = sys.argv[1:]
+          sys.argv = [script, *args]
+          sys.path.insert(0, str(Path(script).resolve().parent))
+          prof = cProfile.Profile()
+          exit_code = 0
+          try:
+              prof.enable()
+              try:
+                  runpy.run_path(script, run_name="__main__")
+              except SystemExit as exc:
+                  code = exc.code
+                  if code is None:
+                      exit_code = 0
+                  elif isinstance(code, int):
+                      exit_code = code
+                  else:
+                      sys.stderr.write(f"{code}\n")
+                      exit_code = 1
+          finally:
+              prof.disable()
+          if exit_code != 0:
+              raise SystemExit(exit_code)
+          prof.dump_stats(out_prof)
+          PY
+          }
+          profile_script "${OUT_DIR}/check-upstream-purity.prof" scripts/check_upstream_purity.py --fail-on-skip
+          profile_script "${OUT_DIR}/verification-manifest.prof" scripts/verification_manifest.py --check
           printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
 
       - name: Upload evidence artifact
