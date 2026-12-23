@@ -51,8 +51,27 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --python 3.12 --frozen --extra test
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends hyperfine
+          mkdir -p "${RUNNER_TEMP}/hyperfine-bin"
+          case "$(uname -m)" in
+            x86_64)
+              hf_arch="x86_64-unknown-linux-musl"
+              hf_sha="825287143f397774093539ca2458854ab3735c0e8a1aaf075c22edce7d261556"
+              ;;
+            aarch64|arm64)
+              hf_arch="aarch64-unknown-linux-gnu"
+              hf_sha="7f9c0522e1acf869e0558e085c43f2cea3e30e4f7a4b7bc3d5540cbdee7b4273"
+              ;;
+            *)
+              echo "unsupported architecture for hyperfine: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          curl -fsSL --retry 3 --retry-delay 2 \
+            "https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine-v1.19.0-${hf_arch}.tar.gz" \
+            -o "${RUNNER_TEMP}/hyperfine.tar.gz"
+          printf '%s  %s\n' "$hf_sha" "${RUNNER_TEMP}/hyperfine.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/hyperfine.tar.gz" -C "${RUNNER_TEMP}/hyperfine-bin" --strip-components=1
+          rm -f "${RUNNER_TEMP}/hyperfine.tar.gz"
           cat > "${RUNNER_TEMP}/pyspy-req.txt" <<'REQ'
           py-spy==0.4.1 \
             --hash=sha256:6a80ec05eb8a6883863a367c6a4d4f2d57de68466f7956b6367d4edd5c61bb29 \
@@ -157,7 +176,7 @@ jobs:
           print(f"copied {len(selected)} V8 cpuprofile file(s)")
           PY
 
-          hyperfine --warmup 1 --runs 7 --command-name check-upstream-purity \
+          "${RUNNER_TEMP}/hyperfine-bin/hyperfine" --warmup 1 --runs 7 --command-name check-upstream-purity \
             --export-json "${OUT_DIR}/purity-hyperfine.json" \
             ".venv/bin/python -s scripts/check_upstream_purity.py --fail-on-skip"
 
@@ -282,6 +301,7 @@ jobs:
             local ev_class="$2"
             local input_format="$3"
             shift 3
+            mint_oidc_header
             local http_code
             http_code="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
               -o "$RESP_FILE" -w '%{http_code}' \
@@ -328,7 +348,6 @@ jobs:
 
           MAX_RETRIES=5
           for attempt in $(seq 0 "$MAX_RETRIES"); do
-            mint_oidc_header
             ANY_STALE="false"
             upload_one "agystack-guards" "entry_point" "speedscope" \
               -F "value_kind=cpu" \

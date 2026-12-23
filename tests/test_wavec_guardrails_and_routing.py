@@ -153,10 +153,14 @@ def test_spot_runner_labels_residue_filter_and_job_startup_script(tmp_path: Path
     )
     script_file = tmp_path / "startup.sh"
     script_file.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    cmd = spot_runner.build_spot_create_command(cfg, zone="us-central1-a", startup_script_file=script_file, gcloud_bin="gcloud")
+    cmd = spot_runner.build_spot_create_command(
+        cfg, zone="us-central1-a", startup_script_file=script_file, gcloud_bin="gcloud"
+    )
     assert "--labels=managed-by=agystack-spot-runner,spot-only=true,lifecycle=ephemeral" in cmd
 
-    preview_img_cmd = spot_runner.build_image_create_command("test-proj", "wavec-preview-img", "src", "us-central1-a", gcloud_bin="gcloud")
+    preview_img_cmd = spot_runner.build_image_create_command(
+        "test-proj", "wavec-preview-img", "src", "us-central1-a", gcloud_bin="gcloud"
+    )
     assert "--labels=managed-by=agystack-spot-runner,lifecycle=ephemeral" in preview_img_cmd
 
     prod_img_cmd = spot_runner.build_image_create_command(
@@ -185,7 +189,9 @@ def test_spot_runner_labels_residue_filter_and_job_startup_script(tmp_path: Path
     assert res_default["clean"] is True and res_default["images"] == []
     assert any("NOT labels.lifecycle=persistent" in f for f in seen_filters)
 
-    res_all = spot_runner.audit_spot_residue("test-proj", include_persistent=True, run_cmd_fn=fake_audit, gcloud_bin="gcloud")
+    res_all = spot_runner.audit_spot_residue(
+        "test-proj", include_persistent=True, run_cmd_fn=fake_audit, gcloud_bin="gcloud"
+    )
     assert res_all["clean"] is False and res_all["images"] == ["agystack-spot-c2d16-prod"]
 
     tricky_cmd = "echo hello\nJOBENTRY\npytest -q"
@@ -202,7 +208,9 @@ def test_spot_runner_labels_residue_filter_and_job_startup_script(tmp_path: Path
     assert "KillMode=process" in job_script
     assert "trap flush_boot_logs ERR" in job_script
     assert "tee -a" not in job_script
-    entry_part = job_script.split("cat >/usr/local/bin/agystack-spot-job-entry.sh <<'JOBENTRY'\n", 1)[1].split("\nJOBENTRY\n", 1)[0]
+    entry_part = job_script.split("cat >/usr/local/bin/agystack-spot-job-entry.sh <<'JOBENTRY'\n", 1)[1].split(
+        "\nJOBENTRY\n", 1
+    )[0]
     assert "JOBENTRY" not in entry_part
     assert "base64 -d" in entry_part
     assert "trap flush_spot_logs EXIT\n" in entry_part
@@ -245,13 +253,11 @@ def test_spot_runner_labels_residue_filter_and_job_startup_script(tmp_path: Path
                 gcs_log_uri=f"gs://my-bkt/spot/{label}/job.log",
                 mount_dir=str(work_dir),
             )
-            extracted = raw_script.split(
-                "cat >/usr/local/bin/agystack-spot-job-entry.sh <<'JOBENTRY'\n", 1
-            )[1].split("\nJOBENTRY\n", 1)[0]
-            sandbox_script = (
-                extracted.replace("/var/log/agystack-spot-job.log", str(log_file)).replace(
-                    "/run/agystack-last-activity", str(act_file)
-                )
+            extracted = raw_script.split("cat >/usr/local/bin/agystack-spot-job-entry.sh <<'JOBENTRY'\n", 1)[1].split(
+                "\nJOBENTRY\n", 1
+            )[0]
+            sandbox_script = extracted.replace("/var/log/agystack-spot-job.log", str(log_file)).replace(
+                "/run/agystack-last-activity", str(act_file)
             )
             sp = tmp_path / f"entry-{label}.sh"
             sp.write_text(sandbox_script + "\n", encoding="utf-8")
@@ -272,7 +278,9 @@ def test_skills_parity_and_session_drift_detection(tmp_path: Path) -> None:
     skill_dst.mkdir(parents=True)
 
     # Empty file_names: dropped by cloud save_skill must still pass parity.
-    (skill_src / "SKILL.md").write_text("---\nname: aaron-mode\nfile_names:\ndescription: test\n---\n\nBody.\n", encoding="utf-8")
+    (skill_src / "SKILL.md").write_text(
+        "---\nname: aaron-mode\nfile_names:\ndescription: test\n---\n\nBody.\n", encoding="utf-8"
+    )
     (skill_dst / "SKILL.md").write_text("---\nname: aaron-mode\ndescription: test\n---\n\nBody.\n", encoding="utf-8")
 
     ok_res = setup_runtime.check_installed_skills_parity(
@@ -298,9 +306,7 @@ def test_skills_parity_and_session_drift_detection(tmp_path: Path) -> None:
     )
     assert drift_res["ok"] is False and "aaron-mode:SKILL.md" in drift_res["drifted"]
 
-    eval_out = session_start_drift_check.evaluate_session_drift(
-        skills_dir=dst_root, skill_source_roots=[src_root]
-    )
+    eval_out = session_start_drift_check.evaluate_session_drift(skills_dir=dst_root, skill_source_roots=[src_root])
     msg = eval_out["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "installed skills parity drift" in msg
 
@@ -321,12 +327,21 @@ def test_cloud_dispatch_auto_routing_and_privacy_gates(tmp_path: Path, monkeypat
 
     # 1. Default --runtime auto routes 1-task <= 120s to local without invoking gcloud.
     out_local = io.StringIO()
-    with patch.object(
-        sys,
-        "argv",
-        ["cloud_dispatch.py", "--dry-run", "--manifest", str(one_task), "--repo", "https://github.com/org/repo.git"],
-    ), patch("sys.stdout", out_local), patch(
-        "cloud_dispatch.subprocess.run", side_effect=AssertionError("gcloud must not run for local route")
+    with (
+        patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--manifest",
+                str(one_task),
+                "--repo",
+                "https://github.com/org/repo.git",
+            ],
+        ),
+        patch("sys.stdout", out_local),
+        patch("cloud_dispatch.subprocess.run", side_effect=AssertionError("gcloud must not run for local route")),
     ):
         cloud_dispatch.main()
     p_local = json.loads(out_local.getvalue())
@@ -334,23 +349,25 @@ def test_cloud_dispatch_auto_routing_and_privacy_gates(tmp_path: Path, monkeypat
 
     # 2. Default --runtime auto routes >= 4 tasks on zero-pii repo to cloud-run.
     out_cr = io.StringIO()
-    with patch.object(
-        sys,
-        "argv",
-        [
-            "cloud_dispatch.py",
-            "--dry-run",
-            "--manifest",
-            str(four_tasks),
-            "--repo",
-            "https://github.com/org/repo.git",
-            "--project",
-            "proj-1",
-            "--action-cache-bucket",
-            "cache-bkt",
-        ],
-    ), patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "AGYSTACK_STRICT_UNCACHED": ""}, clear=False), patch(
-        "sys.stdout", out_cr
+    with (
+        patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--manifest",
+                str(four_tasks),
+                "--repo",
+                "https://github.com/org/repo.git",
+                "--project",
+                "proj-1",
+                "--action-cache-bucket",
+                "cache-bkt",
+            ],
+        ),
+        patch.dict(os.environ, {"CI": "", "GITHUB_ACTIONS": "", "AGYSTACK_STRICT_UNCACHED": ""}, clear=False),
+        patch("sys.stdout", out_cr),
     ):
         cloud_dispatch.main()
     p_cr = json.loads(out_cr.getvalue())
@@ -359,22 +376,26 @@ def test_cloud_dispatch_auto_routing_and_privacy_gates(tmp_path: Path, monkeypat
 
     # Under CI=true, AGYSTACK_ACTION_CACHE_BUCKET is NOT forwarded.
     out_ci = io.StringIO()
-    with patch.object(
-        sys,
-        "argv",
-        [
-            "cloud_dispatch.py",
-            "--dry-run",
-            "--manifest",
-            str(four_tasks),
-            "--repo",
-            "https://github.com/org/repo.git",
-            "--project",
-            "proj-1",
-            "--action-cache-bucket",
-            "cache-bkt",
-        ],
-    ), patch.dict(os.environ, {"CI": "true"}, clear=False), patch("sys.stdout", out_ci):
+    with (
+        patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--manifest",
+                str(four_tasks),
+                "--repo",
+                "https://github.com/org/repo.git",
+                "--project",
+                "proj-1",
+                "--action-cache-bucket",
+                "cache-bkt",
+            ],
+        ),
+        patch.dict(os.environ, {"CI": "true"}, clear=False),
+        patch("sys.stdout", out_ci),
+    ):
         cloud_dispatch.main()
     p_ci = json.loads(out_ci.getvalue())
     assert "AGYSTACK_ACTION_CACHE_BUCKET" not in p_ci["env_vars"]
@@ -382,26 +403,34 @@ def test_cloud_dispatch_auto_routing_and_privacy_gates(tmp_path: Path, monkeypat
     # 3. Default --runtime auto routes monolithic > 120s on zero-pii to spot calling spot_runner.boot_spot_instance.
     out_spot = io.StringIO()
     fake_boot = spot_runner.SpotBootResult(
-        ok=True, instance_name="agystack-spot-1", zone="us-central1-a", attempted_zones=("us-central1-a",), on_demand_fallback_attempted=False
+        ok=True,
+        instance_name="agystack-spot-1",
+        zone="us-central1-a",
+        attempted_zones=("us-central1-a",),
+        on_demand_fallback_attempted=False,
     )
-    with patch.object(
-        sys,
-        "argv",
-        [
-            "cloud_dispatch.py",
-            "--dry-run",
-            "--workload-kind",
-            "monolithic",
-            "--estimated-local-s",
-            "300",
-            "--manifest",
-            str(one_task),
-            "--repo",
-            "https://github.com/org/repo.git",
-            "--project",
-            "proj-1",
-        ],
-    ), patch("spot_runner.boot_spot_instance", return_value=fake_boot) as m_boot, patch("sys.stdout", out_spot):
+    with (
+        patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--workload-kind",
+                "monolithic",
+                "--estimated-local-s",
+                "300",
+                "--manifest",
+                str(one_task),
+                "--repo",
+                "https://github.com/org/repo.git",
+                "--project",
+                "proj-1",
+            ],
+        ),
+        patch("spot_runner.boot_spot_instance", return_value=fake_boot) as m_boot,
+        patch("sys.stdout", out_spot),
+    ):
         cloud_dispatch.main()
     assert m_boot.call_count == 1
     assert json.loads(out_spot.getvalue())["runtime"] == "spot"
@@ -409,11 +438,21 @@ def test_cloud_dispatch_auto_routing_and_privacy_gates(tmp_path: Path, monkeypat
     # 4. Missing privacy_tier: auto falls back to local; explicit cloud-run fails closed.
     policy_path.write_text(json.dumps({"cloud_swarm_allowed": True}), encoding="utf-8")
     out_fb = io.StringIO()
-    with patch.object(
-        sys,
-        "argv",
-        ["cloud_dispatch.py", "--dry-run", "--manifest", str(four_tasks), "--repo", "https://github.com/org/repo.git"],
-    ), patch("sys.stdout", out_fb):
+    with (
+        patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--manifest",
+                str(four_tasks),
+                "--repo",
+                "https://github.com/org/repo.git",
+            ],
+        ),
+        patch("sys.stdout", out_fb),
+    ):
         cloud_dispatch.main()
     assert json.loads(out_fb.getvalue())["runtime"] == "local"
 
@@ -441,11 +480,21 @@ def test_cloud_dispatch_auto_routing_and_privacy_gates(tmp_path: Path, monkeypat
         encoding="utf-8",
     )
     out_restr = io.StringIO()
-    with patch.object(
-        sys,
-        "argv",
-        ["cloud_dispatch.py", "--dry-run", "--manifest", str(four_tasks), "--repo", "https://github.com/org/repo.git"],
-    ), patch("sys.stdout", out_restr):
+    with (
+        patch.object(
+            sys,
+            "argv",
+            [
+                "cloud_dispatch.py",
+                "--dry-run",
+                "--manifest",
+                str(four_tasks),
+                "--repo",
+                "https://github.com/org/repo.git",
+            ],
+        ),
+        patch("sys.stdout", out_restr),
+    ):
         cloud_dispatch.main()
     p_restr = json.loads(out_restr.getvalue())
     assert p_restr["runtime"] == "local" and p_restr["route_decision"]["admitted"] is True
@@ -470,7 +519,9 @@ def test_cloud_dispatch_auto_routing_and_privacy_gates(tmp_path: Path, monkeypat
             assert exc_r.value.code == 1
 
 
-def test_cloud_worker_command_action_cache_hit_miss_ci_and_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cloud_worker_command_action_cache_hit_miss_ci_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
     monkeypatch.setenv("CI", "")
     monkeypatch.setenv("GITHUB_ACTIONS", "")
@@ -482,9 +533,10 @@ def test_cloud_worker_command_action_cache_hit_miss_ci_and_fallback(tmp_path: Pa
     fake_cache.put.return_value = "created"
 
     # Miss -> runs shell -> puts into cache.
-    with patch.object(action_cache, "GCSActionCache", return_value=fake_cache), patch.object(
-        cloud_worker, "run_bounded_shell", return_value=(MagicMock(returncode=0), "ok-out\n")
-    ) as m_shell:
+    with (
+        patch.object(action_cache, "GCSActionCache", return_value=fake_cache),
+        patch.object(cloud_worker, "run_bounded_shell", return_value=(MagicMock(returncode=0), "ok-out\n")) as m_shell,
+    ):
         st, out = cloud_worker.execute_task({"type": "command", "command": "echo hi"}, "echo hi", tmp_path, "", "")
     assert st == "PASS" and out == "ok-out\n"
     assert m_shell.call_count == 1
@@ -493,28 +545,37 @@ def test_cloud_worker_command_action_cache_hit_miss_ci_and_fallback(tmp_path: Pa
     # Hit -> skips shell completely.
     cached_obj = action_cache.make_result("k", 0, "from-cache\n", "", 0.2)
     fake_cache.get.return_value = cached_obj
-    with patch.object(action_cache, "GCSActionCache", return_value=fake_cache), patch.object(
-        cloud_worker, "run_bounded_shell", side_effect=AssertionError("should hit cache")
+    with (
+        patch.object(action_cache, "GCSActionCache", return_value=fake_cache),
+        patch.object(cloud_worker, "run_bounded_shell", side_effect=AssertionError("should hit cache")),
     ):
-        st_hit, out_hit = cloud_worker.execute_task({"type": "command", "command": "echo hi"}, "echo hi", tmp_path, "", "")
+        st_hit, out_hit = cloud_worker.execute_task(
+            {"type": "command", "command": "echo hi"}, "echo hi", tmp_path, "", ""
+        )
     assert st_hit == "PASS" and out_hit == "from-cache\n"
 
     # Under CI=true -> bypasses cache and runs shell directly.
     monkeypatch.setenv("CI", "true")
-    with patch.object(action_cache, "GCSActionCache", side_effect=AssertionError("must bypass cache under CI")), patch.object(
-        cloud_worker, "run_bounded_shell", return_value=(MagicMock(returncode=0), "uncached-ci\n")
+    with (
+        patch.object(action_cache, "GCSActionCache", side_effect=AssertionError("must bypass cache under CI")),
+        patch.object(cloud_worker, "run_bounded_shell", return_value=(MagicMock(returncode=0), "uncached-ci\n")),
     ):
-        st_ci, out_ci = cloud_worker.execute_task({"type": "command", "command": "echo hi"}, "echo hi", tmp_path, "", "")
+        st_ci, out_ci = cloud_worker.execute_task(
+            {"type": "command", "command": "echo hi"}, "echo hi", tmp_path, "", ""
+        )
     assert st_ci == "PASS" and out_ci == "uncached-ci\n"
 
     # Cache network error -> falls back gracefully to uncached execution.
     monkeypatch.setenv("CI", "")
     broken_cache = MagicMock()
     broken_cache.get.side_effect = urllib.error.URLError("down")
-    with patch.object(action_cache, "GCSActionCache", return_value=broken_cache), patch.object(
-        cloud_worker, "run_bounded_shell", return_value=(MagicMock(returncode=0), "fallback-ok\n")
+    with (
+        patch.object(action_cache, "GCSActionCache", return_value=broken_cache),
+        patch.object(cloud_worker, "run_bounded_shell", return_value=(MagicMock(returncode=0), "fallback-ok\n")),
     ):
-        st_fb, out_fb = cloud_worker.execute_task({"type": "command", "command": "echo hi"}, "echo hi", tmp_path, "", "")
+        st_fb, out_fb = cloud_worker.execute_task(
+            {"type": "command", "command": "echo hi"}, "echo hi", tmp_path, "", ""
+        )
     assert st_fb == "PASS" and out_fb == "fallback-ok\n"
 
 
@@ -799,9 +860,7 @@ def test_inner_loop_rts_coverage_sqlite_corrupt_and_valid_selection(tmp_path: Pa
         conn2.commit()
     finally:
         conn2.close()
-    cov_map_empty, force_strict_empty, reason_empty = inner_loop_rts.load_coverage_sqlite_safe(
-        empty_ctx_db, tmp_path
-    )
+    cov_map_empty, force_strict_empty, reason_empty = inner_loop_rts.load_coverage_sqlite_safe(empty_ctx_db, tmp_path)
     assert cov_map_empty == {}
     assert force_strict_empty is False
     assert reason_empty is None
@@ -813,17 +872,80 @@ def test_inner_loop_rts_coverage_sqlite_corrupt_and_valid_selection(tmp_path: Pa
         "test_foo": "tests/sub/test_foo.py",
     }
     assert (
-        inner_loop_rts._extract_test_rel_from_context(
-            "backend/tests/test_foo.py::test_bar|run", test_by_module
-        )
+        inner_loop_rts._extract_test_rel_from_context("backend/tests/test_foo.py::test_bar|run", test_by_module)
         == "backend/tests/test_foo.py"
     )
     assert (
-        inner_loop_rts._extract_test_rel_from_context(
-            "tests/sub/test_foo.py::test_bar|run", test_by_module
-        )
+        inner_loop_rts._extract_test_rel_from_context("tests/sub/test_foo.py::test_bar|run", test_by_module)
         == "tests/sub/test_foo.py"
     )
+
+    # Branch-enabled (.coverage arc table without line_bits) maps dynamic contexts cleanly.
+    branch_db = tmp_path / "branch.coverage"
+    conn_arc = sqlite3.connect(str(branch_db))
+    try:
+        conn_arc.executescript(
+            """
+            CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE context (id INTEGER PRIMARY KEY, context TEXT);
+            CREATE TABLE arc (file_id INTEGER, context_id INTEGER, fromno INTEGER, tono INTEGER);
+            INSERT INTO file (id, path) VALUES (1, 'pkg/mod.py');
+            INSERT INTO context (id, context) VALUES (1, 'tests/test_a.py::test_fn|run');
+            INSERT INTO arc (file_id, context_id, fromno, tono) VALUES (1, 1, -1, 1);
+            """
+        )
+        conn_arc.commit()
+    finally:
+        conn_arc.close()
+    proc_arc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "inner_loop_rts.py"),
+            "--root",
+            str(tmp_path),
+            "--coverage-sqlite",
+            str(branch_db),
+            "select",
+            "--changed",
+            "pkg/mod.py",
+            "--json",
+        ],
+        env=_clean_rts_cli_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_arc.returncode == 0, proc_arc.stdout + proc_arc.stderr
+    arc_payload = json.loads(proc_arc.stdout)
+    assert arc_payload["fallback_full_suite"] is False
+    assert arc_payload["selected_tests"] == ["tests/test_a.py"]
+
+    # Present but malformed coverage_map in .rts-coverage-index.json fails closed to full suite.
+    malformed_idx = tmp_path / ".rts-coverage-index.json"
+    malformed_idx.write_text(
+        json.dumps({"coverage_map": {"pkg/mod.py": "not-a-list"}}),
+        encoding="utf-8",
+    )
+    proc_mal = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "inner_loop_rts.py"),
+            "--root",
+            str(tmp_path),
+            "select",
+            "--changed",
+            "pkg/mod.py",
+            "--json",
+        ],
+        env=_clean_rts_cli_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mal.returncode == 0, proc_mal.stdout + proc_mal.stderr
+    mal_payload = json.loads(proc_mal.stdout)
+    assert mal_payload["fallback_full_suite"] is True
+    assert "malformed coverage_map" in mal_payload["reason"]
 
 
 def test_layer1_and_layer2_vendor_neutrality_and_planted_mutation() -> None:
@@ -854,8 +976,7 @@ def test_layer1_and_layer2_vendor_neutrality_and_planted_mutation() -> None:
                     targets.append(fp)
 
     live_items = [
-        (fp.relative_to(REPO_ROOT).as_posix(), fp.read_text(encoding="utf-8", errors="ignore"))
-        for fp in targets
+        (fp.relative_to(REPO_ROOT).as_posix(), fp.read_text(encoding="utf-8", errors="ignore")) for fp in targets
     ]
     assert len(live_items) >= 26
     assert scan_texts(live_items) == []
@@ -864,4 +985,3 @@ def test_layer1_and_layer2_vendor_neutrality_and_planted_mutation() -> None:
     mutated_items = list(live_items)
     mutated_items[0] = (mutated_items[0][0], mutated_items[0][1] + "\n# Repowise leaked\n")
     assert scan_texts(mutated_items) == [mutated_items[0][0]]
-

@@ -294,12 +294,26 @@ def parse_coverage_sqlite(
     reverse_map: dict[str, set[str]] = {}
     conn = sqlite3.connect(str(db_path))
     try:
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        if "file" not in tables or "context" not in tables or not (tables & {"line_bits", "arc"}):
+            raise sqlite3.DatabaseError(
+                "missing required coverage tables (file, context, line_bits/arc)"
+            )
+        subqueries: list[str] = []
+        if "line_bits" in tables:
+            subqueries.append("SELECT file_id, context_id FROM line_bits")
+        if "arc" in tables:
+            subqueries.append("SELECT file_id, context_id FROM arc")
+        union_sql = " UNION ".join(subqueries)
         rows = conn.execute(
-            """
+            f"""
             SELECT DISTINCT f.path, c.context
-            FROM line_bits lb
-            JOIN file f ON f.id = lb.file_id
-            JOIN context c ON c.id = lb.context_id
+            FROM ({union_sql}) cov
+            JOIN file f ON f.id = cov.file_id
+            JOIN context c ON c.id = cov.context_id
             WHERE c.context != ''
             """
         ).fetchall()
@@ -323,6 +337,17 @@ def parse_coverage_sqlite(
     return {src: sorted(mapped) for src, mapped in sorted(reverse_map.items()) if mapped}
 
 
+def _is_valid_str_list_map(raw: object) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, list):
+            return False
+        if not all(isinstance(item, str) for item in v):
+            return False
+    return True
+
+
 def load_rts_index_file(
     index_path: Path,
 ) -> tuple[dict[str, object] | None, bool, str | None]:
@@ -336,8 +361,15 @@ def load_rts_index_file(
         return (
             None,
             True,
-            f"Corrupt RTS index ({index_path}): root must be a JSON object",
+            f"Corrupt or unreadable RTS index ({index_path}): root must be a JSON object",
         )
+    for map_key in ("coverage_map", "static_map"):
+        if map_key in loaded and not _is_valid_str_list_map(loaded[map_key]):
+            return (
+                None,
+                True,
+                f"Corrupt or unreadable RTS index ({index_path}): malformed {map_key}",
+            )
     return loaded, False, None
 
 

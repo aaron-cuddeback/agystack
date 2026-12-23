@@ -146,16 +146,33 @@ jobs:
 
           src = Path(sys.argv[1])
           dst = Path(sys.argv[2])
-          prefix = "skills/poteto-mode/scripts/"
+          repo_root = Path.cwd().resolve()
+          scripts_root = (repo_root / "skills" / "poteto-mode" / "scripts").resolve()
           out_lines = []
+          block = []
+          keep_block = False
           for line in src.read_text(encoding="utf-8").splitlines():
               if line.startswith("SF:"):
-                  rel = line[3:]
-                  if not rel.startswith("/") and not rel.startswith(prefix):
-                      rel = prefix + rel
-                  out_lines.append("SF:" + rel)
+                  block = []
+                  raw_sf = line[3:]
+                  cand = Path(raw_sf) if Path(raw_sf).is_absolute() else (scripts_root / raw_sf)
+                  try:
+                      rel = cand.resolve().relative_to(repo_root).as_posix()
+                      keep_block = rel.startswith("skills/poteto-mode/scripts/")
+                  except ValueError:
+                      rel = ""
+                      keep_block = False
+                  if keep_block:
+                      block.append("SF:" + rel)
+              elif line == "end_of_record":
+                  if keep_block and block:
+                      block.append(line)
+                      out_lines.extend(block)
+                  block = []
+                  keep_block = False
               else:
-                  out_lines.append(line)
+                  if keep_block:
+                      block.append(line)
           dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
           PY
           unset TLA2TOOLS
