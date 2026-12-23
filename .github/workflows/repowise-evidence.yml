@@ -132,50 +132,6 @@ jobs:
           print(f"speedscope total_samples={total_samples}")
           PY
 
-          mkdir -p "${RUNNER_TEMP}/v8-prof"
-          unset TLA2TOOLS
-          node --cpu-prof --cpu-prof-dir="${RUNNER_TEMP}/v8-prof" --cpu-prof-interval=200 --test \
-            skills/statechart/scripts/test/pipeline.test.ts \
-            skills/statechart/scripts/test/messages.test.ts \
-            skills/statechart/scripts/test/chart.test.ts \
-            skills/statechart/scripts/test/cli.test.ts \
-            skills/statechart/scripts/test/corpus.test.ts \
-            skills/statechart/scripts/test/plain-tlc.test.ts \
-            skills/statechart/scripts/test/lean-deps.test.ts \
-            skills/statechart/scripts/test/lean-steps.test.ts \
-            skills/statechart/scripts/test/lean-view.test.ts \
-            skills/statechart/scripts/test/lean-cli.test.ts
-          python3 -s - "${RUNNER_TEMP}/v8-prof" "${OUT_DIR}" <<'PY'
-          import json
-          import shutil
-          import sys
-          from pathlib import Path
-
-          prof_dir = Path(sys.argv[1])
-          out_dir = Path(sys.argv[2])
-          candidates = []
-          for p in sorted(prof_dir.glob("*.cpuprofile")):
-              if p.is_symlink() or not p.is_file() or p.stat().st_size == 0:
-                  continue
-              try:
-                  data = json.loads(p.read_text(encoding="utf-8"))
-              except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                  continue
-              if not isinstance(data, dict):
-                  continue
-              nodes = data.get("nodes")
-              samples = data.get("samples")
-              if isinstance(nodes, list) and nodes and isinstance(samples, list) and samples:
-                  candidates.append((len(samples), p))
-          candidates.sort(key=lambda item: (-item[0], item[1].name))
-          selected = [p for _, p in candidates[:8]]
-          if not selected:
-              raise SystemExit("no non-empty V8 .cpuprofile files produced")
-          for idx, src in enumerate(selected, 1):
-              shutil.copy2(src, out_dir / f"statechart-v8-{idx}.cpuprofile")
-          print(f"copied {len(selected)} V8 cpuprofile file(s)")
-          PY
-
           "${RUNNER_TEMP}/hyperfine-bin/hyperfine" --warmup 1 --runs 7 --command-name check-upstream-purity \
             --export-json "${OUT_DIR}/purity-hyperfine.json" \
             ".venv/bin/python -s scripts/check_upstream_purity.py --fail-on-skip"
@@ -226,7 +182,6 @@ jobs:
           RESP_FILE="$(mktemp "${RUNNER_TEMP}/rw-resp.XXXXXX")"
           trap 'rm -f "$HDR_FILE" "$RESP_FILE"' EXIT
           python3 -s - "$OUT_DIR" "$WORKSPACE_DIR" <<'PY'
-          import re
           import sys
           from pathlib import Path
 
@@ -239,29 +194,22 @@ jobs:
               "purity-hyperfine.json",
               "junit-pytest.xml",
           }
-          cpuprof_re = re.compile(r"^statechart-v8-[1-9][0-9]*\.cpuprofile$")
           entries = sorted(out_dir.iterdir())
           seen_names = set()
-          cpuprof_count = 0
           total = 0
           for entry in entries:
               if entry.is_symlink() or not entry.is_file():
                   raise SystemExit(f"invalid evidence artifact entry: {entry}")
               name = entry.name
-              if name in required:
-                  seen_names.add(name)
-              elif cpuprof_re.fullmatch(name):
-                  cpuprof_count += 1
-              else:
+              if name not in required:
                   raise SystemExit(f"unexpected evidence artifact entry: {entry}")
+              seen_names.add(name)
               size = entry.stat().st_size
               if size <= 0 or size > 20 * 1024 * 1024:
                   raise SystemExit(f"invalid evidence file size: {name}={size}")
               total += size
           if seen_names != required:
               raise SystemExit(f"missing required evidence files: {sorted(required - seen_names)}")
-          if not (1 <= cpuprof_count <= 10):
-              raise SystemExit(f"expected 1..10 statechart-v8-*.cpuprofile files, got {cpuprof_count}")
           if total > 64 * 1024 * 1024:
               raise SystemExit(f"total evidence payload exceeds 64 MiB: {total}")
           PY
@@ -301,6 +249,7 @@ jobs:
             local ev_class="$2"
             local input_format="$3"
             shift 3
+            : > "$HDR_FILE"
             mint_oidc_header
             local http_code
             http_code="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
@@ -340,23 +289,12 @@ jobs:
             )"
           }
 
-          shopt -s nullglob
-          V8_ARGS=()
-          for v8_file in "${OUT_DIR}"/statechart-v8-*.cpuprofile; do
-            V8_ARGS+=(-F "evidence=@${v8_file}")
-          done
-
           MAX_RETRIES=5
           for attempt in $(seq 0 "$MAX_RETRIES"); do
             ANY_STALE="false"
             upload_one "agystack-guards" "entry_point" "speedscope" \
               -F "value_kind=cpu" \
               -F "evidence=@${OUT_DIR}/agystack-guards.speedscope.json"
-            if [[ "$LAST_STALE" == "true" ]]; then
-              ANY_STALE="true"
-            fi
-            upload_one "statechart-v8" "unit_test" "cpuprofile" \
-              "${V8_ARGS[@]}"
             if [[ "$LAST_STALE" == "true" ]]; then
               ANY_STALE="true"
             fi
