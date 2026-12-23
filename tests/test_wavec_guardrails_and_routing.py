@@ -697,7 +697,7 @@ def test_inner_loop_rts_corrupt_index_fails_closed_via_cli(tmp_path: Path) -> No
     assert proc.returncode == 0, proc.stdout + proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["fallback_full_suite"] is True
-    assert "Corrupt RTS index" in payload["reason"]
+    assert "Corrupt or unreadable RTS index" in payload["reason"]
     assert payload["selected_tests"] == ["tests/test_a.py"]
 
 
@@ -740,7 +740,7 @@ def test_inner_loop_rts_coverage_sqlite_corrupt_and_valid_selection(tmp_path: Pa
     assert proc_bad.returncode == 0, proc_bad.stdout + proc_bad.stderr
     bad_payload = json.loads(proc_bad.stdout)
     assert bad_payload["fallback_full_suite"] is True
-    assert "Corrupt coverage SQLite" in bad_payload["reason"]
+    assert "Corrupt or unreadable coverage SQLite" in bad_payload["reason"]
 
     valid_db = tmp_path / "valid.coverage"
     conn = sqlite3.connect(str(valid_db))
