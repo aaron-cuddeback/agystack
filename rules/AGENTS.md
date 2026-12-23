@@ -33,7 +33,7 @@ Enforce strict separation between coordination and code execution:
 
 ## Surface Precedence Hierarchy
 
-1. **Filesystem Tools (`view_file`, `grep_search`, `find_by_name`):** Authoritative ground truth for local code, configs, ASTs, tests, docs, uncommitted edits, unpushed commits, non-default branches, and worktrees. When an optional read-only code-intelligence MCP is connected, the checkout is clean on the default branch, and the index matches `HEAD`, you may query it first as an advisory hint for orientation, callers, history, or risk; verify cited lines and run complete local filesystem searches whenever exhaustive caller or impact coverage is required (never treat an index as proof of absence). Degrade silently when absent, stale, or unindexed.
+1. **Filesystem Tools (`view_file`, `grep_search`, `find_by_name`):** Authoritative ground truth for local code, configs, ASTs, tests, docs, uncommitted edits, unpushed commits, non-default branches, and worktrees. When an optional read-only remote code-intelligence MCP indexing pushed commits is connected, the checkout is clean on the default branch, and `HEAD` matches both the remote default branch and the indexed commit, you may query it first as an advisory hint for orientation, callers, history, or risk; always verify cited lines with Filesystem Tools before editing or asserting behavior, and run complete local filesystem searches whenever exhaustive caller or impact coverage is required (never treat an index as proof of absence). Degrade silently when absent, stale, or unindexed.
 2. **CLI / Runtime Tools (`run_command`):** Run tests, builds, endpoints, and process checks.
 3. **Browser Tools (`browser_subagent`):** Use strictly for live UI interaction, DOM layout, CSS, and visual screenshots.
 
