@@ -1,0 +1,198 @@
+name: repowise-evidence
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: repowise-evidence-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  collect-evidence:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      workspace: ${{ steps.collect.outputs.workspace }}
+    steps:
+      - name: Checkout main
+        # tag v7.0.1 commit 3d3c42e5aac5ba805825da76410c181273ba90b1 verified against actions/checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        # tag v7.1.0 commit 6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 verified against actions/setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        # tag v6 commit d0cc045d04ccac9d8b7881df0226f9e82c39688e verified against astral-sh/setup-uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        run: uv sync --python 3.12 --frozen --extra test
+
+      - name: Profile purity and verification manifest entrypoints with stdlib cProfile
+        id: collect
+        env:
+          OUT_DIR: ${{ runner.temp }}/repowise-evidence
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          profile_script() {
+            local out_prof="$1"
+            shift
+            .venv/bin/python -s - "$out_prof" "$@" <<'PY'
+          import cProfile
+          import runpy
+          import sys
+          from pathlib import Path
+
+          out_prof, script, *args = sys.argv[1:]
+          sys.argv = [script, *args]
+          sys.path.insert(0, str(Path(script).resolve().parent))
+          prof = cProfile.Profile()
+          exit_code = 0
+          try:
+              prof.enable()
+              try:
+                  runpy.run_path(script, run_name="__main__")
+              except SystemExit as exc:
+                  code = exc.code
+                  if code is None:
+                      exit_code = 0
+                  elif isinstance(code, int):
+                      exit_code = code
+                  else:
+                      sys.stderr.write(f"{code}\n")
+                      exit_code = 1
+          finally:
+              prof.disable()
+          if exit_code != 0:
+              raise SystemExit(exit_code)
+          prof.dump_stats(out_prof)
+          PY
+          }
+          profile_script "${OUT_DIR}/check-upstream-purity.prof" scripts/check_upstream_purity.py --fail-on-skip
+          profile_script "${OUT_DIR}/verification-manifest.prof" scripts/verification_manifest.py --check
+          printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload evidence artifact
+        # tag v7.0.2 commit cf430e030ddbb5b0abf93d22962f4752f3646cd9 verified against actions/upload-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: repowise-evidence
+          path: ${{ runner.temp }}/repowise-evidence
+          retention-days: 1
+          if-no-files-found: error
+
+  upload-evidence:
+    needs: [collect-evidence]
+    permissions:
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download evidence artifact
+        # tag v8.0.2 commit 9000827ccba6bdab643e8b6fd33ac0654aef8333 verified against actions/download-artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: repowise-evidence
+          path: ${{ runner.temp }}/repowise-evidence
+
+      - name: Upload runtime evidence to Repowise via OIDC
+        env:
+          OUT_DIR: ${{ runner.temp }}/repowise-evidence
+          RUNNER_TEMP: ${{ runner.temp }}
+          REPO_NAME: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          WORKSPACE_DIR: ${{ needs.collect-evidence.outputs.workspace }}
+        run: |
+          set -euo pipefail
+          umask 077
+          HDR_FILE="$(mktemp "${RUNNER_TEMP}/rw-hdr.XXXXXX")"
+          RESP_FILE="$(mktemp "${RUNNER_TEMP}/rw-resp.XXXXXX")"
+          trap 'rm -f "$HDR_FILE" "$RESP_FILE"' EXIT
+          python3 -s - "$OUT_DIR" "$HDR_FILE" "$WORKSPACE_DIR" <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          hdr_file = Path(sys.argv[2])
+          workspace_dir = sys.argv[3]
+          if not workspace_dir.startswith("/"):
+              raise SystemExit(f"invalid workspace path: {workspace_dir!r}")
+          allowed = {
+              "check-upstream-purity.prof",
+              "verification-manifest.prof",
+          }
+          total = 0
+          entries = sorted(out_dir.iterdir())
+          if {e.name for e in entries} != allowed:
+              raise SystemExit(f"unexpected evidence artifact entries: {entries}")
+          for entry in entries:
+              if entry.is_symlink() or not entry.is_file():
+                  raise SystemExit(f"invalid evidence artifact entry: {entry}")
+              size = entry.stat().st_size
+              if size <= 0 or size > 20 * 1024 * 1024:
+                  raise SystemExit(f"invalid evidence file size: {entry.name}={size}")
+              total += size
+          if total > 64 * 1024 * 1024:
+              raise SystemExit(f"total evidence payload exceeds 64 MiB: {total}")
+
+          req_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          req_bearer = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          parsed = urllib.parse.urlsplit(req_url)
+          if parsed.scheme != "https":
+              raise SystemExit(f"refusing non-https OIDC URL scheme: {parsed.scheme!r}")
+          qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+          qs.append(("audience", "repowise"))
+          jwt_url = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(qs)))
+          req = urllib.request.Request(jwt_url, headers={"Authorization": f"bearer {req_bearer}"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              body = json.loads(resp.read().decode("utf-8"))
+          jwt_val = body.get("value")
+          if not isinstance(jwt_val, str) or not jwt_val:
+              raise SystemExit("OIDC response missing string value")
+          print(f"::add-mask::{jwt_val}", flush=True)
+          hdr_file.write_text(f"Authorization: Bearer {jwt_val}\n", encoding="utf-8")
+          PY
+          upload_one() {
+            local workload="$1"
+            local ev_file="$2"
+            local http_code
+            http_code="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
+              -o "$RESP_FILE" -w '%{http_code}' \
+              -H "@${HDR_FILE}" \
+              -X POST "https://api.repowise.dev/ci/evidence" \
+              -F "repository=${REPO_NAME}" \
+              -F "commit=${COMMIT_SHA}" \
+              -F "workload=${workload}" \
+              -F "class=entry_point" \
+              -F "environment=linux-ci" \
+              -F "input_format=pstats" \
+              -F "checkout_root=${WORKSPACE_DIR}" \
+              -F "evidence=@${ev_file}")"
+            head -c 4096 "$RESP_FILE"
+            printf '\n'
+            if [[ ! "$http_code" =~ ^2[0-9]{2}$ ]]; then
+              echo "Repowise evidence upload (${workload}) failed with HTTP ${http_code}" >&2
+              exit 1
+            fi
+          }
+          upload_one "check-upstream-purity" "${OUT_DIR}/check-upstream-purity.prof"
+          upload_one "verification-manifest" "${OUT_DIR}/verification-manifest.prof"

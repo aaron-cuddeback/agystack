@@ -1,0 +1,238 @@
+name: repowise-coverage
+
+on:
+  pull_request:
+    branches: [main, master]
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: repowise-coverage-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  collect-coverage:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      workspace: ${{ steps.collect.outputs.workspace }}
+    steps:
+      - name: Checkout repository
+        # tag v7.0.1 commit 3d3c42e5aac5ba805825da76410c181273ba90b1 verified against actions/checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        # tag v7.1.0 commit 6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 verified against actions/setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        # tag v6 commit d0cc045d04ccac9d8b7881df0226f9e82c39688e verified against astral-sh/setup-uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          enable-cache: true
+
+      - name: Set up Bun
+        # tag v2 commit 0c5077e51419868618aeaa5fe8019c62421857d6 verified against oven-sh/setup-bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: "1.3.14"
+
+      - name: Set up Node.js 22
+        # tag v7.2.0 commit 8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce verified against actions/setup-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22"
+
+      - name: Set up Java 21
+        # tag v4 commit cf277c60eb25467037889841efdb72551f06f6c3 verified against actions/setup-java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Install Python and Bun test dependencies without mutating lockfiles
+        run: |
+          set -euo pipefail
+          uv sync --python 3.12 --frozen --extra test
+          uv pip install --python .venv/bin/python coverage==7.16.2
+          (cd skills/poteto-mode/scripts && bun install --frozen-lockfile)
+
+      - name: Collect Python and TypeScript coverage reports outside repo root
+        id: collect
+        env:
+          COV_DATA_DIR: ${{ runner.temp }}/repowise-cov-data
+          OUT_DIR: ${{ runner.temp }}/repowise-coverage
+        run: |
+          set -euo pipefail
+          mkdir -p "$COV_DATA_DIR" "$OUT_DIR"
+          export COVERAGE_FILE="${COV_DATA_DIR}/.coverage"
+          .venv/bin/python -m coverage run \
+            --source=tools,scripts,skills \
+            -m pytest --timeout=60 tests/
+          .venv/bin/python -m coverage xml -o "${OUT_DIR}/coverage.xml"
+          (
+            cd skills/poteto-mode/scripts
+            bun test --coverage --coverage-reporter=lcov --coverage-dir="${COV_DATA_DIR}/bun"
+          )
+          python3 -s - "${COV_DATA_DIR}/bun/lcov.info" "${OUT_DIR}/poteto-scripts.lcov.info" <<'PY'
+          import sys
+          from pathlib import Path
+
+          src = Path(sys.argv[1])
+          dst = Path(sys.argv[2])
+          prefix = "skills/poteto-mode/scripts/"
+          out_lines = []
+          for line in src.read_text(encoding="utf-8").splitlines():
+              if line.startswith("SF:"):
+                  rel = line[3:]
+                  if not rel.startswith("/") and not rel.startswith(prefix):
+                      rel = prefix + rel
+                  out_lines.append("SF:" + rel)
+              else:
+                  out_lines.append(line)
+          dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+          PY
+          unset TLA2TOOLS
+          node --test --experimental-test-coverage \
+            --test-reporter=lcov \
+            --test-reporter-destination="${OUT_DIR}/statechart.lcov.info" \
+            skills/statechart/scripts/test/pipeline.test.ts \
+            skills/statechart/scripts/test/messages.test.ts \
+            skills/statechart/scripts/test/chart.test.ts \
+            skills/statechart/scripts/test/cli.test.ts \
+            skills/statechart/scripts/test/corpus.test.ts \
+            skills/statechart/scripts/test/plain-tlc.test.ts \
+            skills/statechart/scripts/test/lean-deps.test.ts \
+            skills/statechart/scripts/test/lean-steps.test.ts \
+            skills/statechart/scripts/test/lean-view.test.ts \
+            skills/statechart/scripts/test/lean-cli.test.ts \
+            skills/statechart/scripts/test/lean-live.test.ts
+          printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+
+      - name: Upload coverage artifact
+        # tag v7.0.2 commit cf430e030ddbb5b0abf93d22962f4752f3646cd9 verified against actions/upload-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: repowise-coverage
+          path: ${{ runner.temp }}/repowise-coverage
+          retention-days: 1
+          if-no-files-found: error
+
+  upload-coverage:
+    needs: [collect-coverage]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download coverage artifact
+        # tag v8.0.2 commit 9000827ccba6bdab643e8b6fd33ac0654aef8333 verified against actions/download-artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: repowise-coverage
+          path: ${{ runner.temp }}/repowise-coverage
+
+      - name: Upload coverage reports to Repowise via OIDC
+        env:
+          OUT_DIR: ${{ runner.temp }}/repowise-coverage
+          RUNNER_TEMP: ${{ runner.temp }}
+          REPO_NAME: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WORKSPACE_DIR: ${{ needs.collect-coverage.outputs.workspace }}
+        run: |
+          set -euo pipefail
+          umask 077
+          HDR_FILE="$(mktemp "${RUNNER_TEMP}/rw-hdr.XXXXXX")"
+          RESP_FILE="$(mktemp "${RUNNER_TEMP}/rw-resp.XXXXXX")"
+          trap 'rm -f "$HDR_FILE" "$RESP_FILE"' EXIT
+          python3 -s - "$OUT_DIR" "$HDR_FILE" "$WORKSPACE_DIR" <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          hdr_file = Path(sys.argv[2])
+          workspace_dir = sys.argv[3]
+          if not workspace_dir.startswith("/"):
+              raise SystemExit(f"invalid workspace path: {workspace_dir!r}")
+          allowed = {
+              "coverage.xml",
+              "poteto-scripts.lcov.info",
+              "statechart.lcov.info",
+          }
+          total = 0
+          entries = sorted(out_dir.iterdir())
+          if not entries:
+              raise SystemExit("no coverage reports found")
+          for entry in entries:
+              if entry.is_symlink() or not entry.is_file() or entry.name not in allowed:
+                  raise SystemExit(f"unexpected coverage entry: {entry}")
+              size = entry.stat().st_size
+              if size <= 0 or size > 20 * 1024 * 1024:
+                  raise SystemExit(f"invalid coverage file size: {entry.name}={size}")
+              total += size
+          if total > 64 * 1024 * 1024:
+              raise SystemExit(f"total coverage payload exceeds 64 MiB: {total}")
+
+          req_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          req_bearer = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          parsed = urllib.parse.urlsplit(req_url)
+          if parsed.scheme != "https":
+              raise SystemExit(f"refusing non-https OIDC URL scheme: {parsed.scheme!r}")
+          qs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+          qs.append(("audience", "repowise"))
+          jwt_url = urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(qs)))
+          req = urllib.request.Request(jwt_url, headers={"Authorization": f"bearer {req_bearer}"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              body = json.loads(resp.read().decode("utf-8"))
+          jwt_val = body.get("value")
+          if not isinstance(jwt_val, str) or not jwt_val:
+              raise SystemExit("OIDC response missing string value")
+          print(f"::add-mask::{jwt_val}", flush=True)
+          hdr_file.write_text(f"Authorization: Bearer {jwt_val}\n", encoding="utf-8")
+          PY
+          FORM_ARGS=(
+            -F "repository=${REPO_NAME}"
+            -F "head_sha=${HEAD_SHA}"
+            -F "event=${EVENT_NAME}"
+            -F "run_url=${RUN_URL}"
+            -F "workspace=${WORKSPACE_DIR}"
+          )
+          if [[ -n "${PR_NUMBER}" ]]; then
+            FORM_ARGS+=(-F "pr_number=${PR_NUMBER}")
+          fi
+          for report in \
+            "${OUT_DIR}/coverage.xml" \
+            "${OUT_DIR}/poteto-scripts.lcov.info" \
+            "${OUT_DIR}/statechart.lcov.info"; do
+            FORM_ARGS+=(-F "report=@${report}")
+          done
+          HTTP_CODE="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
+            -o "$RESP_FILE" -w '%{http_code}' \
+            -H "@${HDR_FILE}" \
+            -X POST "https://api.repowise.dev/ci/coverage" \
+            "${FORM_ARGS[@]}")"
+          head -c 4096 "$RESP_FILE"
+          printf '\n'
+          if [[ ! "$HTTP_CODE" =~ ^2[0-9]{2}$ ]]; then
+            echo "Repowise coverage upload failed with HTTP ${HTTP_CODE}" >&2
+            exit 1
+          fi
