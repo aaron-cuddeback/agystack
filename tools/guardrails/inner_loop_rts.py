@@ -238,11 +238,23 @@ def _extract_test_rel_from_context(
     left = context.split("|", 1)[0].strip()
     if not left:
         return None
+    known_tests = set(test_by_module.values())
     if "::" in left:
-        node_file = left.split("::", 1)[0].replace("\\", "/").lstrip("./")
-        if node_file in test_by_module.values():
-            return node_file
-        stem = Path(node_file).stem
+        raw_node = left.split("::", 1)[0].replace("\\", "/").strip()
+        norm_node = posixpath.normpath(raw_node)
+        while norm_node.startswith("./"):
+            norm_node = norm_node[2:]
+        if norm_node in known_tests:
+            return norm_node
+        if norm_node.endswith(".py"):
+            dotted_node = norm_node[:-3].replace("/", ".")
+            if dotted_node in test_by_module:
+                return test_by_module[dotted_node]
+        if norm_node.startswith("/"):
+            suffix_matches = [t for t in known_tests if norm_node.endswith(f"/{t}")]
+            if suffix_matches:
+                return max(suffix_matches, key=len)
+        stem = Path(norm_node).stem
         if stem in test_by_module:
             return test_by_module[stem]
     parts = left.split(".")
@@ -285,8 +297,13 @@ def parse_coverage_sqlite(
     for raw_file, context in rows:
         if not isinstance(raw_file, str):
             continue
+        raw_norm = raw_file.replace("\\", "/")
+        cand = Path(raw_norm)
         try:
-            rel_src = Path(raw_file).resolve().relative_to(resolved_root).as_posix()
+            if cand.is_absolute():
+                rel_src = cand.resolve().relative_to(resolved_root).as_posix()
+            else:
+                rel_src = (resolved_root / cand).resolve().relative_to(resolved_root).as_posix()
         except ValueError:
             continue
         if rel_src.startswith("tests/") or "/tests/" in rel_src:
@@ -295,6 +312,49 @@ def parse_coverage_sqlite(
         if test_rel is not None:
             reverse_map.setdefault(rel_src, set()).add(test_rel)
     return {src: sorted(mapped) for src, mapped in sorted(reverse_map.items()) if mapped}
+
+
+def load_rts_index_file(
+    index_path: Path,
+) -> tuple[dict[str, object] | None, bool, str | None]:
+    if not index_path.is_file():
+        return None, False, None
+    try:
+        loaded = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return (
+            None,
+            True,
+            f"Corrupt RTS index ({type(exc).__name__}); failing closed to full suite",
+        )
+    if not isinstance(loaded, dict):
+        return None, True, "Invalid RTS index root; failing closed to full suite"
+    return loaded, False, None
+
+
+def load_coverage_sqlite_safe(
+    db_path: Path,
+    root: Path,
+    *,
+    test_files: Sequence[str] | None = None,
+) -> tuple[dict[str, list[str]], bool, str | None]:
+    if not db_path.is_file():
+        return (
+            {},
+            True,
+            f"Missing coverage SQLite ({db_path}); failing closed to full suite",
+        )
+    try:
+        cov_map = parse_coverage_sqlite(db_path, root, test_files=test_files)
+    except (OSError, sqlite3.DatabaseError) as exc:
+        return (
+            {},
+            True,
+            f"Corrupt coverage SQLite ({type(exc).__name__}); failing closed to full suite",
+        )
+    if not cov_map:
+        return {}, False, None
+    return cov_map, False, None
 
 
 def build_subprocess_aware_coverage_index(
@@ -473,6 +533,7 @@ def select_tests_for_changes(
     index_data: Mapping[str, object] | None = None,
     test_roots: Sequence[str] = ("tests",),
     strict_full: bool = False,
+    strict_reason: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> SelectionPlan:
     resolved_root = root.resolve()
@@ -494,7 +555,7 @@ def select_tests_for_changes(
             all_tests=all_tests,
             changed_files=norm_changed,
             fallback_full_suite=True,
-            reason="Full suite forced by --strict-full (Decision D6)",
+            reason=strict_reason or "Full suite forced by --strict-full (Decision D6)",
             sources={},
         )
     for ci_var in ("CI", "GITHUB_ACTIONS", "AGYSTACK_STRICT_UNCACHED"):
@@ -635,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--index", type=Path, default=None)
+    parser.add_argument("--coverage-sqlite", type=Path, default=None)
     parser.add_argument("--strict-full", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -670,18 +732,48 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    index_data: dict[str, object] | None = None
-    if index_path.is_file():
-        loaded = json.loads(index_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            index_data = loaded
+    strict_full = bool(args.strict_full)
+    strict_reasons: list[str] = []
+    if strict_full:
+        strict_reasons.append("Full suite forced by --strict-full (Decision D6)")
+
+    index_data, idx_strict, idx_reason = load_rts_index_file(index_path)
+    if idx_strict:
+        strict_full = True
+        if idx_reason:
+            strict_reasons.append(idx_reason)
+
+    if args.coverage_sqlite is not None:
+        cov_map_sqlite, cov_strict, cov_reason = load_coverage_sqlite_safe(
+            args.coverage_sqlite, root
+        )
+        if cov_strict:
+            strict_full = True
+            if cov_reason:
+                strict_reasons.append(cov_reason)
+        if cov_map_sqlite:
+            existing_cov = (
+                _extract_str_list_map(index_data.get("coverage_map"))
+                if index_data is not None
+                else {}
+            )
+            merged_cov: dict[str, list[str]] = {
+                src: list(tests) for src, tests in existing_cov.items()
+            }
+            for src, tests in cov_map_sqlite.items():
+                merged_cov[src] = sorted(set(merged_cov.get(src, ())) | set(tests))
+            updated_index = dict(index_data) if index_data is not None else {}
+            updated_index["coverage_map"] = merged_cov
+            index_data = updated_index
 
     changed = list(args.changed)
-    strict_full = bool(args.strict_full)
     if args.git_diff:
         git_files = git_changed_files(root, args.git_diff)
         if git_files is None:
             strict_full = True
+            strict_reasons.append(
+                f"git diff against {args.git_diff!r} failed; failing closed to full suite"
+            )
         else:
             changed.extend(git_files)
 
@@ -690,6 +782,7 @@ def main(argv: list[str] | None = None) -> int:
         changed,
         index_data=index_data,
         strict_full=strict_full,
+        strict_reason="; ".join(strict_reasons) if strict_reasons else None,
     )
 
     if args.cmd == "select":

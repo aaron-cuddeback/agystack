@@ -39,52 +39,135 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install Python dependencies
-        run: uv sync --python 3.12 --frozen --extra test
+      - name: Set up Node.js 22
+        # tag v7.2.0 commit 8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce verified against actions/setup-node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "22"
 
-      - name: Profile purity and verification manifest entrypoints with stdlib cProfile
+      - name: Install Python dependencies, hyperfine, and pinned py-spy
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          uv sync --python 3.12 --frozen --extra test
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hyperfine
+          cat > "${RUNNER_TEMP}/pyspy-req.txt" <<'REQ'
+          py-spy==0.4.1 \
+            --hash=sha256:6a80ec05eb8a6883863a367c6a4d4f2d57de68466f7956b6367d4edd5c61bb29 \
+            --hash=sha256:ee776b9d512a011d1ad3907ed53ae32ce2f3d9ff3e1782236554e22103b5c084 \
+            --hash=sha256:e53aa53daa2e47c2eef97dd2455b47bb3a7e7f962796a86cc3e7dbde8e6f4db4
+          REQ
+          python3 -m venv "${RUNNER_TEMP}/pyspy-venv"
+          "${RUNNER_TEMP}/pyspy-venv/bin/pip" install --require-hashes -r "${RUNNER_TEMP}/pyspy-req.txt"
+
+      - name: Collect speedscope, V8 cpuprofile, hyperfine, and junit evidence
         id: collect
         env:
           OUT_DIR: ${{ runner.temp }}/repowise-evidence
+          RUNNER_TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
           mkdir -p "$OUT_DIR"
-          profile_script() {
-            local out_prof="$1"
-            shift
-            .venv/bin/python -s - "$out_prof" "$@" <<'PY'
-          import cProfile
+
+          cat > "${RUNNER_TEMP}/guards_driver.py" <<'PY'
           import runpy
           import sys
           from pathlib import Path
 
-          out_prof, script, *args = sys.argv[1:]
-          sys.argv = [script, *args]
-          sys.path.insert(0, str(Path(script).resolve().parent))
-          prof = cProfile.Profile()
-          exit_code = 0
-          try:
-              prof.enable()
-              try:
-                  runpy.run_path(script, run_name="__main__")
-              except SystemExit as exc:
-                  code = exc.code
-                  if code is None:
-                      exit_code = 0
-                  elif isinstance(code, int):
-                      exit_code = code
-                  else:
-                      sys.stderr.write(f"{code}\n")
-                      exit_code = 1
-          finally:
-              prof.disable()
-          if exit_code != 0:
-              raise SystemExit(exit_code)
-          prof.dump_stats(out_prof)
+          sys.path.insert(0, str(Path("scripts").resolve()))
+          marker = Path(sys.argv[1])
+          for _ in range(25):
+              for script, args in (
+                  ("scripts/check_upstream_purity.py", ["--fail-on-skip"]),
+                  ("scripts/verification_manifest.py", ["--check"]),
+              ):
+                  sys.argv = [script, *args]
+                  try:
+                      runpy.run_path(script, run_name="__main__")
+                  except SystemExit as exc:
+                      code = exc.code
+                      if code not in (None, 0):
+                          raise SystemExit(code if isinstance(code, int) else 1)
+          marker.write_text("ok\n", encoding="utf-8")
           PY
-          }
-          profile_script "${OUT_DIR}/check-upstream-purity.prof" scripts/check_upstream_purity.py --fail-on-skip
-          profile_script "${OUT_DIR}/verification-manifest.prof" scripts/verification_manifest.py --check
+
+          rm -f "${RUNNER_TEMP}/guards_driver.ok"
+          "${RUNNER_TEMP}/pyspy-venv/bin/py-spy" record \
+            --rate 50 \
+            --format speedscope \
+            --output "${OUT_DIR}/agystack-guards.speedscope.json" \
+            -- .venv/bin/python -s "${RUNNER_TEMP}/guards_driver.py" "${RUNNER_TEMP}/guards_driver.ok"
+          test -f "${RUNNER_TEMP}/guards_driver.ok"
+          python3 -s - "${OUT_DIR}/agystack-guards.speedscope.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          profiles = doc.get("profiles") or []
+          total_samples = sum(len(p.get("samples", [])) for p in profiles if isinstance(p, dict))
+          if total_samples < 100:
+              raise SystemExit(f"insufficient py-spy speedscope samples: {total_samples} < 100")
+          print(f"speedscope total_samples={total_samples}")
+          PY
+
+          mkdir -p "${RUNNER_TEMP}/v8-prof"
+          unset TLA2TOOLS
+          node --cpu-prof --cpu-prof-dir="${RUNNER_TEMP}/v8-prof" --cpu-prof-interval=200 --test \
+            skills/statechart/scripts/test/pipeline.test.ts \
+            skills/statechart/scripts/test/messages.test.ts \
+            skills/statechart/scripts/test/chart.test.ts \
+            skills/statechart/scripts/test/cli.test.ts \
+            skills/statechart/scripts/test/corpus.test.ts \
+            skills/statechart/scripts/test/plain-tlc.test.ts \
+            skills/statechart/scripts/test/lean-deps.test.ts \
+            skills/statechart/scripts/test/lean-steps.test.ts \
+            skills/statechart/scripts/test/lean-view.test.ts \
+            skills/statechart/scripts/test/lean-cli.test.ts
+          python3 -s - "${RUNNER_TEMP}/v8-prof" "${OUT_DIR}" <<'PY'
+          import json
+          import shutil
+          import sys
+          from pathlib import Path
+
+          prof_dir = Path(sys.argv[1])
+          out_dir = Path(sys.argv[2])
+          candidates = []
+          for p in sorted(prof_dir.glob("*.cpuprofile")):
+              if p.is_symlink() or not p.is_file() or p.stat().st_size == 0:
+                  continue
+              try:
+                  data = json.loads(p.read_text(encoding="utf-8"))
+              except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                  continue
+              if not isinstance(data, dict):
+                  continue
+              nodes = data.get("nodes")
+              samples = data.get("samples")
+              if isinstance(nodes, list) and nodes and isinstance(samples, list) and samples:
+                  candidates.append((len(samples), p))
+          candidates.sort(key=lambda item: (-item[0], item[1].name))
+          selected = [p for _, p in candidates[:8]]
+          if not selected:
+              raise SystemExit("no non-empty V8 .cpuprofile files produced")
+          for idx, src in enumerate(selected, 1):
+              shutil.copy2(src, out_dir / f"statechart-v8-{idx}.cpuprofile")
+          print(f"copied {len(selected)} V8 cpuprofile file(s)")
+          PY
+
+          hyperfine --warmup 1 --runs 7 --command-name check-upstream-purity \
+            --export-json "${OUT_DIR}/purity-hyperfine.json" \
+            ".venv/bin/python -s scripts/check_upstream_purity.py --fail-on-skip"
+
+          unset TLA2TOOLS
+          .venv/bin/python -m pytest --timeout=60 -q \
+            --ignore=tests/test_statechart_freshness.py \
+            --ignore=tests/test_formal_worker.py \
+            --junitxml="${OUT_DIR}/junit-pytest.xml" \
+            tests/
+
           printf 'workspace=%s\n' "$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
 
       - name: Upload evidence artifact
@@ -101,7 +184,7 @@ jobs:
     permissions:
       id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Download evidence artifact
         # tag v8.0.2 commit 9000827ccba6bdab643e8b6fd33ac0654aef8333 verified against actions/download-artifact
@@ -123,7 +206,49 @@ jobs:
           HDR_FILE="$(mktemp "${RUNNER_TEMP}/rw-hdr.XXXXXX")"
           RESP_FILE="$(mktemp "${RUNNER_TEMP}/rw-resp.XXXXXX")"
           trap 'rm -f "$HDR_FILE" "$RESP_FILE"' EXIT
-          python3 -s - "$OUT_DIR" "$HDR_FILE" "$WORKSPACE_DIR" <<'PY'
+          python3 -s - "$OUT_DIR" "$WORKSPACE_DIR" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          workspace_dir = sys.argv[2]
+          if not workspace_dir.startswith("/"):
+              raise SystemExit(f"invalid workspace path: {workspace_dir!r}")
+          required = {
+              "agystack-guards.speedscope.json",
+              "purity-hyperfine.json",
+              "junit-pytest.xml",
+          }
+          cpuprof_re = re.compile(r"^statechart-v8-[1-9][0-9]*\.cpuprofile$")
+          entries = sorted(out_dir.iterdir())
+          seen_names = set()
+          cpuprof_count = 0
+          total = 0
+          for entry in entries:
+              if entry.is_symlink() or not entry.is_file():
+                  raise SystemExit(f"invalid evidence artifact entry: {entry}")
+              name = entry.name
+              if name in required:
+                  seen_names.add(name)
+              elif cpuprof_re.fullmatch(name):
+                  cpuprof_count += 1
+              else:
+                  raise SystemExit(f"unexpected evidence artifact entry: {entry}")
+              size = entry.stat().st_size
+              if size <= 0 or size > 20 * 1024 * 1024:
+                  raise SystemExit(f"invalid evidence file size: {name}={size}")
+              total += size
+          if seen_names != required:
+              raise SystemExit(f"missing required evidence files: {sorted(required - seen_names)}")
+          if not (1 <= cpuprof_count <= 10):
+              raise SystemExit(f"expected 1..10 statechart-v8-*.cpuprofile files, got {cpuprof_count}")
+          if total > 64 * 1024 * 1024:
+              raise SystemExit(f"total evidence payload exceeds 64 MiB: {total}")
+          PY
+
+          mint_oidc_header() {
+            python3 -s - "$HDR_FILE" <<'PY'
           import json
           import os
           import sys
@@ -131,29 +256,7 @@ jobs:
           import urllib.request
           from pathlib import Path
 
-          out_dir = Path(sys.argv[1])
-          hdr_file = Path(sys.argv[2])
-          workspace_dir = sys.argv[3]
-          if not workspace_dir.startswith("/"):
-              raise SystemExit(f"invalid workspace path: {workspace_dir!r}")
-          allowed = {
-              "check-upstream-purity.prof",
-              "verification-manifest.prof",
-          }
-          total = 0
-          entries = sorted(out_dir.iterdir())
-          if {e.name for e in entries} != allowed:
-              raise SystemExit(f"unexpected evidence artifact entries: {entries}")
-          for entry in entries:
-              if entry.is_symlink() or not entry.is_file():
-                  raise SystemExit(f"invalid evidence artifact entry: {entry}")
-              size = entry.stat().st_size
-              if size <= 0 or size > 20 * 1024 * 1024:
-                  raise SystemExit(f"invalid evidence file size: {entry.name}={size}")
-              total += size
-          if total > 64 * 1024 * 1024:
-              raise SystemExit(f"total evidence payload exceeds 64 MiB: {total}")
-
+          hdr_file = Path(sys.argv[1])
           req_url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
           req_bearer = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
           parsed = urllib.parse.urlsplit(req_url)
@@ -171,9 +274,14 @@ jobs:
           print(f"::add-mask::{jwt_val}", flush=True)
           hdr_file.write_text(f"Authorization: Bearer {jwt_val}\n", encoding="utf-8")
           PY
+          }
+
+          LAST_STALE="false"
           upload_one() {
             local workload="$1"
-            local ev_file="$2"
+            local ev_class="$2"
+            local input_format="$3"
+            shift 3
             local http_code
             http_code="$(curl -sS --retry 2 --retry-delay 3 --retry-connrefused --max-time 60 \
               -o "$RESP_FILE" -w '%{http_code}' \
@@ -182,17 +290,74 @@ jobs:
               -F "repository=${REPO_NAME}" \
               -F "commit=${COMMIT_SHA}" \
               -F "workload=${workload}" \
-              -F "class=entry_point" \
+              -F "class=${ev_class}" \
               -F "environment=linux-ci" \
-              -F "input_format=pstats" \
+              -F "input_format=${input_format}" \
               -F "checkout_root=${WORKSPACE_DIR}" \
-              -F "evidence=@${ev_file}")"
+              "$@")"
             head -c 4096 "$RESP_FILE"
             printf '\n'
             if [[ ! "$http_code" =~ ^2[0-9]{2}$ ]]; then
               echo "Repowise evidence upload (${workload}) failed with HTTP ${http_code}" >&2
               exit 1
             fi
+            LAST_STALE="$(python3 -s - "$RESP_FILE" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          try:
+              data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          except (OSError, ValueError):
+              print("false")
+          else:
+              res_obj = data.get("result") if isinstance(data, dict) else None
+              is_stale = isinstance(data, dict) and (
+                  data.get("stale") is True or (isinstance(res_obj, dict) and res_obj.get("stale") is True)
+              )
+              print("true" if is_stale else "false")
+          PY
+            )"
           }
-          upload_one "check-upstream-purity" "${OUT_DIR}/check-upstream-purity.prof"
-          upload_one "verification-manifest" "${OUT_DIR}/verification-manifest.prof"
+
+          shopt -s nullglob
+          V8_ARGS=()
+          for v8_file in "${OUT_DIR}"/statechart-v8-*.cpuprofile; do
+            V8_ARGS+=(-F "evidence=@${v8_file}")
+          done
+
+          MAX_RETRIES=5
+          for attempt in $(seq 0 "$MAX_RETRIES"); do
+            mint_oidc_header
+            ANY_STALE="false"
+            upload_one "agystack-guards" "entry_point" "speedscope" \
+              -F "value_kind=cpu" \
+              -F "evidence=@${OUT_DIR}/agystack-guards.speedscope.json"
+            if [[ "$LAST_STALE" == "true" ]]; then
+              ANY_STALE="true"
+            fi
+            upload_one "statechart-v8" "unit_test" "cpuprofile" \
+              "${V8_ARGS[@]}"
+            if [[ "$LAST_STALE" == "true" ]]; then
+              ANY_STALE="true"
+            fi
+            upload_one "check-upstream-purity-bench" "benchmark" "hyperfine" \
+              -F "evidence=@${OUT_DIR}/purity-hyperfine.json"
+            if [[ "$LAST_STALE" == "true" ]]; then
+              ANY_STALE="true"
+            fi
+            upload_one "pytest-agystack" "unit_test" "junit" \
+              -F "evidence=@${OUT_DIR}/junit-pytest.xml"
+            if [[ "$LAST_STALE" == "true" ]]; then
+              ANY_STALE="true"
+            fi
+            if [[ "$ANY_STALE" != "true" ]]; then
+              break
+            fi
+            if [[ "$attempt" -lt "$MAX_RETRIES" ]]; then
+              echo "Repowise reported stale=true (attempt $((attempt + 1))/$((MAX_RETRIES + 1))); sleeping 30s before retry..."
+              sleep 30
+            else
+              echo "Repowise still reported stale=true after ${MAX_RETRIES} retries; keeping accepted upload." >&2
+            fi
+          done

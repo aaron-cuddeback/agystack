@@ -659,3 +659,209 @@ def test_cloud_dispatch_spot_joins_commands_and_rejects_agent_tasks(
         cloud_dispatch.main()
     assert exc_info.value.code == 1
     assert len(captured) == 1
+
+
+def _clean_rts_cli_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for var in ("CI", "GITHUB_ACTIONS", "AGYSTACK_STRICT_UNCACHED"):
+        env.pop(var, None)
+    return env
+
+
+def test_inner_loop_rts_corrupt_index_fails_closed_via_cli(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text(
+        "from pkg.mod import VALUE\n\ndef test_a():\n    assert VALUE == 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / inner_loop_rts.DEFAULT_INDEX_REL).write_text("{corrupt", encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "inner_loop_rts.py"),
+            "--root",
+            str(tmp_path),
+            "select",
+            "--changed",
+            "pkg/mod.py",
+            "--json",
+        ],
+        env=_clean_rts_cli_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["fallback_full_suite"] is True
+    assert "Corrupt RTS index" in payload["reason"]
+    assert payload["selected_tests"] == ["tests/test_a.py"]
+
+
+def test_inner_loop_rts_coverage_sqlite_corrupt_and_valid_selection(tmp_path: Path) -> None:
+    import sqlite3
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pkg" / "mod.py").write_text("VALUE = 42\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_a.py").write_text(
+        "def test_fn():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests" / "test_b.py").write_text(
+        "def test_other():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    corrupt_db = tmp_path / "corrupt.coverage"
+    corrupt_db.write_bytes(b"SQLite format 3\x00corrupt")
+    proc_bad = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "inner_loop_rts.py"),
+            "--root",
+            str(tmp_path),
+            "--coverage-sqlite",
+            str(corrupt_db),
+            "select",
+            "--changed",
+            "pkg/mod.py",
+            "--json",
+        ],
+        env=_clean_rts_cli_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 0, proc_bad.stdout + proc_bad.stderr
+    bad_payload = json.loads(proc_bad.stdout)
+    assert bad_payload["fallback_full_suite"] is True
+    assert "Corrupt coverage SQLite" in bad_payload["reason"]
+
+    valid_db = tmp_path / "valid.coverage"
+    conn = sqlite3.connect(str(valid_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE context (id INTEGER PRIMARY KEY, context TEXT);
+            CREATE TABLE line_bits (file_id INTEGER, context_id INTEGER, numbits BLOB);
+            """
+        )
+        conn.execute("INSERT INTO file (id, path) VALUES (1, 'pkg/mod.py')")
+        conn.execute("INSERT INTO context (id, context) VALUES (1, 'tests/test_a.py::test_fn|run')")
+        conn.execute("INSERT INTO line_bits (file_id, context_id, numbits) VALUES (1, 1, X'01')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "tools" / "guardrails" / "inner_loop_rts.py"),
+            "--root",
+            str(tmp_path),
+            "--coverage-sqlite",
+            str(valid_db),
+            "select",
+            "--changed",
+            "pkg/mod.py",
+            "--json",
+        ],
+        env=_clean_rts_cli_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+    ok_payload = json.loads(proc_ok.stdout)
+    assert ok_payload["fallback_full_suite"] is False
+    assert ok_payload["selected_tests"] == ["tests/test_a.py"]
+
+    # Context-free SQLite falls back cleanly without forcing strict_full when static map matches.
+    empty_ctx_db = tmp_path / "empty_ctx.coverage"
+    conn2 = sqlite3.connect(str(empty_ctx_db))
+    try:
+        conn2.executescript(
+            """
+            CREATE TABLE file (id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE context (id INTEGER PRIMARY KEY, context TEXT);
+            CREATE TABLE line_bits (file_id INTEGER, context_id INTEGER, numbits BLOB);
+            INSERT INTO file (id, path) VALUES (1, 'pkg/mod.py');
+            INSERT INTO context (id, context) VALUES (1, '');
+            INSERT INTO line_bits (file_id, context_id, numbits) VALUES (1, 1, X'01');
+            """
+        )
+        conn2.commit()
+    finally:
+        conn2.close()
+    cov_map_empty, force_strict_empty, reason_empty = inner_loop_rts.load_coverage_sqlite_safe(
+        empty_ctx_db, tmp_path
+    )
+    assert cov_map_empty == {}
+    assert force_strict_empty is False
+    assert reason_empty is None
+
+    # Repo-relative nodeids across nested test directories match all_tests cleanly.
+    test_by_module = {
+        "backend.tests.test_foo": "backend/tests/test_foo.py",
+        "tests.sub.test_foo": "tests/sub/test_foo.py",
+        "test_foo": "tests/sub/test_foo.py",
+    }
+    assert (
+        inner_loop_rts._extract_test_rel_from_context(
+            "backend/tests/test_foo.py::test_bar|run", test_by_module
+        )
+        == "backend/tests/test_foo.py"
+    )
+    assert (
+        inner_loop_rts._extract_test_rel_from_context(
+            "tests/sub/test_foo.py::test_bar|run", test_by_module
+        )
+        == "tests/sub/test_foo.py"
+    )
+
+
+def test_layer1_and_layer2_vendor_neutrality_and_planted_mutation() -> None:
+    import re
+
+    forbidden_vendor_re = re.compile(r"repowise", re.IGNORECASE)
+    excluded_dirs = {"node_modules", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+
+    def scan_texts(items: list[tuple[str, str]]) -> list[str]:
+        hits: list[str] = []
+        for label, content in items:
+            if forbidden_vendor_re.search(content):
+                hits.append(label)
+        return hits
+
+    targets: list[Path] = [
+        REPO_ROOT / "rules" / "AGENTS.md",
+        REPO_ROOT / "tools" / "guardrails" / "inner_loop_rts.py",
+        *sorted((REPO_ROOT / "skills").glob("principle-*/SKILL.md")),
+    ]
+    for skill_dir in (REPO_ROOT / "skills" / "poteto-mode", REPO_ROOT / "skills" / "agystack"):
+        for dirpath, dirnames, filenames in os.walk(skill_dir):
+            dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
+            cur = Path(dirpath)
+            for fname in sorted(filenames):
+                fp = cur / fname
+                if fp.is_file():
+                    targets.append(fp)
+
+    live_items = [
+        (fp.relative_to(REPO_ROOT).as_posix(), fp.read_text(encoding="utf-8", errors="ignore"))
+        for fp in targets
+    ]
+    assert len(live_items) >= 26
+    assert scan_texts(live_items) == []
+
+    # Planted mutation check proves the scanner catches a vendor string in-memory.
+    mutated_items = list(live_items)
+    mutated_items[0] = (mutated_items[0][0], mutated_items[0][1] + "\n# Repowise leaked\n")
+    assert scan_texts(mutated_items) == [mutated_items[0][0]]
+
