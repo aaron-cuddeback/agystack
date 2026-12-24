@@ -1,10 +1,12 @@
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -1650,3 +1652,41 @@ def test_commit_control_chars_and_git_trace_do_not_bypass_or_deadlock(
         for _ in range(100):
             blob = reader.read_blob(final_sha, skill_rel)
             assert blob == b"later approved-looking edit\n"
+
+
+def test_check_upstream_purity_evicts_foreign_sibling_and_win_compat_modules() -> None:
+    saved_modules = dict(sys.modules)
+    saved_path = list(sys.path)
+    fake_common = types.ModuleType("_git_sync_common")
+    fake_common.__file__ = "/tmp/foreign/_git_sync_common.py"
+    fake_objects = types.ModuleType("_purity_git_objects")
+    fake_objects.__file__ = "/tmp/foreign/_purity_git_objects.py"
+    fake_win_compat = types.ModuleType("tools.guardrails.win_compat")
+    fake_win_compat.__file__ = "/tmp/foreign/tools/guardrails/win_compat.py"
+    try:
+        sys.modules["_git_sync_common"] = fake_common
+        sys.modules["_purity_git_objects"] = fake_objects
+        sys.modules["tools.guardrails.win_compat"] = fake_win_compat
+        spec = importlib.util.spec_from_file_location("check_upstream_purity_foreign_test", SCRIPT_PATH)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        loaded_common = sys.modules.get("_git_sync_common")
+        loaded_objects = sys.modules.get("_purity_git_objects")
+        loaded_win_compat = sys.modules.get("tools.guardrails.win_compat")
+        assert loaded_common is not None and loaded_common is not fake_common
+        assert loaded_objects is not None and loaded_objects is not fake_objects
+        assert loaded_win_compat is not None and loaded_win_compat is not fake_win_compat
+        assert Path(loaded_common.__file__).resolve() == (REPO_ROOT / "scripts" / "_git_sync_common.py").resolve()
+        assert Path(loaded_objects.__file__).resolve() == (
+            REPO_ROOT / "scripts" / "_purity_git_objects.py"
+        ).resolve()
+        assert Path(loaded_win_compat.__file__).resolve() == (
+            REPO_ROOT / "tools" / "guardrails" / "win_compat.py"
+        ).resolve()
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved_modules)
+        sys.path[:] = saved_path

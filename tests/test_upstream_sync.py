@@ -1,8 +1,10 @@
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -1159,3 +1161,35 @@ def test_reconcile_untracked_manifest_fast_path_post_commit_rollback(monkeypatch
         )
         assert proc_tracked.returncode != 0
 
+
+def test_extracted_purity_and_sync_modules_are_fork_only():
+    for rel_path in (
+        "scripts/_git_sync_common.py",
+        "scripts/_purity_git_objects.py",
+        "scripts/_purity_markdown_checks.py",
+        "scripts/_purity_model_overlay.py",
+    ):
+        assert upstream_sync.is_fork_only_path(rel_path) is True
+
+
+def test_upstream_sync_evicts_foreign_git_sync_common_module() -> None:
+    saved_modules = dict(sys.modules)
+    saved_path = list(sys.path)
+    fake_common = types.ModuleType("_git_sync_common")
+    fake_common.__file__ = "/tmp/foreign/_git_sync_common.py"
+    script_path = REPO_ROOT / "scripts" / "upstream_sync.py"
+    try:
+        sys.modules["_git_sync_common"] = fake_common
+        spec = importlib.util.spec_from_file_location("upstream_sync_foreign_test", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        loaded_common = sys.modules.get("_git_sync_common")
+        assert loaded_common is not None and loaded_common is not fake_common
+        assert Path(loaded_common.__file__).resolve() == (REPO_ROOT / "scripts" / "_git_sync_common.py").resolve()
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved_modules)
+        sys.path[:] = saved_path

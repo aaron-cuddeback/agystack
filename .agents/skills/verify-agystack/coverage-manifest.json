@@ -22,15 +22,79 @@
     }
   },
   "modules": {
+    "scripts/_git_sync_common.py": {
+      "sha256": "6398b641d223c0e723db664ffea4df7d4b484c522159a9ccec72ce4994b79942",
+      "features": [
+        "purity-gate",
+        "upstream-sync-dryrun"
+      ],
+      "formal_models": []
+    },
+    "scripts/_overlay_routing_verify.py": {
+      "sha256": "062d086cf4dc1f3e089f09a7734ebbbc97134164aa0981ca29060730914862f4",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "scripts/_overlay_sdk_hooks.py": {
+      "sha256": "1356fdffb643e53d488789a7a24e88dc2927ed85412b33654f8291061a1b84e0",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "scripts/_overlay_telemetry_ingest.py": {
+      "sha256": "3aa044c63da3c63773463feda99eb94580e6f5a53f1eea5cb05b20ab4e62e5fc",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "scripts/_overlay_trace_schema.py": {
+      "sha256": "a360220c80acd08d441728ed733b55ff3124cc8169770af11ab8b4931fe75cd9",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "scripts/_overlay_transcript_ingest.py": {
+      "sha256": "b82f553a44166b5435ffe76acce2cf6643f61ff8f46e52383433d4a4613c3d3f",
+      "features": [
+        "runtime-and-model-policy"
+      ],
+      "formal_models": []
+    },
+    "scripts/_purity_git_objects.py": {
+      "sha256": "73ad459e2af21a5831191c18a7404f2619cb36b9b51d2da85caa97c26403eb3a",
+      "features": [
+        "purity-gate"
+      ],
+      "formal_models": []
+    },
+    "scripts/_purity_markdown_checks.py": {
+      "sha256": "eab63c60a5252d7ee968726faae49d9d3ec144394cc80c7389edf40804836bdd",
+      "features": [
+        "purity-gate"
+      ],
+      "formal_models": []
+    },
+    "scripts/_purity_model_overlay.py": {
+      "sha256": "a9e88ce62c473c733fca668bac2b821729711de92659924a9596b77745f3bdb6",
+      "features": [
+        "purity-gate"
+      ],
+      "formal_models": []
+    },
     "scripts/check_upstream_purity.py": {
-      "sha256": "9024b10c40a14d20394713df55d69bca6b04b0f90ac320e2ad9de5d1d1a84ad3",
+      "sha256": "f98b18764a0b116d3d7ecee15c3b3e1f80598f2e2a21ff58e97128171fef2c97",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "scripts/overlay_eval_runner.py": {
-      "sha256": "1c9f5da1b7f779d70c03e9500bf59d8cfcaca47669e3c2d7d1a3df05dd879b35",
+      "sha256": "91c0f98d390d9f78b9466e81405a22cb4e418efb51b805270ec1ca7c7738a509",
       "features": [
         "runtime-and-model-policy"
       ],
@@ -44,7 +108,7 @@
       "formal_models": []
     },
     "scripts/upstream_sync.py": {
-      "sha256": "87f2ca2dac7042600575316df76cfdfd7dbeaa5780840c14e125101a9b9abd87",
+      "sha256": "cf7afb54944e6982e06d6a705767fb308d224441ab7d6df687bc4d5604ee3a4e",
       "features": [
         "upstream-sync-dryrun"
       ],
