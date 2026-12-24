@@ -80,7 +80,6 @@ def _normalize_ts(raw_ts: Any) -> str:
 
 
 def validate_blinded_arm(*, arm_label: str, prompt: str, workspace_dir: Path | str) -> list[str]:
-    """Validate candidate-visible labels, prompts, and workspace files against blinding rules."""
     violations: list[str] = []
     seen: set[tuple[str, str]] = set()
 
@@ -108,7 +107,6 @@ def validate_blinded_arm(*, arm_label: str, prompt: str, workspace_dir: Path | s
 
 
 def redact_arguments(value: Any) -> Any:
-    """Recursively redact secret-bearing keys from tool arguments."""
     if isinstance(value, Mapping):
         sanitized: dict[str, Any] = {}
         for k, v in value.items():
@@ -134,7 +132,6 @@ def _coerce_arguments(arguments: Any) -> dict[str, Any]:
 
 
 def extract_files_opened(tool_name: str, arguments: Mapping[str, Any] | None) -> list[str]:
-    """Extract opened file or skill identifiers for file-reading tool calls."""
     if tool_name not in FILE_READ_TOOLS or not arguments:
         return []
 

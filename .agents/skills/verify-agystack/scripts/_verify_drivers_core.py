@@ -633,7 +633,17 @@ def _drive_runtime_and_model_policy(
         boot_payload = json.loads(boot_res.stdout)
         assert boot_payload.get("ok") is True
     drift_script = str(REPO_ROOT / "skills/setup-agystack/scripts/session_start_drift_check.py")
-    boot_env = dict(env, HOME=str(boot_home))
+    boot_appdata = boot_home / "AppData" / "Roaming"
+    boot_localappdata = boot_home / "AppData" / "Local"
+    boot_appdata.mkdir(parents=True, exist_ok=True)
+    boot_localappdata.mkdir(parents=True, exist_ok=True)
+    boot_env = dict(
+        env,
+        HOME=str(boot_home),
+        USERPROFILE=str(boot_home),
+        APPDATA=str(boot_appdata),
+        LOCALAPPDATA=str(boot_localappdata),
+    )
     drift_ok = _run(
         [sys.executable, drift_script],
         cwd=boot_home,

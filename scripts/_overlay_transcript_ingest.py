@@ -112,7 +112,6 @@ def ingest_brain_dir(
     root_role: str = "root",
     trace_path: Path | str | None = None,
 ) -> list[ToolTraceEvent]:
-    """Ingest structured subagent tool traces from a session or cloud-devbox brain directory."""
     root_path = Path(brain_dir).expanduser()
     if not root_path.exists():
         raise FileNotFoundError(f"Brain directory does not exist: {root_path}")

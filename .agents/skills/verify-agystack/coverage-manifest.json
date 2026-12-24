@@ -31,7 +31,7 @@
       "formal_models": []
     },
     "scripts/_overlay_routing_verify.py": {
-      "sha256": "f12dfcc57c0644da027ed78468d895c7f6226c73aed5cdb08e3ccfb425d3a83a",
+      "sha256": "062d086cf4dc1f3e089f09a7734ebbbc97134164aa0981ca29060730914862f4",
       "features": [
         "runtime-and-model-policy"
       ],
@@ -52,28 +52,28 @@
       "formal_models": []
     },
     "scripts/_overlay_trace_schema.py": {
-      "sha256": "b58ebcf4999710baaf0ef3df6f2de0a781420cf3cfe7e7a3598a3bc5072eb45b",
+      "sha256": "a360220c80acd08d441728ed733b55ff3124cc8169770af11ab8b4931fe75cd9",
       "features": [
         "runtime-and-model-policy"
       ],
       "formal_models": []
     },
     "scripts/_overlay_transcript_ingest.py": {
-      "sha256": "8d843d2310dde004acaf9ab9582f1637eba68f7e68071f937d1ac2a492e78931",
+      "sha256": "b82f553a44166b5435ffe76acce2cf6643f61ff8f46e52383433d4a4613c3d3f",
       "features": [
         "runtime-and-model-policy"
       ],
       "formal_models": []
     },
     "scripts/_purity_git_objects.py": {
-      "sha256": "23f8a75a101d4336596fd1c9b71f6705c526a9ba0074f7a9e3bd571f70e57484",
+      "sha256": "73ad459e2af21a5831191c18a7404f2619cb36b9b51d2da85caa97c26403eb3a",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "scripts/_purity_markdown_checks.py": {
-      "sha256": "bcb1ed4885c712dcc8350ba21010d57e85120552dcf8e9ffe6aaf38447d0b540",
+      "sha256": "eab63c60a5252d7ee968726faae49d9d3ec144394cc80c7389edf40804836bdd",
       "features": [
         "purity-gate"
       ],

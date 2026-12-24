@@ -77,7 +77,6 @@ class PurityReport:
 
 
 def is_exempt_skill_path(rel_posix: str) -> bool:
-    """Return True if a path under skills/ is an agystack-only adapter path."""
     normalized = rel_posix.lstrip("./")
     parts = normalized.split("/")
     if len(parts) < 2 or parts[0] != "skills":

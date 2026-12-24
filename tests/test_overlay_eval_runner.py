@@ -1,7 +1,9 @@
+import importlib.util
 import json
 import subprocess
 import sys
 import threading
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2878,3 +2880,31 @@ def test_run_matrix_cleans_workspace_on_rerun_and_confines_paths(tmp_path: Path)
             OverlayEvalRunner().run_matrix(bad_src_spec, tmp_path / "out_bad_src", executor=check_clean_exec)
 
 
+def test_overlay_eval_runner_evicts_foreign_sibling_and_win_compat_modules() -> None:
+    saved_modules = dict(sys.modules)
+    saved_path = list(sys.path)
+    fake_schema = types.ModuleType("_overlay_trace_schema")
+    fake_schema.__file__ = "/tmp/foreign/_overlay_trace_schema.py"
+    fake_win_compat = types.ModuleType("tools.guardrails.win_compat")
+    fake_win_compat.__file__ = "/tmp/foreign/tools/guardrails/win_compat.py"
+    try:
+        sys.modules["_overlay_trace_schema"] = fake_schema
+        sys.modules["tools.guardrails.win_compat"] = fake_win_compat
+        spec = importlib.util.spec_from_file_location("overlay_eval_runner_foreign_test", SCRIPT_PATH)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        loaded_schema = sys.modules.get("_overlay_trace_schema")
+        loaded_win_compat = sys.modules.get("tools.guardrails.win_compat")
+        assert loaded_schema is not None and loaded_schema is not fake_schema
+        assert loaded_win_compat is not None and loaded_win_compat is not fake_win_compat
+        assert Path(loaded_schema.__file__).resolve() == (REPO_ROOT / "scripts" / "_overlay_trace_schema.py").resolve()
+        assert Path(loaded_win_compat.__file__).resolve() == (
+            REPO_ROOT / "tools" / "guardrails" / "win_compat.py"
+        ).resolve()
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved_modules)
+        sys.path[:] = saved_path

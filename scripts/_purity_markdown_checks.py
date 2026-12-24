@@ -266,7 +266,6 @@ def check_cursor_leakage(
     target_ref: str | None = None,
     object_reader: _GitBatchObjectReader | None = None,
 ) -> CheckResult:
-    """Check 3: Scan skills/, rules/, and agents/ *.md for banned Cursor tokens."""
     try:
         docs = _iter_markdown_docs(repo_root, target_ref, object_reader=object_reader)
     except RuntimeError as exc:
@@ -566,7 +565,6 @@ def check_antigravity_tool_allowlist(
     target_ref: str | None = None,
     object_reader: _GitBatchObjectReader | None = None,
 ) -> CheckResult:
-    """Check 4: Enforce live Antigravity tool allowlist across Layer-2 docs and agents."""
     try:
         docs = _iter_layer2_markdown_docs(
             repo_root, target_ref, object_reader=object_reader

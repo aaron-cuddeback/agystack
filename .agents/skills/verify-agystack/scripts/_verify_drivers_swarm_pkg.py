@@ -316,18 +316,26 @@ def _drive_cloud_swarm_simulation(
     return passed, user_visible, side_effects, "\n".join(lines) + "\n"
 
 
+def _resolve_bash_bin() -> str:
+    bash_bin = shutil.which("bash")
+    if bash_bin is None:
+        raise RuntimeError("bash not found on PATH for package-plugin.sh")
+    return bash_bin
+
+
 def _drive_plugin_packaging(
     scratch_sub: Path,
     guard_dir: Path,
     net_log: Path,
 ) -> tuple[int, dict[str, Any], dict[str, Any], str]:
     env = _guarded_env(guard_dir, net_log)
+    bash_bin = _resolve_bash_bin()
     pkg_script = str(REPO_ROOT / "scripts" / "package-plugin.sh")
     out_dir = scratch_sub / "pkg-out"
     lines: list[str] = []
     passed = 0
 
-    pkg_res = _run(["bash", pkg_script, "--output-dir", str(out_dir)], cwd=REPO_ROOT, env=env)
+    pkg_res = _run([bash_bin, pkg_script, "--output-dir", str(out_dir)], cwd=REPO_ROOT, env=env)
     assert pkg_res.returncode == 0, pkg_res.stdout + pkg_res.stderr
     zips = sorted(out_dir.glob("*.zip"))
     assert len(zips) == 1, f"expected 1 archive in {out_dir}, got {zips}"
@@ -390,7 +398,7 @@ def _drive_plugin_packaging(
     )
     no_agy_env = dict(env)
     no_agy_env["PATH"] = no_agy_path
-    fail_closed_res = _run(["bash", pkg_script, "--test"], cwd=REPO_ROOT, env=no_agy_env)
+    fail_closed_res = _run([bash_bin, pkg_script, "--test"], cwd=REPO_ROOT, env=no_agy_env)
     assert fail_closed_res.returncode != 0, (
         "package-plugin.sh --test unexpectedly passed without agy or waiver"
     )
@@ -424,7 +432,7 @@ def _drive_plugin_packaging(
     )
     waiver_res = _run(
         [
-            "bash",
+            bash_bin,
             pkg_script,
             "--test",
             "--allow-missing-agy",
@@ -448,7 +456,7 @@ def _drive_plugin_packaging(
         os.chmod(fake_agy, 0o755)
     stub_env = dict(env)
     stub_env["PATH"] = f"{fake_bin}{os.pathsep}{no_agy_path}"
-    test_res = _run(["bash", pkg_script, "--test"], cwd=REPO_ROOT, env=stub_env)
+    test_res = _run([bash_bin, pkg_script, "--test"], cwd=REPO_ROOT, env=stub_env)
     assert test_res.returncode == 0, test_res.stdout + test_res.stderr
     lines.append("[package-plugin.sh --test with agy] rc=0")
     passed += 1

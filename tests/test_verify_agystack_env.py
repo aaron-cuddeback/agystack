@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -110,3 +111,42 @@ def test_verify_agystack_uses_gettempdir_and_handles_nt_mode_checks(
     loaded_scratch, loaded_meta = mod._load_meta("demo-win")
     assert loaded_scratch == scratch
     assert loaded_meta["run_id"] == "demo-win"
+
+
+def test_verify_agystack_evicts_foreign_sibling_and_win_compat_modules() -> None:
+    saved_modules = dict(sys.modules)
+    saved_path = list(sys.path)
+    fake_core = types.ModuleType("_verify_drivers_core")
+    fake_core.__file__ = "/tmp/foreign/_verify_drivers_core.py"
+    fake_swarm_pkg = types.ModuleType("_verify_drivers_swarm_pkg")
+    fake_swarm_pkg.__file__ = "/tmp/foreign/_verify_drivers_swarm_pkg.py"
+    fake_win_compat = types.ModuleType("tools.guardrails.win_compat")
+    fake_win_compat.__file__ = "/tmp/foreign/tools/guardrails/win_compat.py"
+    verify_scripts_dir = VERIFY_SCRIPT.parent
+    try:
+        sys.modules["_verify_drivers_core"] = fake_core
+        sys.modules["_verify_drivers_swarm_pkg"] = fake_swarm_pkg
+        sys.modules["tools.guardrails.win_compat"] = fake_win_compat
+        spec = importlib.util.spec_from_file_location("verify_agystack_foreign_test", VERIFY_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        loaded_core = sys.modules.get("_verify_drivers_core")
+        loaded_swarm_pkg = sys.modules.get("_verify_drivers_swarm_pkg")
+        loaded_win_compat = sys.modules.get("tools.guardrails.win_compat")
+        assert loaded_core is not None and loaded_core is not fake_core
+        assert loaded_swarm_pkg is not None and loaded_swarm_pkg is not fake_swarm_pkg
+        assert loaded_win_compat is not None and loaded_win_compat is not fake_win_compat
+        assert Path(loaded_core.__file__).resolve() == (verify_scripts_dir / "_verify_drivers_core.py").resolve()
+        assert Path(loaded_swarm_pkg.__file__).resolve() == (
+            verify_scripts_dir / "_verify_drivers_swarm_pkg.py"
+        ).resolve()
+        assert Path(loaded_win_compat.__file__).resolve() == (
+            REPO_ROOT / "tools" / "guardrails" / "win_compat.py"
+        ).resolve()
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved_modules)
+        sys.path[:] = saved_path

@@ -128,7 +128,6 @@ def verify_constant_model_routing(
     forbidden_paths: Sequence[str] = (),
     workspace_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Verify constant-model adherence, treatment overlay reading, and zero sibling contamination."""
     model_mismatches: list[dict[str, Any]] = []
     contamination_hits: list[dict[str, Any]] = []
     tool_counts: dict[str, int] = {}
