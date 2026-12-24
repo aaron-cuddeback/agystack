@@ -18,10 +18,34 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+_SCRIPTS_DIR_PATH = Path(__file__).resolve().parent
+_SCRIPTS_DIR = str(_SCRIPTS_DIR_PATH)
+for _mod_name in ("_git_sync_common",):
+    _loaded = sys.modules.get(_mod_name)
+    if _loaded is not None:
+        _loaded_file = getattr(_loaded, "__file__", None)
+        _same_dir = False
+        if isinstance(_loaded_file, str) and bool(_loaded_file):
+            try:
+                _same_dir = Path(_loaded_file).resolve().parent == _SCRIPTS_DIR_PATH
+            except (OSError, ValueError):
+                _same_dir = False
+        if not _same_dir:
+            sys.modules.pop(_mod_name, None)
+if _SCRIPTS_DIR in sys.path:
+    sys.path.remove(_SCRIPTS_DIR)
+sys.path.insert(0, _SCRIPTS_DIR)
+
+from _git_sync_common import TRAILER_COMMIT_RE as _TRAILER_COMMIT_RE, run_git, shas_match as _shas_match
+
 FORK_ONLY_PATHS = (
     ".agystack-sync/",
     "scripts/upstream_sync.py",
     "scripts/check_upstream_purity.py",
+    "scripts/_git_sync_common.py",
+    "scripts/_purity_git_objects.py",
+    "scripts/_purity_markdown_checks.py",
+    "scripts/_purity_model_overlay.py",
     ".github/workflows/upstream-sync.yml",
     "tests/test_upstream_sync.py",
     "tests/test_upstream_purity.py",
@@ -46,7 +70,6 @@ _NORMALIZATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _PR_REF_RE = re.compile(r"#(\d+)")
 _SUBJECT_PR_RE = re.compile(r"\(#(\d+)\)\s*$")
-_TRAILER_COMMIT_RE = re.compile(r"^\s*Upstream-Pstack-Commit:\s*([0-9a-fA-F]{7,40})\b", re.IGNORECASE | re.MULTILINE)
 _TRAILER_PR_LINE_RE = re.compile(r"^\s*Upstream-Pstack-PR:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _PULL_URL_PR_RE = re.compile(r"\bpull/(\d+)\b", re.IGNORECASE)
 _BARE_INT_RE = re.compile(r"^\s*(\d+)\b")
@@ -94,15 +117,7 @@ def _run_git(
     check: bool = True,
     extra_config: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-C", str(repo)]
-    for cfg in extra_config:
-        cmd.extend(["-c", cfg])
-    cmd.extend(args)
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if check and proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        raise SyncError(f"git {' '.join(args)} failed in {repo}: {detail}")
-    return proc
+    return run_git(repo, args, check=check, extra_config=extra_config, error_cls=SyncError)
 
 
 def _resolve_repo_root(manifest_path: Path | None = None, repo_arg: str | None = None) -> Path:
@@ -281,14 +296,6 @@ def _extract_upstream_pstack_prs(text: str) -> list[int]:
         for raw in re.findall(r"\d+", group_match.group(0)):
             _add(int(raw))
     return ordered
-
-
-def _shas_match(sha_a: str, sha_b: str) -> bool:
-    a = sha_a.strip().lower()
-    b = sha_b.strip().lower()
-    if len(a) < 7 or len(b) < 7:
-        return False
-    return a.startswith(b) or b.startswith(a)
 
 
 def _git_log_commits(

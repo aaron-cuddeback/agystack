@@ -1,6 +1,10 @@
 /.github/ @aaron-cuddeback
 /scripts/check_upstream_purity.py @aaron-cuddeback
 /scripts/upstream_sync.py @aaron-cuddeback
+/scripts/_git_sync_common.py @aaron-cuddeback
+/scripts/_purity_git_objects.py @aaron-cuddeback
+/scripts/_purity_markdown_checks.py @aaron-cuddeback
+/scripts/_purity_model_overlay.py @aaron-cuddeback
 /scripts/verification_manifest.py @aaron-cuddeback
 /scripts/package-plugin.sh @aaron-cuddeback
 /Makefile @aaron-cuddeback

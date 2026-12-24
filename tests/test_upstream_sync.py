@@ -1159,3 +1159,12 @@ def test_reconcile_untracked_manifest_fast_path_post_commit_rollback(monkeypatch
         )
         assert proc_tracked.returncode != 0
 
+
+def test_extracted_purity_and_sync_modules_are_fork_only():
+    for rel_path in (
+        "scripts/_git_sync_common.py",
+        "scripts/_purity_git_objects.py",
+        "scripts/_purity_markdown_checks.py",
+        "scripts/_purity_model_overlay.py",
+    ):
+        assert upstream_sync.is_fork_only_path(rel_path) is True
