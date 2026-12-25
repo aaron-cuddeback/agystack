@@ -11,6 +11,7 @@ Tests:
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -70,12 +71,13 @@ class TestLiveCloudBidirectional(unittest.TestCase):
             )
             prefix = f"swarm-{cls.session_id}/"
             blobs = messenger.bucket.list_blobs(prefix=prefix)
-            # Delete probe and test objects via gcloud storage rm
-            subprocess.run(
-                ["gcloud", "storage", "rm", "-r", f"gs://{cls.bucket_name}/{prefix}"],
-                capture_output=True,
-                check=False,
-            )
+            gcloud_bin = shutil.which("gcloud")
+            if gcloud_bin:
+                subprocess.run(
+                    [gcloud_bin, "storage", "rm", "-r", f"gs://{cls.bucket_name}/{prefix}"],
+                    capture_output=True,
+                    check=False,
+                )
         except Exception:
             pass
 

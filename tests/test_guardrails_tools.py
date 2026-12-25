@@ -1344,7 +1344,7 @@ def test_policy_exceptions_rejects_symlinked_parent_directory(
     alt_in_repo.mkdir()
     (alt_in_repo / "exceptions.json").write_text(json.dumps(waiver_doc, indent=2) + "\n", encoding="utf-8")
 
-    shutil.rmtree(ledger_path.parent)
+    win_compat.rmtree_force(ledger_path.parent)
     try:
         ledger_path.parent.symlink_to(alt_dir, target_is_directory=True)
     except OSError:

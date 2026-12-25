@@ -9,8 +9,12 @@ from pathlib import Path
 from typing import TypeAlias
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
+for _path in (REPO_ROOT, REPO_ROOT / "scripts"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
 import verification_manifest  # noqa: E402
+from tools.guardrails.win_compat import rmtree_force  # noqa: E402
 
 JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
@@ -401,7 +405,7 @@ def test_formal_symbol_staleness_gates_and_bidirectional_links(tmp_path: Path) -
     extra_dir.mkdir(parents=True, exist_ok=True)
     (extra_dir / "Extra.tla").write_text("---- MODULE Extra ----\n====\n", encoding="utf-8")
     assert "formal-traceability-unregistered-model: formal/unregistered" in _run_manifest(tree, "--check").stderr
-    shutil.rmtree(extra_dir)
+    rmtree_force(extra_dir)
 
     b_path = tree / ".agents/skills/verify-agystack/coverage-manifest.json"
     saved_b = b_path.read_text(encoding="utf-8")
@@ -720,7 +724,7 @@ def test_interrogate_fail_closed_parity_dangling_backlinks_clean_worktree_parent
 
     # 2. Dangling formal_models backlink detected even when formal/ and traceability.json are absent
     dangling_tree = _make_full_fixture(tmp_path / "dangling_formal")
-    shutil.rmtree(dangling_tree / "formal")
+    rmtree_force(dangling_tree / "formal")
     res_dangling = _run_manifest(dangling_tree, "--check")
     assert res_dangling.returncode == 1
     assert "traceability-bidirectional:" in res_dangling.stderr
