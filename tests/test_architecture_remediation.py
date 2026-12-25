@@ -240,7 +240,7 @@ class TestArchitectureRemediation(unittest.TestCase):
         self.assertEqual(parsed[1]["task_index"], 12)
         self.assertIn("Task 12 encountered", parsed[1]["summary"])
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_run_preflight_uses_credential_helper_and_clean_url(self, mock_run, mock_urlopen):
         mock_run.return_value = MagicMock(returncode=0, stdout="HEAD\n")
@@ -676,6 +676,9 @@ class TestArchitectureRemediation(unittest.TestCase):
             "GEMINI_API_KEY": "fake_key",
             "TASK_BRIEF": "Optimize app.py",
         }
+        for key in ("PATH", "SystemRoot", "COMSPEC", "ComSpec", "PATHEXT", "WINDIR"):
+            if key in os.environ:
+                env[key] = os.environ[key]
 
         def fake_clone(repo_url, gh_token, branch_name, repo_dir, base_branch=None):
             # Mirror the worker_repo

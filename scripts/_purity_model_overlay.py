@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib
 import importlib.util
@@ -320,6 +321,217 @@ def _scan_tools_public_safety(
     return violations
 
 
+_AGY_PATH_SCAN_ROOTS: tuple[str, ...] = (
+    "tools",
+    "scripts",
+    "skills/agystack",
+    "skills/setup-agystack",
+    "skills/cloud-swarm",
+    "skills/poteto-mode/scripts/hooks",
+)
+_BOOTSTRAP_SCAN_ROOTS: tuple[str, ...] = (
+    "scripts",
+    "tools",
+    "skills/setup-agystack/scripts",
+    "skills/cloud-swarm/scripts",
+    ".agents/skills/verify-agystack/scripts",
+)
+_HTTP_SAFE_SCAN_ROOTS: tuple[str, ...] = (
+    "tools",
+    "scripts",
+    "skills/cloud-swarm/scripts",
+)
+
+
+def _collect_py_files(
+    repo_root: Path,
+    scan_roots: tuple[str, ...],
+    target_ref: str | None,
+    *,
+    object_reader: _GitBatchObjectReader | None = None,
+) -> list[tuple[str, bytes]]:
+    files: list[tuple[str, bytes]] = []
+    if target_ref is None:
+        for scan_rel in scan_roots:
+            scan_dir = repo_root / scan_rel
+            if (
+                has_symlink_or_junction_component(repo_root, scan_rel)
+                or not scan_dir.is_dir()
+                or is_link_or_junction(scan_dir)
+            ):
+                continue
+            for dirpath, dirnames, filenames in os.walk(scan_dir, followlinks=False):
+                cur = Path(dirpath)
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if d not in {"__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+                    and not is_link_or_junction(cur / d)
+                )
+                for fname in sorted(filenames):
+                    if not fname.endswith(".py"):
+                        continue
+                    fp = cur / fname
+                    if is_link_or_junction(fp) or not fp.is_file():
+                        continue
+                    files.append((fp.relative_to(repo_root).as_posix(), fp.read_bytes()))
+        return files
+
+    proc = _run_git(
+        repo_root,
+        [
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            target_ref,
+            "--",
+            *scan_roots,
+        ],
+        check=False,
+    )
+    if proc.returncode != 0:
+        return files
+    rel_paths = [
+        p
+        for p in sorted(proc.stdout.split("\x00"))
+        if p and p.endswith(".py") and "__pycache__" not in p.split("/")
+    ]
+    with _use_object_reader(repo_root, object_reader) as active_reader:
+        for rel in rel_paths:
+            blob = active_reader.read_blob(target_ref, rel)
+            if blob is not None:
+                files.append((rel, blob))
+    return files
+
+
+def _check_antigravity_paths_source(rel: str, text: str) -> list[str]:
+    if rel.endswith("tools/guardrails/antigravity_paths.py"):
+        return []
+    if ".gemini/antigravity" not in text:
+        return []
+    if "antigravity_paths" in text:
+        return []
+    if "jetski" in text and "antigravity-ide" in text:
+        return []
+    return [
+        f"{_display_path(rel)}: references '.gemini/antigravity' without importing "
+        "tools.guardrails.antigravity_paths or also handling 'antigravity-ide' and 'jetski'"
+    ]
+
+
+def _check_hardcoded_sibling_modules_source(rel: str, text: str) -> list[str]:
+    if "_SIBLING_MODULES" not in text:
+        return []
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError:
+        return []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            val = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            val = node.value
+        else:
+            continue
+        if not isinstance(val, (ast.Tuple, ast.List)):
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name) and target.id == "_SIBLING_MODULES":
+                hits.append(
+                    f"{_display_path(rel)}:{node.lineno}: hardcoded _SIBLING_MODULES tuple; "
+                    "use tools.guardrails.module_bootstrap.evict_foreign_siblings(Path(__file__), repo_root=...)"
+                )
+    return hits
+
+
+def _check_raw_urlopen_source(rel: str, text: str) -> list[str]:
+    if rel.endswith("tools/guardrails/http_safe.py"):
+        return []
+    if "urlopen" not in text:
+        return []
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError:
+        return []
+    urllib_req_aliases: set[str] = set()
+    urllib_aliases: set[str] = set()
+    urlopen_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "urllib.request":
+                    if alias.asname:
+                        urllib_req_aliases.add(alias.asname)
+                    else:
+                        urllib_aliases.add("urllib")
+                elif alias.name == "urllib":
+                    urllib_aliases.add(alias.asname or "urllib")
+        elif isinstance(node, ast.ImportFrom) and node.module == "urllib":
+            for alias in node.names:
+                if alias.name == "request":
+                    urllib_req_aliases.add(alias.asname or "request")
+        elif isinstance(node, ast.ImportFrom) and node.module == "urllib.request":
+            for alias in node.names:
+                if alias.name == "urlopen":
+                    urlopen_aliases.add(alias.asname or "urlopen")
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        is_raw = False
+        if isinstance(node, ast.Attribute) and node.attr == "urlopen":
+            val = node.value
+            if isinstance(val, ast.Name) and val.id in urllib_req_aliases:
+                is_raw = True
+            elif (
+                isinstance(val, ast.Attribute)
+                and val.attr == "request"
+                and isinstance(val.value, ast.Name)
+                and val.value.id in urllib_aliases
+            ):
+                is_raw = True
+        elif isinstance(node, ast.Name) and node.id in urlopen_aliases:
+            is_raw = True
+        if is_raw:
+            hits.append(
+                f"{_display_path(rel)}:{getattr(node, 'lineno', 1)}: raw urllib.request.urlopen "
+                "forbidden; use tools.guardrails.http_safe.urlopen_no_redirect"
+            )
+    return hits
+
+
+def _scan_structural_python_guards(
+    repo_root: Path,
+    target_ref: str | None,
+    *,
+    object_reader: _GitBatchObjectReader | None = None,
+) -> list[str]:
+    violations: list[str] = []
+    all_roots = tuple(dict.fromkeys((*_AGY_PATH_SCAN_ROOTS, *_BOOTSTRAP_SCAN_ROOTS, *_HTTP_SAFE_SCAN_ROOTS)))
+    agy_set = tuple(p.rstrip("/") + "/" for p in _AGY_PATH_SCAN_ROOTS)
+    boot_set = tuple(p.rstrip("/") + "/" for p in _BOOTSTRAP_SCAN_ROOTS)
+    http_set = tuple(p.rstrip("/") + "/" for p in _HTTP_SAFE_SCAN_ROOTS)
+
+    for rel, raw_bytes in _collect_py_files(
+        repo_root, all_roots, target_ref, object_reader=object_reader
+    ):
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if rel.startswith(agy_set):
+            violations.extend(_check_antigravity_paths_source(rel, text))
+        if rel.startswith(boot_set):
+            violations.extend(_check_hardcoded_sibling_modules_source(rel, text))
+        if rel.startswith(http_set):
+            violations.extend(_check_raw_urlopen_source(rel, text))
+    return violations
+
+
 def check_model_and_overlay_purity(
     *,
     repo_root: Path,
@@ -453,6 +665,11 @@ def check_model_and_overlay_purity(
 
     violations.extend(
         _scan_tools_public_safety(
+            repo_root, target_ref, object_reader=object_reader
+        )
+    )
+    violations.extend(
+        _scan_structural_python_guards(
             repo_root, target_ref, object_reader=object_reader
         )
     )

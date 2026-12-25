@@ -26,6 +26,29 @@ import urllib.request
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
+_REPO_ROOT = SCRIPTS_DIR.parents[2]
+if (_REPO_ROOT / "tools" / "guardrails" / "http_safe.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+try:
+    from tools.guardrails.http_safe import urlopen_no_redirect as _urlopen_no_redirect
+except ImportError:
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {newurl}", headers, fp)
+
+        def _reject_redirect(self, req, fp, code, msg, headers):
+            loc = headers.get("Location", "") if hasattr(headers, "get") else ""
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {loc}", headers, fp)
+
+        http_error_301 = _reject_redirect
+        http_error_302 = _reject_redirect
+        http_error_303 = _reject_redirect
+        http_error_307 = _reject_redirect
+        http_error_308 = _reject_redirect
+
+    def _urlopen_no_redirect(req, *, timeout: float = 30.0):
+        return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
 
 from cloud_worker import (
     emit_milestone,
@@ -84,7 +107,7 @@ def probe_vertex_ai(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout):
+        with _urlopen_no_redirect(req, timeout=timeout):
             pass
         print(f"[PASS] Vertex AI credentials and publisher model '{model}' verified in {location} (project: {project}).", flush=True)
         return True

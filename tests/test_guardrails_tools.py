@@ -1922,3 +1922,183 @@ def test_fetch_github_issue_blocks_redirects_without_leaking_bearer_token(
             "example-org", "demo", 19, api_url="https://api.github.com", token="SYNTHETIC_TOKEN"
         )
 
+
+def test_windows_portability_ast_flags_adhoc_isjunction_without_reparse_fallback() -> None:
+    bad_code = (
+        "import os\n"
+        "def is_j(p):\n"
+        "    fn = getattr(os.path, 'isjunction', None)\n"
+        "    return bool(fn(p)) if callable(fn) else False\n"
+        "def unrelated():\n"
+        "    return getattr(os.lstat('.'), 'st_reparse_tag', 0)\n"
+    )
+    violations = windows_portability_ast.scan_source(bad_code, filename="legacy.py")
+    adhoc = [v for v in violations if v.rule == "adhoc_isjunction"]
+    assert len(adhoc) == 1
+    assert "tools.guardrails.win_compat.is_link_or_junction" in adhoc[0].message
+
+    good_code = (
+        "import os\n"
+        "def is_j(p):\n"
+        "    fn = getattr(os.path, 'isjunction', None)\n"
+        "    if callable(fn):\n"
+        "        return bool(fn(p))\n"
+        "    return getattr(os.lstat(p), 'st_reparse_tag', 0) == 0xA0000003\n"
+    )
+    assert [v for v in windows_portability_ast.scan_source(good_code, filename="ok.py") if v.rule == "adhoc_isjunction"] == []
+    assert "formal" in windows_portability_ast.DEFAULT_ROOTS
+    assert "tests" in windows_portability_ast.DEFAULT_ROOTS
+
+
+def test_http_safe_and_ci_oidc_upload_block_redirects_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import email.message
+    import io
+    import json
+    import stat
+    import urllib.request
+    import urllib.response
+
+    from tools.guardrails import ci_oidc_upload, http_safe
+
+    seen_urls: list[str] = []
+    fake_jwt = "aaa.bbb.ccc"
+    mode = {"kind": "ok", "code": 302}
+
+    class FakeHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request):  # type: ignore[override]
+            seen_urls.append(req.full_url)
+            hdrs = email.message.Message()
+            if mode["kind"] == "redirect":
+                hdrs["Location"] = "https://evil.example.test/steal"
+                resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, int(mode["code"]))
+                resp.msg = "Redirect"  # type: ignore[attr-defined]
+                return resp
+            if mode["kind"] == "bad_jwt":
+                resp = urllib.response.addinfourl(
+                    io.BytesIO(json.dumps({"value": "not-a-jwt"}).encode("utf-8")), hdrs, req.full_url, 200
+                )
+                resp.msg = "OK"  # type: ignore[attr-defined]
+                return resp
+            resp = urllib.response.addinfourl(
+                io.BytesIO(json.dumps({"value": fake_jwt}).encode("utf-8")), hdrs, req.full_url, 200
+            )
+            resp.msg = "OK"  # type: ignore[attr-defined]
+            return resp
+
+    real_build_opener = urllib.request.build_opener
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *handlers: real_build_opener(FakeHTTPSHandler(), *handlers),
+    )
+
+    out_hdr = tmp_path / "oidc.hdr"
+    env = {
+        "ACTIONS_ID_TOKEN_REQUEST_URL": "https://issuer.example.test/token?foo=1&audience=old",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "req-tok",
+    }
+    minted = ci_oidc_upload.mint_oidc_header(out_hdr, "demo-aud", environ=env)
+    assert minted == fake_jwt
+    assert seen_urls == ["https://issuer.example.test/token?foo=1&audience=demo-aud"]
+    assert f"::add-mask::{fake_jwt}" in capsys.readouterr().out
+    assert out_hdr.read_text(encoding="utf-8") == f"Authorization: Bearer {fake_jwt}\n"
+    if os.name != "nt":
+        assert stat.S_IMODE(out_hdr.stat().st_mode) == 0o600
+
+    for code in (301, 302, 303, 307, 308):
+        seen_urls.clear()
+        mode.update({"kind": "redirect", "code": code})
+        with pytest.raises(urllib.error.HTTPError, match=f"HTTP {code} redirect"):
+            http_safe.urlopen_no_redirect(urllib.request.Request("https://issuer.example.test/token"))
+        assert seen_urls == ["https://issuer.example.test/token"]
+
+    mode["kind"] = "bad_jwt"
+    with pytest.raises(RuntimeError, match="valid JWT"):
+        ci_oidc_upload.mint_oidc_header(tmp_path / "bad.hdr", "demo-aud", environ=env)
+
+    with pytest.raises(RuntimeError, match="invalid OIDC URL"):
+        ci_oidc_upload.mint_oidc_header(
+            tmp_path / "http.hdr",
+            "demo-aud",
+            environ={
+                "ACTIONS_ID_TOKEN_REQUEST_URL": "http://issuer.example.test/token",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "req-tok",
+            },
+        )
+
+    mode["kind"] = "ok"
+    real_target = tmp_path / "real.hdr"
+    real_target.write_text("keep", encoding="utf-8")
+    sym_out = tmp_path / "sym.hdr"
+    try:
+        os.symlink(real_target, sym_out)
+    except (OSError, NotImplementedError):
+        return
+    with pytest.raises(RuntimeError, match="symlinked output path"):
+        ci_oidc_upload.mint_oidc_header(sym_out, "demo-aud", environ=env)
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    os.symlink(real_dir, sym_parent)
+    with pytest.raises(RuntimeError, match="symlinked parent directory"):
+        ci_oidc_upload.mint_oidc_header(sym_parent / "oidc.hdr", "demo-aud", environ=env)
+    with pytest.raises(RuntimeError, match="symlinked parent directory"):
+        ci_oidc_upload.mint_oidc_header(
+            sym_parent / "nested" / "oidc.hdr", "demo-aud", environ=env
+        )
+
+    assert len(tmp_path.parts) >= 3
+    root_child = Path(tmp_path.anchor) / tmp_path.parts[1]
+    real_is_link = ci_oidc_upload.is_link_or_junction
+
+    def fake_root_child_symlink(path: Path | os.PathLike[str]) -> bool:
+        return Path(path) == root_child or real_is_link(path)
+
+    monkeypatch.setattr(ci_oidc_upload, "is_link_or_junction", fake_root_child_symlink)
+    root_child_out = tmp_path / "allowed_under_root_child_sym.hdr"
+    assert ci_oidc_upload.mint_oidc_header(root_child_out, "demo-aud", environ=env) == fake_jwt
+    assert root_child_out.is_file()
+
+
+def test_ci_oidc_workflows_and_pre_commit_invariants() -> None:
+    import re
+
+    wf_dir = REPO_ROOT / ".github" / "workflows"
+    rw_workflows = sorted(wf_dir.glob("repowise-*.yml"))
+    assert len(rw_workflows) >= 2
+    for wf in rw_workflows:
+        text = wf.read_text(encoding="utf-8")
+        assert "urllib.request.urlopen" not in text, f"raw urlopen in {wf.name}"
+        assert "tools/guardrails/ci_oidc_upload.py mint-oidc" in text, f"missing shared OIDC helper in {wf.name}"
+        timeout_match = re.search(r"upload-(?:evidence|coverage):.*?timeout-minutes:\s*(\d+)", text, re.DOTALL)
+        assert timeout_match is not None, f"missing timeout-minutes in {wf.name}"
+        timeout_s = int(timeout_match.group(1)) * 60
+        sleep_match = re.search(r"sleep\s+(\d+)", text)
+        sleep_s = int(sleep_match.group(1)) if sleep_match else 0
+        retries_match = re.search(r"MAX_RETRIES=(\d+)", text)
+        if retries_match:
+            max_retries = int(retries_match.group(1))
+        else:
+            loop_match = re.search(r"for attempt in ([0-9 ]+);", text)
+            max_retries = len(loop_match.group(1).split()) - 1 if loop_match else 0
+        assert max_retries * sleep_s < timeout_s, f"retry sleep budget exceeds timeout in {wf.name}"
+
+    pre_commit = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+    rendered = bootstrap_guardrails._render_pre_commit_hook(
+        ["tools", "scripts", "skills", ".agents", "formal", "tests"]
+    )
+    for content in (pre_commit, rendered):
+        for token in (
+            "formal tests",
+            "scripts/check_upstream_purity.py",
+            "--fail-on-skip",
+            "scripts/verification_manifest.py",
+            "--check",
+            "Remediation:",
+        ):
+            assert token in content
+
+

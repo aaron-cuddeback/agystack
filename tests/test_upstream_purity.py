@@ -96,13 +96,14 @@ def _init_repo(path: Path) -> None:
     )
     _git(path, "config", "user.name", "Purity Test")
     _git(path, "config", "user.email", "purity-test@example.com")
+    _git(path, "config", "core.autocrlf", "false")
 
 
 def _commit_files(repo: Path, files: dict[str, str], message: str) -> str:
     for rel, content in files.items():
         target = repo / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_text(content, encoding="utf-8", newline="\n")
     _git(repo, "add", *files.keys())
     _git(repo, "commit", "-m", message)
     return _git(repo, "rev-parse", "HEAD")
@@ -292,7 +293,7 @@ def test_fails_on_synthetic_1_byte_fork_edit_to_poteto_mode_uncommitted_and_comm
         original = target.read_text(encoding="utf-8")
 
         # Case 1: Uncommitted 1-byte fork edit.
-        target.write_text(original + " ", encoding="utf-8")
+        target.write_text(original + " ", encoding="utf-8", newline="\n")
         uncommitted_proc = _run_purity("--repo", str(repo), "--json")
         assert uncommitted_proc.returncode != 0
         uncommitted_report = json.loads(uncommitted_proc.stdout)
@@ -372,7 +373,7 @@ def test_skips_history_check_when_base_sha_absent_and_catches_cursor_leakage():
 
         # Inject Cursor token leakage in an adapter skill -> Check 3 fails.
         leaked = repo / "skills" / "agystack" / "SKILL.md"
-        leaked.write_text("Load `.cursor/rules/pstack-models.mdc`.\n", encoding="utf-8")
+        leaked.write_text("Load `.cursor/rules/pstack-models.mdc`.\n", encoding="utf-8", newline="\n")
         leak_proc = _run_purity("--repo", str(repo), "--json")
         assert leak_proc.returncode != 0
         leak_report = json.loads(leak_proc.stdout)
@@ -388,7 +389,7 @@ def test_skips_history_check_when_base_sha_absent_and_catches_cursor_leakage():
         fake_pstack = root / "fake-pstack"
         shutil.copytree(repo / "skills", fake_pstack / "skills")
         (fake_pstack / "skills" / "principle-prove-it-works" / "SKILL.md").write_text(
-            "drifted upstream\n", encoding="utf-8"
+            "drifted upstream\n", encoding="utf-8", newline="\n"
         )
         pstack_proc = _run_purity(
             "--repo", str(repo), "--pstack-dir", str(fake_pstack), "--json"
@@ -435,7 +436,7 @@ def test_merge_commit_pollution_rejected_even_after_approved_port(
     _commit_files(repo, {"README.md": "# Side branch\n"}, "docs: side branch edit")
     _git(repo, "checkout", "main")
     _git(repo, "merge", "--no-ff", "--no-commit", "side-branch")
-    target.write_text(approved_content + "\nsneaky merge edit\n", encoding="utf-8")
+    target.write_text(approved_content + "\nsneaky merge edit\n", encoding="utf-8", newline="\n")
     _git(repo, "add", "skills/poteto-mode/SKILL.md")
     _git(repo, "commit", "-m", "Merge side branch with sneaky edit")
 
@@ -463,7 +464,7 @@ def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_al
         "Use `/goal` with `/schedule` (`create_trigger`).\n"
         "Maintain an active heartbeat schedule (every 60-120s).\n"
         "Stage files in `browser_sandbox/references/mock.png` for `read_file` inspection.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (repo / "agents" / "poteto-agent.md").write_text(
         "---\n"
@@ -471,12 +472,12 @@ def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_al
         "tools: [view_file, replace_file_content, create_trigger, delete_trigger]\n"
         "---\n"
         "Use `create_trigger` and `delete_trigger`.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (repo / "skills" / "why").mkdir(parents=True, exist_ok=True)
     (repo / "skills" / "why" / "SKILL.md").write_text(
         'Frozen Layer-1 file with TimerCondition: "never" and `schedule`.\n',
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
 
     clean_res = check_antigravity_tool_allowlist(repo_root=repo)
@@ -486,12 +487,12 @@ def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_al
     # bare `read_file`, and unknown tools in agents/poteto-agent.md frontmatter.
     (repo / "rules" / "AGENTS.md").write_text(
         'Arm schedule(DurationSeconds: 300, TimerCondition: "never").\n',
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (repo / "skills" / "agystack" / "SKILL.md").write_text(
         "Pair `/goal` with `schedule` and CronExpression.\n"
         "Call `edit_file` and `read_file` directly.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (repo / "agents" / "poteto-agent.md").write_text(
         "---\n"
@@ -499,7 +500,7 @@ def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_al
         "tools: [view_file, phantom_tool]\n"
         "---\n"
         "Body.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
 
     bad_res = check_antigravity_tool_allowlist(repo_root=repo)
@@ -514,8 +515,8 @@ def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_al
 
     # Also test TimerCondition alone, CronExpression alone, multiline frontmatter tools, and git target_ref mode.
     assert "view_file" in ANTIGRAVITY_TOOL_ALLOWLIST
-    (repo / "rules" / "AGENTS.md").write_text('TimerCondition: "never"\n', encoding="utf-8")
-    (repo / "skills" / "agystack" / "SKILL.md").write_text("CronExpression\n", encoding="utf-8")
+    (repo / "rules" / "AGENTS.md").write_text('TimerCondition: "never"\n', encoding="utf-8", newline="\n")
+    (repo / "skills" / "agystack" / "SKILL.md").write_text("CronExpression\n", encoding="utf-8", newline="\n")
     (repo / "agents" / "poteto-agent.md").write_text(
         "---\n"
         "name: poteto-agent\n"
@@ -524,7 +525,7 @@ def test_check_antigravity_tool_allowlist_catches_phantom_tools_and_preserves_al
         "  - bogus_agent_tool\n"
         "---\n"
         "Body.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     sha = _commit_files(
         repo,
@@ -552,7 +553,7 @@ def test_check_antigravity_tool_allowlist_rejects_unclosed_and_duplicate_agent_f
     repo, _, _ = _build_synthetic_repo(tmp_path)
 
     # Empty closed frontmatter and indented scalar lines must still pass.
-    (repo / "agents" / "empty-fm.md").write_text("---\n---\nBody.\n", encoding="utf-8")
+    (repo / "agents" / "empty-fm.md").write_text("---\n---\nBody.\n", encoding="utf-8", newline="\n")
     (repo / "agents" / "nested-ok.md").write_text(
         "---\n"
         "name: nested-ok\n"
@@ -562,7 +563,7 @@ def test_check_antigravity_tool_allowlist_rejects_unclosed_and_duplicate_agent_f
         "tools: [view_file]\n"
         "---\n"
         "Body.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     ok_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert ok_res.status == CheckStatus.PASS, ok_res.violations
@@ -570,7 +571,7 @@ def test_check_antigravity_tool_allowlist_rejects_unclosed_and_duplicate_agent_f
     # (a) Unclosed YAML frontmatter must fail Check 4.
     (repo / "agents" / "unclosed.md").write_text(
         "---\nname: unclosed\ntools: [view_file]\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     unclosed_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert unclosed_res.status == CheckStatus.FAIL
@@ -587,7 +588,7 @@ def test_check_antigravity_tool_allowlist_rejects_unclosed_and_duplicate_agent_f
         "tools: [grep_search]\n"
         "---\n"
         "Body.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     dup_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert dup_res.status == CheckStatus.FAIL
@@ -609,7 +610,7 @@ def test_check_antigravity_tool_allowlist_rejects_unclosed_and_duplicate_agent_f
         "]\n"
         "---\n"
         "Body.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     dup_phantom_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert dup_phantom_res.status == CheckStatus.FAIL
@@ -632,7 +633,7 @@ def test_check_antigravity_tool_allowlist_tightens_browser_sandbox_read_file_gua
     guide.write_text(
         "Stage files in `browser_sandbox/references/mock.png` for `read_file` inspection.\n"
         "Use `read_file` only for `browser` subagent `browser_sandbox` reference staging.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     pass_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert pass_res.status == CheckStatus.PASS, pass_res.violations
@@ -645,7 +646,7 @@ def test_check_antigravity_tool_allowlist_tightens_browser_sandbox_read_file_gua
         "Stage `browser_sandbox/references/a.png` for `read_file` and call `read_file` on `src/app.py`.\n"
         "tools: [read_file]\n"
         "tools: [read_file] # browser_sandbox/references\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     fail_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert fail_res.status == CheckStatus.FAIL
@@ -678,7 +679,7 @@ def test_check_antigravity_tool_allowlist_scans_legacy_mapping_rows_in_antigravi
         "| `AskQuestion` | `ask_question` tool for interactive questions |\n"
         '| `subagent_type: generalPurpose` | `TypeName: "self"` |\n'
         "| `run_in_background: true` | Default. Antigravity subagents run concurrently |\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     clean_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert clean_res.status == CheckStatus.PASS, clean_res.violations
@@ -690,7 +691,7 @@ def test_check_antigravity_tool_allowlist_scans_legacy_mapping_rows_in_antigravi
         '| `subagent_type: bad2` | `TypeName: "self"` with `schedule` |\n'
         "| `AskQuestion` | `ask_question` or `edit_file` |\n"
         "| `run_in_background: true` | Default. Antigravity subagents call `read_file` |\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     bad_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert bad_res.status == CheckStatus.FAIL
@@ -712,7 +713,7 @@ def test_check_antigravity_tool_allowlist_rejects_single_out_of_scope_read_file_
         "Stage images in `browser_sandbox/references` or call `read_file` on `src/app.py`.\n"
         "Stage images in `browser_sandbox/references`, then call `read_file` on `src/app.py`.\n"
         "Use `read_file` on `src/app.py`. Stage images in `browser_sandbox/references`.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     fail_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert fail_res.status == CheckStatus.FAIL
@@ -723,7 +724,7 @@ def test_check_antigravity_tool_allowlist_rejects_single_out_of_scope_read_file_
     # Legitimate single-clause browser_sandbox/references doc and the real repo still pass.
     guide.write_text(
         "Stage files in `browser_sandbox/references/mock.png` for `read_file` inspection.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     pass_res = check_antigravity_tool_allowlist(repo_root=repo)
     assert pass_res.status == CheckStatus.PASS, pass_res.violations
@@ -742,7 +743,7 @@ def test_check_model_and_overlay_purity_catches_drifted_and_missing_models_confi
 
     models_path.write_text(
         original.replace("swarm workers: flash", "swarm workers: pro"),
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     drift_res = check_model_and_overlay_purity(repo_root=repo)
     assert drift_res.status == CheckStatus.FAIL
@@ -753,7 +754,7 @@ def test_check_model_and_overlay_purity_catches_drifted_and_missing_models_confi
 
     models_path.write_text(
         original.replace("swarm workers: flash", "swarm workers: gemini-99-bogus"),
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     invalid_res = check_model_and_overlay_purity(repo_root=repo)
     assert invalid_res.status == CheckStatus.FAIL
@@ -781,7 +782,7 @@ def test_check_model_and_overlay_purity_catches_drifted_setup_presets(
     )
     setup_skill.write_text(
         _render_synthetic_setup_skill(preset2_body=drifted_p2),
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     p2_res = check_model_and_overlay_purity(repo_root=repo)
     assert p2_res.status == CheckStatus.FAIL
@@ -796,7 +797,7 @@ def test_check_model_and_overlay_purity_catches_drifted_setup_presets(
     )
     setup_skill.write_text(
         _render_synthetic_setup_skill(preset1_body=drifted_p1),
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     p1_res = check_model_and_overlay_purity(repo_root=repo)
     assert p1_res.status == CheckStatus.FAIL
@@ -805,7 +806,7 @@ def test_check_model_and_overlay_purity_catches_drifted_setup_presets(
     assert "how explorer" in p1_joined
     assert "--preset universal" in p1_joined
 
-    setup_skill.write_text("# Setup agystack\nNo presets.\n", encoding="utf-8")
+    setup_skill.write_text("# Setup agystack\nNo presets.\n", encoding="utf-8", newline="\n")
     missing_res = check_model_and_overlay_purity(repo_root=repo)
     assert missing_res.status == CheckStatus.FAIL
     assert "missing Preset 1" in "\n".join(missing_res.violations)
@@ -820,22 +821,22 @@ def test_check_model_and_overlay_purity_catches_overlay_leaks_and_stale_model_pr
     (repo / "skills" / "interrogate").mkdir(parents=True, exist_ok=True)
     (repo / "skills" / "interrogate" / "SKILL.md").write_text(
         "Frozen Layer-1 skill translating Gemini 4 effort-suffixed entries to `pro`, `inherit`, `flash`.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
 
     (repo / "rules" / "AGENTS.md").write_text(
         "Keep GEMINI.md aligned with Rule 1 and Rule 3.\n"
         'Write Preset 2 operator overlays and respawn a lone pro worker on Model: "inherit".\n',
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (repo / "docs" / "guide" / "01-setup.md").write_text(
         "Set a role to `auto` and agystack omits the subagent `model` field.\n"
         "Also omits the subagent model field here.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (repo / "skills" / "agystack" / "SKILL.md").write_text(
         "Panel translating Gemini 4 effort-suffixed entries to `pro`, `inherit`, `flash`.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
 
     res = check_model_and_overlay_purity(repo_root=repo)
@@ -877,10 +878,10 @@ def test_check_model_and_overlay_purity_target_ref_reads_committed_blobs_and_rej
         assert bad_ref_res.violations
         assert bad_ref in bad_ref_res.violations[0]
 
-    (repo / "agystack-models.md").write_text("swarm workers: pro\n", encoding="utf-8")
+    (repo / "agystack-models.md").write_text("swarm workers: pro\n", encoding="utf-8", newline="\n")
     (repo / "docs" / "guide").mkdir(parents=True, exist_ok=True)
     (repo / "docs" / "guide" / "01-setup.md").write_text(
-        "agystack omits the subagent `model` field.\n", encoding="utf-8"
+        "agystack omits the subagent `model` field.\n", encoding="utf-8", newline="\n"
     )
     assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.FAIL
     assert (
@@ -932,7 +933,7 @@ def test_check_model_and_overlay_purity_target_ref_loads_committed_setup_runtime
         1,
     )
     assert dirty_setup_runtime != clean_setup_runtime
-    (repo / setup_runtime_rel).write_text(dirty_setup_runtime, encoding="utf-8")
+    (repo / setup_runtime_rel).write_text(dirty_setup_runtime, encoding="utf-8", newline="\n")
 
     # Working tree (target_ref=None) must fail against dirty setup_runtime.py.
     wt_res = check_model_and_overlay_purity(repo_root=repo)
@@ -956,7 +957,7 @@ def test_check_model_and_overlay_purity_target_ref_fails_when_setup_runtime_miss
     # Case 1: setup_runtime.py is absent from HEAD even if an uncommitted copy exists in working tree.
     uncommitted_path = repo / setup_runtime_rel
     uncommitted_path.parent.mkdir(parents=True, exist_ok=True)
-    uncommitted_path.write_text(clean_setup_runtime, encoding="utf-8")
+    uncommitted_path.write_text(clean_setup_runtime, encoding="utf-8", newline="\n")
 
     absent_res = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
     assert absent_res.status == CheckStatus.FAIL
@@ -974,7 +975,7 @@ def test_check_model_and_overlay_purity_target_ref_fails_when_setup_runtime_miss
     _git(repo, "rm", setup_runtime_rel)
     _git(repo, "commit", "-m", "test: remove setup_runtime.py from HEAD")
     uncommitted_path.parent.mkdir(parents=True, exist_ok=True)
-    uncommitted_path.write_text(clean_setup_runtime, encoding="utf-8")
+    uncommitted_path.write_text(clean_setup_runtime, encoding="utf-8", newline="\n")
 
     deleted_res = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
     assert deleted_res.status == CheckStatus.FAIL
@@ -991,7 +992,7 @@ def test_check_antigravity_tool_allowlist_splits_comma_clauses_for_read_file(
     guide.parent.mkdir(parents=True, exist_ok=True)
     guide.write_text(
         "Call read_file on secrets.env, not browser_sandbox/references.\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     res = check_antigravity_tool_allowlist(repo_root=repo)
     assert res.status == CheckStatus.FAIL
@@ -1022,7 +1023,7 @@ def test_root_readme_scanned_by_check_4_and_check_5(tmp_path: Path) -> None:
         "Use `schedule` for `/loop` wakeups.\n"
         "Keep GEMINI.md aligned with Rule 1 and Rule 3.\n"
     )
-    (repo / "README.md").write_text(bad_readme, encoding="utf-8")
+    (repo / "README.md").write_text(bad_readme, encoding="utf-8", newline="\n")
 
     wt_c4 = check_antigravity_tool_allowlist(repo_root=repo)
     assert wt_c4.status == CheckStatus.FAIL
@@ -1065,7 +1066,7 @@ def test_working_tree_check_5_fails_closed_when_setup_runtime_deleted_and_ignore
 
     sr_path.write_text(
         clean_sr.replace('"swarm workers": ["flash"],', '"swarm workers": ["pro"],', 1),
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     edited_res = check_model_and_overlay_purity(repo_root=repo)
     assert edited_res.status == CheckStatus.FAIL
@@ -1126,7 +1127,7 @@ def test_target_ref_check_5_loads_partner_engine_from_target_ref(
     # Dirty partner_engine.py in working tree / CWD must make working tree pass, but --target-ref HEAD must fail.
     dirty_pe = repo / pe_rel
     dirty_pe.parent.mkdir(parents=True, exist_ok=True)
-    dirty_pe.write_text(pe_custom, encoding="utf-8")
+    dirty_pe.write_text(pe_custom, encoding="utf-8", newline="\n")
 
     monkeypatch.chdir(repo)
     assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.PASS
@@ -1141,7 +1142,7 @@ def test_target_ref_check_5_loads_partner_engine_from_target_ref(
         {pe_rel: pe_custom},
         "test: commit custom alias in partner_engine.py",
     )
-    dirty_pe.write_text(pe_orig, encoding="utf-8")
+    dirty_pe.write_text(pe_orig, encoding="utf-8", newline="\n")
 
     assert check_model_and_overlay_purity(repo_root=repo).status == CheckStatus.FAIL
     ref_with_pe = check_model_and_overlay_purity(repo_root=repo, target_ref="HEAD")
@@ -1273,13 +1274,13 @@ def test_batched_fork_pollution_multi_commit_history_missing_blobs_renames_and_t
         "docs(poteto-mode): unapproved edit 2",
     )
 
-    (repo / poteto_rel).write_text(approved_v1, encoding="utf-8")
+    (repo / poteto_rel).write_text(approved_v1, encoding="utf-8", newline="\n")
     _git(repo, "add", poteto_rel)
     _git(repo, "rm", unapproved_rel)
     _git(repo, "commit", "-m", "revert: restore approved poteto-mode and drop unapproved file")
     c4 = _git(repo, "rev-parse", "HEAD")
 
-    (repo / poteto_rel).write_text(approved_v1 + "approved v2\n", encoding="utf-8")
+    (repo / poteto_rel).write_text(approved_v1 + "approved v2\n", encoding="utf-8", newline="\n")
     _git(repo, "add", poteto_rel)
     _git(repo, "rm", new_guide_rel)
     _git(
@@ -1315,7 +1316,7 @@ def test_batched_fork_pollution_multi_commit_history_missing_blobs_renames_and_t
     c6_text = "\n".join(c6_res.violations)
     assert f"skills/statechart/RENAMED.md: modified in commit(s) {c6[:12]}" in c6_text
 
-    (repo / poteto_rel).write_text("dirty working tree\n", encoding="utf-8")
+    (repo / poteto_rel).write_text("dirty working tree\n", encoding="utf-8", newline="\n")
     assert check_fork_pollution(repo_root=repo, manifest=manifest).status == CheckStatus.FAIL
     assert check_fork_pollution(repo_root=repo, manifest=manifest, target_ref=c5).status == CheckStatus.PASS
 
@@ -1342,7 +1343,7 @@ def test_pstack_base_parity_and_markdown_scanners_preserve_crlf_under_target_ref
     hashes_doc["files"][principle_rel] = hashlib.sha256(crlf_principle).hexdigest()
 
     (repo / principle_rel).write_bytes(crlf_principle)
-    hashes_path.write_text(json.dumps(hashes_doc, indent=2) + "\n", encoding="utf-8")
+    hashes_path.write_text(json.dumps(hashes_doc, indent=2) + "\n", encoding="utf-8", newline="\n")
     (repo / "README.md").write_bytes(b"# agystack\r\n\r\nClean CRLF readme.\r\n")
     (repo / "rules" / "AGENTS.md").write_bytes(b"# Rules\r\nClean CRLF rules.\r\n")
     _git(repo, "add", principle_rel, ".agystack-sync/pstack_base_hashes.json", "README.md", "rules/AGENTS.md")
@@ -1422,6 +1423,10 @@ def test_pstack_base_parity_and_markdown_scanners_preserve_crlf_under_target_ref
     ]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX non-UTF-8 byte paths are unsupported on Windows",
+)
 def test_non_utf8_git_path_fails_closed_across_fork_and_markdown_checks(
     tmp_path: Path,
 ) -> None:
@@ -1554,7 +1559,7 @@ def test_unreadable_blobs_fail_closed_in_fork_and_target_ref_scans(
     )
     base_sha = manifest["agystack_sha"]
     skill_rel = "skills/poteto-mode/SKILL.md"
-    (repo / skill_rel).write_text("unapproved change\n", encoding="utf-8")
+    (repo / skill_rel).write_text("unapproved change\n", encoding="utf-8", newline="\n")
     _git(repo, "add", skill_rel)
     _git(repo, "commit", "-m", "test: unapproved edit for unreadable blob guard")
     changed_sha = _git(repo, "rev-parse", "HEAD")
@@ -1618,7 +1623,7 @@ def test_commit_control_chars_and_git_trace_do_not_bypass_or_deadlock(
     ported_sha = manifest["ported_pstack_commits"][0]["sha"]
     skill_rel = "skills/poteto-mode/SKILL.md"
 
-    (repo / skill_rel).write_text("unapproved body with ctrl msg\n", encoding="utf-8")
+    (repo / skill_rel).write_text("unapproved body with ctrl msg\n", encoding="utf-8", newline="\n")
     _git(repo, "add", skill_rel)
     _git(
         repo,
@@ -1628,7 +1633,7 @@ def test_commit_control_chars_and_git_trace_do_not_bypass_or_deadlock(
     )
     unapproved_sha = _git(repo, "rev-parse", "HEAD")
 
-    (repo / skill_rel).write_text("later approved-looking edit\n", encoding="utf-8")
+    (repo / skill_rel).write_text("later approved-looking edit\n", encoding="utf-8", newline="\n")
     _git(repo, "add", skill_rel)
     _git(
         repo,
@@ -1690,3 +1695,88 @@ def test_check_upstream_purity_evicts_foreign_sibling_and_win_compat_modules() -
         sys.modules.clear()
         sys.modules.update(saved_modules)
         sys.path[:] = saved_path
+
+
+def test_hooks_prefix_exempt_from_fork_pollution_guard() -> None:
+    from _purity_git_objects import EXEMPT_SKILL_PREFIXES, is_exempt_skill_path
+
+    assert "skills/poteto-mode/scripts/hooks/" in EXEMPT_SKILL_PREFIXES
+    assert is_exempt_skill_path("skills/poteto-mode/scripts/hooks/pre_tool_delegation.py") is True
+    assert is_exempt_skill_path("skills/poteto-mode/SKILL.md") is False
+
+
+def test_ag1_ag3_ag4_structural_guards_catch_past_mistakes() -> None:
+    from _purity_model_overlay import (
+        _check_antigravity_paths_source,
+        _check_hardcoded_sibling_modules_source,
+        _check_raw_urlopen_source,
+    )
+
+    past_ag1 = 'if ".gemini/antigravity/brain" in clean_path or ".antigravity/brain" in clean_path:\n    pass\n'
+    ag1_hits = _check_antigravity_paths_source(
+        "skills/poteto-mode/scripts/hooks/pre_tool_delegation.py", past_ag1
+    )
+    assert len(ag1_hits) == 1
+    assert "jetski" in ag1_hits[0] and "antigravity_paths" in ag1_hits[0]
+    assert _check_antigravity_paths_source(
+        "tools/guardrails/antigravity_paths.py", past_ag1
+    ) == []
+    assert _check_antigravity_paths_source(
+        "skills/x/a.py", "from tools.guardrails.antigravity_paths import is_brain_store_path\n# .gemini/antigravity\n"
+    ) == []
+
+    past_ag3 = '_SIBLING_MODULES = ("_git_sync_common",)\n'
+    ag3_hits = _check_hardcoded_sibling_modules_source("scripts/upstream_sync.py", past_ag3)
+    assert len(ag3_hits) == 1
+    assert "evict_foreign_siblings" in ag3_hits[0]
+    assert _check_hardcoded_sibling_modules_source(
+        "scripts/upstream_sync.py", "_mb_mod.evict_foreign_siblings(Path(__file__), repo_root=root)\n"
+    ) == []
+
+    past_ag4_attr = "import urllib.request\nwith urllib.request.urlopen(req, timeout=30) as resp:\n    pass\n"
+    ag4_hits = _check_raw_urlopen_source("tools/guardrails/kms_sign_ci.py", past_ag4_attr)
+    assert len(ag4_hits) == 1
+    assert "urlopen_no_redirect" in ag4_hits[0]
+    past_ag4_from = "from urllib.request import urlopen as uo\nuo(req)\n"
+    assert len(_check_raw_urlopen_source("scripts/bad.py", past_ag4_from)) == 1
+    assert _check_raw_urlopen_source("tools/guardrails/http_safe.py", past_ag4_attr) == []
+    assert _check_raw_urlopen_source(
+        "tools/guardrails/kms_sign_ci.py",
+        "import urllib.request\nfrom tools.guardrails.http_safe import urlopen_no_redirect\nurlopen_no_redirect(req)\n",
+    ) == []
+
+
+def test_module_bootstrap_evicts_dynamic_siblings_and_foreign_namespace_tools(
+    tmp_path: Path,
+) -> None:
+    from tools.guardrails.module_bootstrap import evict_foreign_siblings
+
+    entry_dir = tmp_path / "scripts"
+    entry_dir.mkdir()
+    entry = entry_dir / "cli_main.py"
+    entry.write_text("", encoding="utf-8", newline="\n")
+    (entry_dir / "_dynamic_peer.py").write_text("", encoding="utf-8", newline="\n")
+    foreign_peer = types.ModuleType("_dynamic_peer")
+    foreign_peer.__file__ = "/tmp/other-checkout/_dynamic_peer.py"
+    foreign_ns_tools = types.ModuleType("tools")
+    foreign_ns_tools.__path__ = ["/tmp/other-checkout/tools"]
+    foreign_sub = types.ModuleType("tools.guardrails.win_compat")
+    foreign_sub.__file__ = "/tmp/other-checkout/tools/guardrails/win_compat.py"
+
+    saved_modules = dict(sys.modules)
+    saved_path = list(sys.path)
+    try:
+        sys.modules["_dynamic_peer"] = foreign_peer
+        sys.modules["tools"] = foreign_ns_tools
+        sys.modules["tools.guardrails.win_compat"] = foreign_sub
+        evict_foreign_siblings(entry, repo_root=tmp_path)
+        assert "_dynamic_peer" not in sys.modules
+        assert "tools" not in sys.modules
+        assert "tools.guardrails.win_compat" not in sys.modules
+        assert sys.path[0] == str(entry_dir.resolve())
+        assert sys.path[1] == str(tmp_path.resolve())
+    finally:
+        sys.modules.clear()
+        sys.modules.update(saved_modules)
+        sys.path[:] = saved_path
+

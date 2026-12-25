@@ -1,14 +1,34 @@
 import json
 import re
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import zipfile
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _has_working_bash() -> bool:
+    bash = shutil.which("bash")
+    if not bash:
+        return False
+    try:
+        proc = subprocess.run(
+            [bash, "-c", "true"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def test_plugin_manifest_structure():
@@ -93,6 +113,10 @@ def test_example_configs_and_hook_paths():
     assert len(referenced_scripts) > 0, "Expected at least one hook script in hooks.json.example"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or not _has_working_bash(),
+    reason="package-plugin.sh requires POSIX bash (WSL launcher stub lacks a distro on Windows CI)",
+)
 def test_packaging_archive_invariants():
     manifest = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
     expected_name = f"{manifest['name']}-{manifest['version']}.zip"

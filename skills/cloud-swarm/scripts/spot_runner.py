@@ -14,7 +14,9 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -298,6 +300,32 @@ systemd-run --unit=agystack-spot-job.service \
 """
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        if (repo_root / "tools" / "guardrails" / "win_compat.py").is_file():
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            from tools.guardrails.win_compat import is_link_or_junction
+
+            return bool(is_link_or_junction(path))
+    except Exception:
+        pass
+    try:
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and bool(is_junc(path)):
+            return True
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        return bool(
+            getattr(st, "st_reparse_tag", 0)
+            == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def build_spot_create_command(
     config: SpotBootConfig,
     *,
@@ -313,7 +341,7 @@ def build_spot_create_command(
     if any(ch in path_str for ch in (",", "\n", "\r")):
         raise ValueError(f"startup_script_file contains forbidden delimiter characters: {path_str!r}")
     script_path = Path(path_str)
-    if script_path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(script_path)):
+    if _is_link_or_junction(script_path):
         raise ValueError(f"startup_script_file must not be a symlink or junction: {path_str!r}")
     exe = gcloud_bin or shutil.which("gcloud") or "gcloud"
     cmd = [

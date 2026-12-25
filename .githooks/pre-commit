@@ -35,7 +35,7 @@ run_py() {
 }
 
 if [ -f "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" ]; then
-    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots tools scripts skills .agents
+    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots tools scripts skills .agents formal tests
 fi
 
 if [ -f "$REPO_ROOT/tools/guardrails/policy_exceptions.py" ] && [ -f "$REPO_ROOT/policy/exceptions.json" ]; then
@@ -45,5 +45,19 @@ fi
 if [ -f "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" ]; then
     if [ -d "$REPO_ROOT/formal/lib" ] || [ -d "$REPO_ROOT/h2f/formal/lib" ]; then
         run_py "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" --target-root "$REPO_ROOT" --check
+    fi
+fi
+
+if [ -f "$REPO_ROOT/scripts/check_upstream_purity.py" ]; then
+    if ! run_py "$REPO_ROOT/scripts/check_upstream_purity.py" --repo "$REPO_ROOT" --fail-on-skip; then
+        echo "Remediation: fix reported purity violation(s) and re-run python3 scripts/check_upstream_purity.py --fail-on-skip" >&2
+        exit 1
+    fi
+fi
+
+if [ -f "$REPO_ROOT/scripts/verification_manifest.py" ]; then
+    if ! run_py "$REPO_ROOT/scripts/verification_manifest.py" --check; then
+        echo "Remediation: re-run affected verify_agystack.py drives, then run uv run python scripts/verification_manifest.py --update --proof <proof.json>" >&2
+        exit 1
     fi
 fi

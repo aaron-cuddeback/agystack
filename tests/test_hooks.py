@@ -1393,6 +1393,105 @@ class TestPreToolModelPolicyHook(unittest.TestCase):
             self.assertIn("Invalid agystack-models.md configuration", parsed_missing.get("reason", ""))
 
 
+class TestPreToolDelegationBrainStorePaths(unittest.TestCase):
+    def test_allows_non_markdown_write_in_all_brain_stores(self):
+        script = REPO_ROOT / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_delegation.py"
+        hundred_lines = "\n".join(f"x_{i} = {i}" for i in range(100)) + "\n"
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("ANTIGRAVITY_SUBAGENT_ID", "SUBAGENT", "IS_SUBAGENT", "CLOUD_RUN_TASK_INDEX", "CI", "NON_INTERACTIVE", "USER_OVERRIDE", "DIRECT_EXECUTION", "NO_SUBAGENTS")
+        }
+        for target in (
+            "/tmp/fake-home/.gemini/antigravity/brain/v1/default/conv/scratch/helper.py",
+            "/tmp/fake-home/.gemini/antigravity-ide/brain/v1/default/conv/scratch/helper.py",
+            "/tmp/fake-home/.gemini/jetski/brain/v1/default/conv/scratch/helper.py",
+            "/tmp/fake-home/.antigravity/brain/v1/default/conv/scratch/helper.py",
+        ):
+            payload = {
+                "toolCall": {
+                    "name": "write_to_file",
+                    "args": {"TargetFile": target, "CodeContent": hundred_lines},
+                }
+            }
+            proc = subprocess.run(
+                [sys.executable, str(script)],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout.strip()), {}, f"unexpected block for {target}")
+
+        non_brain_payload = {
+            "toolCall": {
+                "name": "write_to_file",
+                "args": {"TargetFile": "/tmp/fake-home/project/app.py", "CodeContent": hundred_lines},
+            }
+        }
+        proc_block = subprocess.run(
+            [sys.executable, str(script)],
+            input=json.dumps(non_brain_payload),
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(proc_block.returncode, 0, proc_block.stderr)
+        self.assertEqual(json.loads(proc_block.stdout.strip()).get("decision"), "force_ask")
+
+    def test_rejects_brain_store_traversal_and_non_rooted_paths(self):
+        from tools.guardrails.antigravity_paths import is_brain_store_path
+
+        script = REPO_ROOT / "skills" / "poteto-mode" / "scripts" / "hooks" / "pre_tool_delegation.py"
+        hundred_lines = "\n".join(f"x_{i} = {i}" for i in range(100)) + "\n"
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("ANTIGRAVITY_SUBAGENT_ID", "SUBAGENT", "IS_SUBAGENT", "CLOUD_RUN_TASK_INDEX", "CI", "NON_INTERACTIVE", "USER_OVERRIDE", "DIRECT_EXECUTION", "NO_SUBAGENTS")
+        }
+        self.assertTrue(is_brain_store_path("~/.gemini/jetski/brain/conv/scratch/helper.py"))
+        self.assertTrue(is_brain_store_path(r"C:\Users\demo\.gemini\jetski\brain\conv\scratch\helper.py"))
+        self.assertFalse(is_brain_store_path(r"C:\Users\demo\.gemini\jetski\brain\..\..\repo\hack.py"))
+
+        traversal_targets = (
+            "~/.gemini/jetski/brain/../../repo/hack.py",
+            "/tmp/fake-home/.gemini/jetski/brain/../../repo/hack.py",
+            "/tmp/fake-home/.gemini/antigravity/brain/../../../etc/passwd.py",
+            "/tmp/fake-home/.gemini/jetski/brain_evil/hack.py",
+            "relative/.gemini/jetski/brain/hack.py",
+            ".gemini/jetski/brain/hack.py",
+        )
+        with tempfile.TemporaryDirectory() as standalone_dir:
+            standalone_script = Path(standalone_dir) / "pre_tool_delegation.py"
+            standalone_script.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+            for target in traversal_targets:
+                self.assertFalse(is_brain_store_path(target), f"should reject {target}")
+                payload = {
+                    "toolCall": {
+                        "name": "write_to_file",
+                        "args": {"TargetFile": target, "CodeContent": hundred_lines},
+                    }
+                }
+                for candidate_script in (script, standalone_script):
+                    proc = subprocess.run(
+                        [sys.executable, str(candidate_script)],
+                        input=json.dumps(payload),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        env=env,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(
+                        json.loads(proc.stdout.strip()).get("decision"),
+                        "force_ask",
+                        f"traversal bypassed {candidate_script} for {target}",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -102,6 +102,13 @@ else
 fi
 
 if [ "${print_jar_only}" -eq 1 ]; then
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then
+        jar="$(cygpath -m "${jar}")"
+      fi
+      ;;
+  esac
   printf '%s\n' "${jar}"
   exit 0
 fi

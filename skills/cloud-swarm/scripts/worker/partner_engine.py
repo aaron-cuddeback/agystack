@@ -19,6 +19,30 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .execution import ExecutionLimits, evaluate_agent_status as _evaluate_agent_status, exhaustion_result, limits_for_task, run_bounded_shell, scrub_credentials
 
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+if (_REPO_ROOT / "tools" / "guardrails" / "http_safe.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+try:
+    from tools.guardrails.http_safe import urlopen_no_redirect as _urlopen_no_redirect
+except ImportError:
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {newurl}", headers, fp)
+
+        def _reject_redirect(self, req, fp, code, msg, headers):
+            loc = headers.get("Location", "") if hasattr(headers, "get") else ""
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {loc}", headers, fp)
+
+        http_error_301 = _reject_redirect
+        http_error_302 = _reject_redirect
+        http_error_303 = _reject_redirect
+        http_error_307 = _reject_redirect
+        http_error_308 = _reject_redirect
+
+    def _urlopen_no_redirect(req, *, timeout: float = 30.0):
+        return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
 try:
     from pre_tool_safety import evaluate_safety
 except ImportError:
@@ -1253,7 +1277,7 @@ def execute_openai_compat_agent(
         {"role": "user", "content": task_brief},
     ]
     tools_payload = _openai_compat_tools()
-    opener = urlopen_fn if urlopen_fn is not None else urllib.request.urlopen
+    opener = urlopen_fn if urlopen_fn is not None else _urlopen_no_redirect
     max_turns = limits.max_agent_turns
     consumed = 0
     last_tool = ""

@@ -8,29 +8,57 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import stat
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+_REPO_ROOT = SCRIPT_DIR.parents[2]
+if (_REPO_ROOT / "tools" / "guardrails" / "win_compat.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 try:
     from worker.execution import CREDENTIAL_PATTERNS
 except ImportError:
     CREDENTIAL_PATTERNS = []
 
+try:
+    from tools.guardrails.http_safe import urlopen_no_redirect as _urlopen_no_redirect
+    from tools.guardrails.win_compat import is_link_or_junction as _is_link_or_junction
+except ImportError:
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {newurl}", headers, fp)
 
-def _is_junction(path: Path) -> bool:
-    if os.name == "nt":
-        is_junc = getattr(os.path, "isjunction", None)
-        if callable(is_junc):
-            return bool(is_junc(path))
-    return False
+        def _reject_redirect(self, req, fp, code, msg, headers):
+            loc = headers.get("Location", "") if hasattr(headers, "get") else ""
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {loc}", headers, fp)
 
+        http_error_301 = _reject_redirect
+        http_error_302 = _reject_redirect
+        http_error_303 = _reject_redirect
+        http_error_307 = _reject_redirect
+        http_error_308 = _reject_redirect
 
-def _is_link_or_junction(path: Path) -> bool:
-    return path.is_symlink() or _is_junction(path)
+    def _urlopen_no_redirect(req, *, timeout: float = 30.0):
+        return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
+    def _is_link_or_junction(path: Path) -> bool:
+        try:
+            is_junc = getattr(os.path, "isjunction", None)
+            if callable(is_junc) and bool(is_junc(path)):
+                return True
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                return True
+            return bool(
+                getattr(st, "st_reparse_tag", 0)
+                == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+            )
+        except (OSError, ValueError):
+            return False
 
 
 def is_sensitive_path(path: Path, root: Path) -> bool:
@@ -136,7 +164,7 @@ def get_oauth_token() -> Optional[str]:
             "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
             headers={"Metadata-Flavor": "Google"},
         )
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
+        with _urlopen_no_redirect(req, timeout=1.5) as resp:
             if resp.status == 200:
                 payload = json.loads(resp.read().decode("utf-8"))
                 token = payload.get("access_token")
@@ -235,7 +263,7 @@ def upload_to_gcs(
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _urlopen_no_redirect(req, timeout=30) as resp:
             return 200 <= resp.status < 300
     except Exception as exc:
         print(
@@ -296,7 +324,7 @@ def upload_artifact(
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _urlopen_no_redirect(req, timeout=30) as resp:
                 if 200 <= resp.status < 300:
                     return True
         except Exception:

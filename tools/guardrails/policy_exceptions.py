@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.guardrails.http_safe import urlopen_no_redirect
 from tools.guardrails.win_compat import is_link_or_junction
 
 SCHEMA_VERSION = 1
@@ -631,50 +632,6 @@ def _read_git_base_ledger(repo_root: Path, base_ref: str, rel_path: str) -> obje
         raise ValueError(f"invalid base exceptions JSON at {base_ref}:{rel_path}: {exc}") from exc
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail closed on all HTTP 3xx redirects so Bearer tokens never follow redirects."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: object,
-        code: int,
-        msg: str,
-        headers: object,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"refusing HTTP {code} redirect to {newurl}",
-            headers,  # type: ignore[arg-type]
-            fp,  # type: ignore[arg-type]
-        )
-
-    def _reject_redirect(
-        self,
-        req: urllib.request.Request,
-        fp: object,
-        code: int,
-        msg: str,
-        headers: object,
-    ) -> object:
-        location = headers.get("Location", "") if hasattr(headers, "get") else ""
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"refusing HTTP {code} redirect to {location}",
-            headers,  # type: ignore[arg-type]
-            fp,  # type: ignore[arg-type]
-        )
-
-    http_error_301 = _reject_redirect
-    http_error_302 = _reject_redirect
-    http_error_303 = _reject_redirect
-    http_error_307 = _reject_redirect
-    http_error_308 = _reject_redirect
-
-
 def _fetch_github_issue(
     owner: str,
     repo: str,
@@ -696,9 +653,8 @@ def _fetch_github_issue(
         },
         method="GET",
     )
-    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if isinstance(status, int) and 300 <= status < 400:
                 raise ValueError(

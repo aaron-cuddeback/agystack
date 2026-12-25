@@ -38,3 +38,14 @@ Enforce strict separation between coordination and code execution:
 3. **Browser Tools (`browser_subagent`):** Use strictly for live UI interaction, DOM layout, CSS, and visual screenshots.
 
 Per-role models resolve from `.agents/plugins/agystack/agystack-models.md` or `~/.gemini/config/plugins/agystack/agystack-models.md` via `setup_runtime.py --resolve-models`; `/setup-agystack` writes that file.
+
+## Structural Guardrails
+
+| Invariant | Enforcer |
+| --- | --- |
+| Canonical Antigravity appDataDir and brain-store paths (`antigravity`, `antigravity-ide`, `jetski`) | `tools/guardrails/antigravity_paths.py` and `scripts/check_upstream_purity.py` |
+| Windows portability AST checks including `formal/`, `tests/`, and Python 3.11 `st_reparse_tag` fallback | `tools/guardrails/windows_portability_ast.py` and `tools/guardrails/win_compat.py` |
+| Dynamic sibling and `tools.guardrails` module eviction in multi-file CLI entrypoints | `tools/guardrails/module_bootstrap.py` and `scripts/check_upstream_purity.py` |
+| Redirect-blocking HTTP requests and symlink-safe atomic CI OIDC header minting | `tools/guardrails/http_safe.py`, `tools/guardrails/ci_oidc_upload.py`, and `scripts/check_upstream_purity.py` |
+| Upstream purity, formal runner parity, and fresh verification manifests before commit | `.githooks/pre-commit`, `scripts/check_upstream_purity.py`, and `scripts/verification_manifest.py` |
+

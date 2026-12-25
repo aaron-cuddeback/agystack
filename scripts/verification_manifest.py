@@ -16,16 +16,32 @@ from collections.abc import Mapping, Sequence, Set as AbstractSet
 from pathlib import Path
 from typing import TypeAlias
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if (REPO_ROOT / "tools" / "guardrails" / "win_compat.py").is_file() and str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 try:
     from tools.guardrails.win_compat import atomic_replace, is_link_or_junction
 except ImportError:
+    import stat
     import time
 
     def is_junction(path: Path) -> bool:
         if os.name == "nt":
             is_junc = getattr(os.path, "isjunction", None)
             if callable(is_junc):
-                return bool(is_junc(path))
+                try:
+                    return bool(is_junc(path))
+                except (OSError, ValueError):
+                    return False
+            try:
+                st = os.lstat(path)
+                return bool(
+                    getattr(st, "st_reparse_tag", 0)
+                    == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+                )
+            except (OSError, ValueError):
+                return False
         return False
 
     def is_link_or_junction(path: Path) -> bool:
@@ -41,8 +57,6 @@ except ImportError:
                 if os.name != "nt" or attempt >= attempts - 1:
                     raise
                 time.sleep(0.05 * (attempt + 1))
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 BEHAVIORAL_MANIFEST_REL = ".agents/skills/verify-agystack/coverage-manifest.json"
 FORMAL_TRACEABILITY_REL = "formal/traceability.json"

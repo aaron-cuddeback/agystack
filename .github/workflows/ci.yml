@@ -325,6 +325,9 @@ jobs:
       issues: read
 
     steps:
+      - name: Disable Git CRLF conversion for exact-byte parity checks
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -357,7 +360,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          uv run python -s tools/guardrails/windows_portability_ast.py --repo-root . --roots tools scripts skills .agents
+          uv run python -s tools/guardrails/windows_portability_ast.py --repo-root . --roots tools scripts skills .agents formal tests
           EXC_ARGS=(--file policy/exceptions.json --repo-root . --expected-repo "$GITHUB_REPOSITORY" --verify-github-issues)
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if [ -z "$PR_BASE_SHA" ]; then
@@ -377,7 +380,7 @@ jobs:
 
       - name: Run Windows-compatible Python tests
         run: |
-          uv run pytest -v --timeout=60 tests/test_antigravity_invariants.py tests/test_hooks.py tests/test_setup_runtime.py tests/test_container_spec.py tests/test_cloud_preflight_and_worker.py tests/test_wave3_cloud_and_setup.py tests/test_guardrails_tools.py -k "not test_package_plugin_sh"
+          uv run pytest -v --timeout=60 tests/ -k "not test_package_plugin_sh"
 
   guardrails:
     permissions:
@@ -388,7 +391,7 @@ jobs:
     with:
       guardrails_ref: ""
       run_portability: true
-      portability_roots: "tools scripts skills .agents"
+      portability_roots: "tools scripts skills .agents formal tests"
       check_formal_sync: true
       exceptions_file: "policy/exceptions.json"
       verify_github_issues: true

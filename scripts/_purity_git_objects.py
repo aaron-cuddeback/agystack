@@ -25,7 +25,10 @@ AGYSTACK_ONLY_SKILLS = frozenset(
 EXEMPT_SKILL_FILES = frozenset(
     {"skills/poteto-mode/references/antigravity-tools.md"}
 )
-EXEMPT_SKILL_PREFIXES = ("skills/poteto-mode/scripts/watch-pr/",)
+EXEMPT_SKILL_PREFIXES = (
+    "skills/poteto-mode/scripts/watch-pr/",
+    "skills/poteto-mode/scripts/hooks/",
+)
 _LAYER2_SKILL_TOP_DIRS = AGYSTACK_ONLY_SKILLS | frozenset(
     p.split("/")[1]
     for p in (*EXEMPT_SKILL_FILES, *EXEMPT_SKILL_PREFIXES)

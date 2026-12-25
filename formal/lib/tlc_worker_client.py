@@ -21,6 +21,17 @@ from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tools.guardrails.win_compat import (  # noqa: E402
+    atomic_replace,
+    current_uid_or_none,
+    is_link_or_junction,
+    rmtree_force,
+)
+
 EXPECTED_TLA_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 DEFAULT_MAX_REQUESTS = 25
 DEFAULT_IDLE_SECONDS = 120
@@ -70,7 +81,9 @@ def is_worker_supported(
     env: Mapping[str, str] | None = None,
 ) -> bool:
     plat = sys.platform if platform is None else platform
-    if not plat.startswith("linux") or not hasattr(socket, "AF_UNIX"):
+    if not plat.startswith("linux"):
+        return False
+    if platform is None and not hasattr(socket, "AF_UNIX"):
         return False
     if is_ci_env(env):
         return False
@@ -248,9 +261,10 @@ def _is_trusted_ancestor_symlink(path: Path) -> bool:
         return False
     if not stat.S_ISLNK(lst.st_mode):
         return True
-    if sys.platform == "win32" or os.name != "posix":
+    uid = current_uid_or_none()
+    if uid is None:
         return True
-    trusted_uids = {0, os.getuid()}
+    trusted_uids = {0, uid}
     if lst.st_uid not in trusted_uids:
         return False
     try:
@@ -451,7 +465,7 @@ def ensure_runner_compiled(
             os.rename(build_dir, target_dir)
         except OSError:
             if _check_compiled_dir(target_dir, source_sha256):
-                shutil.rmtree(build_dir, ignore_errors=True)
+                rmtree_force(build_dir, ignore_errors=True)
                 return target_dir
             _validate_private_dir(target_dir)
             stale_dir = Path(tempfile.mkdtemp(prefix=".stale-", dir=str(cache_root)))
@@ -464,22 +478,22 @@ def ensure_runner_compiled(
                 os.rename(build_dir, target_dir)
             except OSError:
                 if _check_compiled_dir(target_dir, source_sha256):
-                    shutil.rmtree(build_dir, ignore_errors=True)
+                    rmtree_force(build_dir, ignore_errors=True)
                     return target_dir
                 raise
             finally:
-                shutil.rmtree(stale_dir, ignore_errors=True)
+                rmtree_force(stale_dir, ignore_errors=True)
         if not _check_compiled_dir(target_dir, source_sha256):
             raise WorkerUnavailableError(f"compiled cache verification failed for {target_dir}")
         return target_dir
     except WorkerUnavailableError:
-        shutil.rmtree(build_dir, ignore_errors=True)
+        rmtree_force(build_dir, ignore_errors=True)
         raise
     except (OSError, subprocess.SubprocessError) as exc:
-        shutil.rmtree(build_dir, ignore_errors=True)
+        rmtree_force(build_dir, ignore_errors=True)
         raise WorkerUnavailableError(f"runner compilation failed: {exc}") from exc
     except Exception:
-        shutil.rmtree(build_dir, ignore_errors=True)
+        rmtree_force(build_dir, ignore_errors=True)
         raise
 
 
@@ -569,7 +583,7 @@ def _write_pid_file(pid_file: Path, pid: int) -> None:
             tmp_path = Path(handle.name)
             handle.write(f"{pid}\n")
             handle.flush()
-        os.replace(tmp_path, pid_file)
+        atomic_replace(tmp_path, pid_file)
         tmp_path = None
     except OSError as exc:
         raise WorkerUnavailableError(f"cannot write pid file {pid_file}: {exc}") from exc
@@ -815,7 +829,7 @@ def start_worker(
     _reap_active_procs()
     if not sys.platform.startswith("linux") or not is_worker_supported(platform=platform, env=env):
         raise WorkerUnavailableError("warm TLC worker disabled on this platform or CI environment")
-    if socket_path.parent.is_symlink() or not socket_path.parent.is_dir():
+    if is_link_or_junction(socket_path.parent) or not socket_path.parent.is_dir():
         raise WorkerUnavailableError(f"invalid socket parent directory: {socket_path.parent}")
     try:
         resolved_parent = socket_path.parent.resolve(strict=True)
@@ -1249,7 +1263,7 @@ def _create_short_socket_dir(env: Mapping[str, str] | None = None) -> Path:
         cand = Path(tempfile.mkdtemp(prefix="agy-tlc-", dir=base))
         if len(os.fsencode(cand / "tlc.sock")) <= MAX_UNIX_SOCKET_BYTES:
             return cand
-        shutil.rmtree(cand, ignore_errors=True)
+        rmtree_force(cand, ignore_errors=True)
     return Path(tempfile.mkdtemp(prefix="agy-tlc-"))
 
 
@@ -1373,7 +1387,7 @@ class TlcWorkerClient:
                 stop_worker(self.socket_path, pid_file=self.pid_file)
         finally:
             if self._owned_dir is not None:
-                shutil.rmtree(self._owned_dir, ignore_errors=True)
+                rmtree_force(self._owned_dir, ignore_errors=True)
 
 
 def _parse_cli(argv: Sequence[str]) -> argparse.Namespace:

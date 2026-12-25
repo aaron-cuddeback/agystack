@@ -2278,6 +2278,52 @@ class TestSetupRuntimeModelPresetsAndPolicyHook(unittest.TestCase):
             self.assertEqual(res_single_match["resolved"], ["inherit"])
 
 
+class TestCanonicalAntigravityPaths(unittest.TestCase):
+    def test_artifact_dir_and_hooks_registration_discover_jetski_and_ide(self):
+        for subdir in (".gemini/jetski", ".gemini/antigravity-ide"):
+            with isolated_home() as tmp_home:
+                brain = tmp_home / subdir / "brain"
+                brain.mkdir(parents=True)
+                hooks_path = tmp_home / subdir / "hooks.json"
+                hooks_path.write_text(
+                    json.dumps(
+                        {
+                            "hooks": {
+                                "PreToolUse": [
+                                    {"command": "python3 pre_tool_safety.py"},
+                                    {"command": "python3 pre_tool_model_policy.py"},
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("ANTIGRAVITY_APP_DATA_DIR", None)
+                    os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+                    art = setup_runtime.check_artifact_dir()
+                    self.assertTrue(art["ok"])
+                    self.assertEqual(Path(art["path"]).resolve(), brain.resolve())
+                    hooks = setup_runtime.check_hooks_registration(cwd=tmp_home)
+                    self.assertTrue(hooks["ok"])
+                    self.assertIn(str(hooks_path.resolve()), hooks["registered_files"])
+
+    def test_transcript_projector_resolves_jetski_app_data_dir(self):
+        cs_scripts = str(REPO_ROOT / "skills" / "cloud-swarm" / "scripts")
+        if cs_scripts not in sys.path:
+            sys.path.insert(0, cs_scripts)
+        import transcript_projector
+
+        with isolated_home() as tmp_home:
+            jetski_dir = tmp_home / ".gemini" / "jetski"
+            jetski_dir.mkdir(parents=True)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ANTIGRAVITY_APP_DATA_DIR", None)
+                os.environ.pop("APP_DATA_DIR", None)
+                resolved = transcript_projector.resolve_app_data_dir()
+                self.assertEqual(resolved, jetski_dir.resolve())
+
+
 if __name__ == "__main__":
     unittest.main()
 

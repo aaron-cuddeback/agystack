@@ -573,13 +573,13 @@ class TestStorageMessenger(unittest.TestCase):
         def raise_404(*_args, **_kwargs):
             raise urllib.error.HTTPError("https://example.test", 404, "Not Found", {}, io.BytesIO(b""))
 
-        with patch("urllib.request.urlopen", side_effect=raise_404):
+        with patch("storage_messenger._urlopen_no_redirect", side_effect=raise_404):
             self.assertFalse(rest_blob.exists())
 
         def raise_500(*_args, **_kwargs):
             raise urllib.error.HTTPError("https://example.test", 500, "Server Error", {}, io.BytesIO(b""))
 
-        with patch("urllib.request.urlopen", side_effect=raise_500):
+        with patch("storage_messenger._urlopen_no_redirect", side_effect=raise_500):
             with self.assertRaises(urllib.error.HTTPError):
                 rest_blob.exists()
 
@@ -953,7 +953,7 @@ class TestStorageMessenger(unittest.TestCase):
             )
 
         with (
-            patch("urllib.request.urlopen", side_effect=flaky_rest_exists),
+            patch("storage_messenger._urlopen_no_redirect", side_effect=flaky_rest_exists),
             patch.object(orch.bucket, "blob", return_value=rest_reply_blob),
         ):
             pending_rest = orch.list_pending_questions()
@@ -1025,7 +1025,7 @@ class TestStorageMessenger(unittest.TestCase):
                 ).encode("utf-8")
             return resp
 
-        with patch("storage_messenger.urllib.request.urlopen", side_effect=fake_urlopen):
+        with patch("storage_messenger._urlopen_no_redirect", side_effect=fake_urlopen):
             client = _GcsRestClient("tok-123")
             blobs = client.bucket("bkt").list_blobs("swarms/s1/")
 

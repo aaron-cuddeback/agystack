@@ -17,7 +17,7 @@ on:
         description: Space-separated repository directories to scan for portability
         type: string
         required: false
-        default: "tools scripts skills .agents"
+        default: "tools scripts skills .agents formal tests"
       check_formal_sync:
         description: Whether to verify canonical formal runner SHA-256 parity
         type: boolean
