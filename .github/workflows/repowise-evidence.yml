@@ -275,16 +275,20 @@ jobs:
           import sys
           from pathlib import Path
 
-          try:
-              data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          except (OSError, ValueError):
-              print("false")
-          else:
-              res_obj = data.get("result") if isinstance(data, dict) else None
-              is_stale = isinstance(data, dict) and (
-                  data.get("stale") is True or (isinstance(res_obj, dict) and res_obj.get("stale") is True)
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if not isinstance(data, dict):
+              raise SystemExit("evidence receipt is not a JSON object")
+          res_obj = data.get("result") if isinstance(data.get("result"), dict) else {}
+          is_stale = data.get("stale") is True or res_obj.get("stale") is True
+          if is_stale:
+              print("true")
+              raise SystemExit(0)
+          if res_obj.get("kind") == "profile" and res_obj.get("low_signal") is not None:
+              conv = res_obj.get("conversion") if isinstance(res_obj.get("conversion"), dict) else {}
+              raise SystemExit(
+                  f"profile low_signal={res_obj.get('low_signal')!r} samples={conv.get('samples')!r}"
               )
-              print("true" if is_stale else "false")
+          print("false")
           PY
             )"
           }
