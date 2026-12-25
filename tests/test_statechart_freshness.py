@@ -16,6 +16,11 @@ JsonScalar: TypeAlias = str | int | float | bool | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.guardrails.win_compat import is_link_or_junction  # noqa: E402
+
 CHECK_STATECHARTS = REPO_ROOT / "formal" / "lib" / "check_statecharts.py"
 TLA_TRACE = REPO_ROOT / "formal" / "lib" / "tla_trace.py"
 TLC_SH = REPO_ROOT / "formal" / "lib" / "tlc.sh"
@@ -881,10 +886,10 @@ def test_committed_repo_statecharts_and_chart_cfgs_are_well_formed() -> None:
         assert isinstance(spec_rel, str)
         spec_path = REPO_ROOT / spec_rel
         model_dir = spec_path.parent
-        assert not (model_dir / "view.mjs").is_symlink()
+        assert not is_link_or_junction(model_dir / "view.mjs")
         assert (model_dir / "view.mjs").is_file()
         statechart_md = model_dir / "statechart.md"
-        assert not statechart_md.is_symlink()
+        assert not is_link_or_junction(statechart_md)
         assert statechart_md.is_file()
         md_text = statechart_md.read_text(encoding="utf-8")
         assert f"# Verified TLC Model: `{slug}`" in md_text
@@ -894,7 +899,7 @@ def test_committed_repo_statecharts_and_chart_cfgs_are_well_formed() -> None:
 
         chart_cfg = model_dir / f"{spec_path.stem}-chart.cfg"
         if chart_cfg.exists():
-            assert not chart_cfg.is_symlink()
+            assert not is_link_or_junction(chart_cfg)
             assert chart_cfg.is_file()
             assert "- **Full Verification Config:**" in md_text
             invs, props = PARSE_CFG(chart_cfg.read_text(encoding="utf-8"))

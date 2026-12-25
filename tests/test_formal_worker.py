@@ -23,13 +23,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FORMAL_LIB = REPO_ROOT / "formal" / "lib"
 FORMAL_MAILBOX = REPO_ROOT / "formal" / "mailbox"
-for _dir in (FORMAL_LIB, FORMAL_MAILBOX):
+for _dir in (REPO_ROOT, FORMAL_LIB, FORMAL_MAILBOX):
     if str(_dir) not in sys.path:
         sys.path.insert(0, str(_dir))
 
 import tla_trace
 import tlc_worker_client
 import trace_conformance_test
+from tools.guardrails.win_compat import rmtree_force
 
 NON_LINUX_SKIP = pytest.mark.skipif(
     not sys.platform.startswith("linux"),
@@ -473,7 +474,7 @@ def test_policy_flags_default_windows_and_ci_disable_worker(
                 assert mkdtemp_dirs == [None]
                 assert "/tmp" not in mkdtemp_dirs
             finally:
-                shutil.rmtree(fallback_dir, ignore_errors=True)
+                rmtree_force(fallback_dir, ignore_errors=True)
             monkeypatch.setattr(tempfile, "mkdtemp", orig_mkdtemp)
     finally:
         if decoy.stdin is not None:
@@ -911,11 +912,12 @@ def test_compile_cache_rejects_symlink_world_writable_non_owner_and_spoofed_mark
 
     foreign_cache = tmp_path / "foreign-cache"
     foreign_cache.mkdir(mode=0o700)
-    real_uid = os.getuid()
-    monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
-    with pytest.raises(tlc_worker_client.WorkerUnavailableError):
-        tlc_worker_client.ensure_runner_compiled(cache_dir=foreign_cache)
-    monkeypatch.setattr(os, "getuid", lambda: real_uid)
+    if os.name != "nt":
+        real_uid = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: real_uid + 1)
+        with pytest.raises(tlc_worker_client.WorkerUnavailableError):
+            tlc_worker_client.ensure_runner_compiled(cache_dir=foreign_cache)
+        monkeypatch.setattr(os, "getuid", lambda: real_uid)
 
     safe_cache = tmp_path / "safe-cache"
     compiled_dir = tlc_worker_client.ensure_runner_compiled(cache_dir=safe_cache)
@@ -1877,6 +1879,8 @@ def test_acquire_file_lock_releases_thread_lock_when_lockf_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if os.name == "nt":
+        return
     import fcntl
 
     lock_path = tmp_path / "tlc.sock.lock"

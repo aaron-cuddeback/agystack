@@ -2,7 +2,6 @@ import concurrent.futures
 import io
 import json
 import os
-import shutil
 import sys
 import tempfile
 import threading
@@ -12,7 +11,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts"))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _path in (REPO_ROOT, REPO_ROOT / "skills" / "cloud-swarm" / "scripts"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+from tools.guardrails.win_compat import rmtree_force
 
 from cloud_dispatch import (
     ShadowTranscriptProjector,
@@ -55,7 +59,7 @@ class TestShadowTranscriptProjection(unittest.TestCase):
         self.session_id = f"test-sess-{int(time.time() * 1000)}"
 
     def tearDown(self):
-        shutil.rmtree(self.temp_dir, ignore_errors=True)
+        rmtree_force(self.temp_dir, ignore_errors=True)
 
     def test_initialization_of_shadow_transcript_directory_and_file(self):
         task_index = 0

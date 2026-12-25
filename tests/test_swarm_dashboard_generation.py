@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 import os
-import shutil
 import sys
 import tempfile
 import time
@@ -9,7 +8,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts"))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _path in (REPO_ROOT, REPO_ROOT / "skills" / "cloud-swarm" / "scripts"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+from tools.guardrails.win_compat import rmtree_force
 
 import swarm_dashboard
 from cloud_dispatch import (
@@ -41,7 +45,7 @@ class TestSwarmDashboardGeneration(unittest.TestCase):
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self._orig_env)
-        shutil.rmtree(self.temp_dir, ignore_errors=True)
+        rmtree_force(self.temp_dir, ignore_errors=True)
 
     def test_initial_pending_table_rendering_all_tasks_queued(self):
         task_count = 4

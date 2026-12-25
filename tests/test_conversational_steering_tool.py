@@ -20,17 +20,19 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-# Ensure scripts directory is on sys.path
-SCRIPT_DIR = Path(__file__).resolve().parent.parent / "skills" / "cloud-swarm" / "scripts"
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = REPO_ROOT / "skills" / "cloud-swarm" / "scripts"
+for _path in (REPO_ROOT, SCRIPT_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+from tools.guardrails.win_compat import rmtree_force
 
 from storage_messenger import (
     MailboxEnvelope,
@@ -78,7 +80,7 @@ class TestConversationalSteeringTool(unittest.TestCase):
         self.session_id = f"test-sess-{int(time.time() * 1000)}"
 
     def tearDown(self):
-        shutil.rmtree(self.temp_dir, ignore_errors=True)
+        rmtree_force(self.temp_dir, ignore_errors=True)
 
     def _create_messenger(self, task_index: int = 0, is_worker: bool = False):
         return StorageMessenger(
