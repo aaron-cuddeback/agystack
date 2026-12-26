@@ -61,6 +61,7 @@ When a command encounters exit code 126/127 or sandbox permission denial (`Permi
 1. **Never apologize or retry the identical command in a loop.** Policy blocks do not resolve with repeated attempts.
 2. **Check if the query is investigatory and can be satisfied via native read tools.** Read-only queries against repository contents, code symbols, files, or commit logs can be satisfied using native filesystem tools (`view_file`, `find_by_name`, `grep_search`).
 3. **If external mutation is required, explain the exact required permission grant or present the command.** Explicitly state the missing grant under `permissioned-github` (e.g. `gh.create` or `git.update`) or present the exact command for the human operator to run directly on the host.
+4. **Fail fast on HTTP 403 from forge check-status endpoints.** On the first `HTTP 403` authorization denial from commit check-status endpoints, stop polling that endpoint, switch immediately to workflow-run and review-thread queries or `watch-pr`, and record external app checks as unobservable.
 
 ## Local fan-out
 
@@ -130,6 +131,8 @@ Saved at `~/.gemini/config/plugins/agystack/agystack-runtime.json`, `~/.gemini/s
 - Remote-env GCP auth: When `CLOUDSDK_AUTH_ACCESS_TOKEN` or `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` is active, pass `--billing-project=<PROJECT>` on project-scoped `gcloud` commands and `X-Goog-User-Project: <PROJECT>` on direct GCP REST requests.
 - Remote-devbox IAM identity-token limit: Ephemeral remote-devbox access tokens cannot mint Cloud Run OIDC identity tokens (`iamcredentials.googleapis.com` / `gcloud auth print-identity-token`); use Cloud Run Jobs execution APIs or IAM-authenticated service callers rather than assuming OIDC ID tokens exist in devboxes.
 - Cloud admission & cost guardrails: Live remote dispatch requires `--confirm-cloud-cost` (or `AGYSTACK_CONFIRM_CLOUD_COST=1`), repo policy `.agystack-cloud-policy.json` (`"cloud_swarm_allowed": true`), and hard task caps.
+- Ephemeral cloud-VM credentials: Remote cloud devboxes reset `$HOME` across fresh sessions. Cloud-VM hooks and CLIs should prefer saved environment secrets over home-directory credential files and be verified live with an isolated empty `HOME`.
+- Rotating saved Antigravity credentials: Never re-emit `<credential-card>` with an `env-var` name that is already saved, because the UI rejects duplicate names. Direct the user to update the existing entry in **Settings > Credentials** instead.
 - All tokens, token files, and `Authorization` headers are redacted from dry-run displays, diagnostics, and error logs.
 
 ## Antigravity Native Artifacts
