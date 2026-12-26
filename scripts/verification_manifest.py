@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -14,7 +15,10 @@ import sys
 import tempfile
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 from pathlib import Path
-from typing import TypeAlias
+from typing import TYPE_CHECKING, TypeAlias
+
+if TYPE_CHECKING:
+    from tools.guardrails.git_index import StagedIndexSnapshot
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if (REPO_ROOT / "tools" / "guardrails" / "win_compat.py").is_file() and str(REPO_ROOT) not in sys.path:
@@ -106,7 +110,44 @@ def _has_symlink_component(root: Path, rel_posix: str) -> bool:
     return False
 
 
-def _read_regular_text(root: Path, rel_posix: str) -> tuple[str | None, str | None]:
+def _path_exists(
+    root: Path,
+    rel_posix: str,
+    staged_index: StagedIndexSnapshot | None = None,
+) -> bool:
+    if staged_index is not None:
+        return staged_index.has_path(rel_posix)
+    return (root / rel_posix).exists() or is_link_or_junction(root / rel_posix)
+
+
+def _dir_exists(
+    root: Path,
+    rel_prefix: str,
+    staged_index: StagedIndexSnapshot | None = None,
+) -> bool:
+    if staged_index is not None:
+        return staged_index.has_prefix(rel_prefix) and not staged_index.is_staged_symlink(rel_prefix)
+    return (root / rel_prefix).is_dir()
+
+
+def _read_regular_text(
+    root: Path,
+    rel_posix: str,
+    *,
+    staged_index: StagedIndexSnapshot | None = None,
+) -> tuple[str | None, str | None]:
+    if staged_index is not None:
+        if staged_index.is_staged_symlink(rel_posix):
+            return None, f"{rel_posix} must not be or traverse a symlink"
+        if not staged_index.has_path(rel_posix):
+            return None, f"missing {rel_posix}"
+        blob = staged_index.read_blob(rel_posix)
+        if blob is None:
+            return None, f"{rel_posix} must be a regular file"
+        try:
+            return blob.decode("utf-8"), None
+        except UnicodeDecodeError as exc:
+            return None, f"unreadable {rel_posix} ({exc})"
     if _has_symlink_component(root, rel_posix):
         return None, f"{rel_posix} must not be or traverse a symlink"
     path = root / rel_posix
@@ -404,8 +445,44 @@ def _is_test_module_filename(name: str) -> bool:
     )
 
 
-def discover_runtime_modules(root: Path) -> list[str]:
+def discover_runtime_modules(
+    root: Path,
+    *,
+    staged_index: StagedIndexSnapshot | None = None,
+) -> list[str]:
     modules: set[str] = set()
+
+    if staged_index is not None:
+        for rel in staged_index.entries:
+            parts = rel.split("/")
+            if len(parts) < 2:
+                continue
+            if any(part in EXCLUDED_DIRS for part in parts[:-1]):
+                continue
+            name = parts[-1]
+            if _is_test_module_filename(name):
+                continue
+            if staged_index.is_staged_symlink(rel):
+                continue
+            suffix = Path(name).suffix
+            if rel.startswith("scripts/") and suffix in {".py", ".sh"}:
+                modules.add(rel)
+            elif rel.startswith("skills/setup-agystack/scripts/") and suffix == ".py":
+                modules.add(rel)
+            elif rel.startswith("skills/cloud-swarm/scripts/"):
+                sub = rel[len("skills/cloud-swarm/scripts/") :]
+                top = sub.split("/", 1)[0]
+                if top not in {"skills", "rules", "agents"} and suffix == ".py":
+                    modules.add(rel)
+            elif rel.startswith("skills/poteto-mode/scripts/watch-pr/") and (
+                suffix == ".ts" or name == "watch-pr"
+            ):
+                modules.add(rel)
+            elif rel.startswith("skills/poteto-mode/scripts/hooks/") and suffix == ".py":
+                modules.add(rel)
+            elif rel.startswith("tools/guardrails/") and suffix in {".py", ".sh"}:
+                modules.add(rel)
+        return sorted(modules)
 
     def _walk_dir(
         rel_base: str,
@@ -453,7 +530,30 @@ def discover_runtime_modules(root: Path) -> list[str]:
     return sorted(modules)
 
 
-def discover_formal_model_dirs(root: Path) -> list[str]:
+def discover_formal_model_dirs(
+    root: Path,
+    *,
+    staged_index: StagedIndexSnapshot | None = None,
+) -> list[str]:
+    if staged_index is not None:
+        if staged_index.is_staged_symlink(FORMAL_ROOT_REL):
+            return []
+        slugs_set: set[str] = set()
+        prefix = f"{FORMAL_ROOT_REL}/"
+        for rel in staged_index.entries:
+            if not rel.startswith(prefix):
+                continue
+            parts = rel.split("/")
+            if len(parts) != 3:
+                continue
+            slug, fname = parts[1], parts[2]
+            if slug in EXCLUDED_DIRS or slug == "lib" or not fname.endswith(".tla"):
+                continue
+            if staged_index.is_staged_symlink(f"{FORMAL_ROOT_REL}/{slug}") or staged_index.is_staged_symlink(rel):
+                continue
+            slugs_set.add(slug)
+        return sorted(slugs_set)
+
     formal_root = root / FORMAL_ROOT_REL
     if is_link_or_junction(formal_root) or not formal_root.is_dir():
         return []
@@ -563,9 +663,14 @@ def _extract_makefile_target_recipe(makefile_text: str, target_name: str) -> lis
 
 
 def _load_json_object(
-    root: Path, rel_posix: str, prefix: str, violations: list[str]
+    root: Path,
+    rel_posix: str,
+    prefix: str,
+    violations: list[str],
+    *,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> dict[str, JsonValue] | None:
-    text, err = _read_regular_text(root, rel_posix)
+    text, err = _read_regular_text(root, rel_posix, staged_index=staged_index)
     if err is not None or text is None:
         violations.append(f"{prefix}: {err}")
         return None
@@ -613,14 +718,13 @@ def check_behavioral_manifest(
     violations: list[str],
     *,
     expected_feature_slugs: Sequence[str] | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> dict[str, JsonValue] | None:
-    manifest_exists = (root / BEHAVIORAL_MANIFEST_REL).exists() or is_link_or_junction(
-        root / BEHAVIORAL_MANIFEST_REL
-    )
-    has_verify_skill = (root / ".agents/skills/verify-agystack").is_dir()
+    manifest_exists = _path_exists(root, BEHAVIORAL_MANIFEST_REL, staged_index)
+    has_verify_skill = _dir_exists(root, ".agents/skills/verify-agystack", staged_index)
     has_runtime_tree = (
-        (root / "scripts").is_dir()
-        or (root / "skills").is_dir()
+        _dir_exists(root, "scripts", staged_index)
+        or _dir_exists(root, "skills", staged_index)
         or has_verify_skill
         or manifest_exists
     )
@@ -632,7 +736,13 @@ def check_behavioral_manifest(
             )
         return None
 
-    doc = _load_json_object(root, BEHAVIORAL_MANIFEST_REL, "verify-manifest-schema", violations)
+    doc = _load_json_object(
+        root,
+        BEHAVIORAL_MANIFEST_REL,
+        "verify-manifest-schema",
+        violations,
+        staged_index=staged_index,
+    )
     if doc is None:
         return None
 
@@ -673,7 +783,9 @@ def check_behavioral_manifest(
                 f"verify-manifest-feature-parity: {BEHAVIORAL_MANIFEST_REL} lists unknown feature {slug!r} not in verify_agystack.py"
             )
     elif has_runtime_tree:
-        ctrl_text, ctrl_err = _read_regular_text(root, CONTROL_VERIFY_REL)
+        ctrl_text, ctrl_err = _read_regular_text(
+            root, CONTROL_VERIFY_REL, staged_index=staged_index
+        )
         if ctrl_err is not None or ctrl_text is None:
             violations.append(
                 f"verify-manifest-feature-parity: {ctrl_err}"
@@ -732,7 +844,7 @@ def check_behavioral_manifest(
             allow_empty=True,
         )
 
-        mod_text, mod_err = _read_regular_text(root, rel_path)
+        mod_text, mod_err = _read_regular_text(root, rel_path, staged_index=staged_index)
         if mod_err is not None or mod_text is None:
             violations.append(f"verify-manifest-missing-module: {mod_err}")
             continue
@@ -743,7 +855,7 @@ def check_behavioral_manifest(
                 f"(expected {digest[:12]}, got {actual[:12]}); re-run verify_agystack.py and {UPDATE_CMD}"
             )
 
-    discovered = set(discover_runtime_modules(root))
+    discovered = set(discover_runtime_modules(root, staged_index=staged_index))
     covered = set(modules_raw.keys())
     for missing_mod in sorted(discovered - covered):
         violations.append(
@@ -788,11 +900,10 @@ def check_formal_traceability(
     violations: list[str],
     *,
     behavioral_doc: dict[str, JsonValue] | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> dict[str, JsonValue] | None:
-    discovered_models = discover_formal_model_dirs(root)
-    trace_exists = (root / FORMAL_TRACEABILITY_REL).exists() or is_link_or_junction(
-        root / FORMAL_TRACEABILITY_REL
-    )
+    discovered_models = discover_formal_model_dirs(root, staged_index=staged_index)
+    trace_exists = _path_exists(root, FORMAL_TRACEABILITY_REL, staged_index)
 
     if not trace_exists:
         if discovered_models:
@@ -803,7 +914,13 @@ def check_formal_traceability(
         _check_dangling_behavioral_formal_backlinks(behavioral_doc, {}, violations)
         return None
 
-    doc = _load_json_object(root, FORMAL_TRACEABILITY_REL, "formal-traceability-schema", violations)
+    doc = _load_json_object(
+        root,
+        FORMAL_TRACEABILITY_REL,
+        "formal-traceability-schema",
+        violations,
+        staged_index=staged_index,
+    )
     if doc is None:
         _check_dangling_behavioral_formal_backlinks(behavioral_doc, {}, violations)
         return None
@@ -835,14 +952,21 @@ def check_formal_traceability(
         )
 
     makefile_recipe: list[str] | None = None
-    if (root / "Makefile").is_file() and not is_link_or_junction(root / "Makefile"):
-        mk_text, mk_err = _read_regular_text(root, "Makefile")
+    makefile_present = (
+        (staged_index.has_path("Makefile") and not staged_index.is_staged_symlink("Makefile"))
+        if staged_index is not None
+        else ((root / "Makefile").is_file() and not is_link_or_junction(root / "Makefile"))
+    )
+    if makefile_present:
+        mk_text, mk_err = _read_regular_text(root, "Makefile", staged_index=staged_index)
         if mk_err is None and mk_text is not None:
             makefile_recipe = _extract_makefile_target_recipe(mk_text, "test-formal")
 
     formal_skill_text: str | None = None
-    if (root / ".agents/skills").is_dir():
-        sk_text, sk_err = _read_regular_text(root, FORMAL_SKILL_REL)
+    if _dir_exists(root, ".agents/skills", staged_index):
+        sk_text, sk_err = _read_regular_text(
+            root, FORMAL_SKILL_REL, staged_index=staged_index
+        )
         if sk_err is not None or sk_text is None:
             violations.append(f"formal-skill-missing: {sk_err}")
         else:
@@ -884,13 +1008,13 @@ def check_formal_traceability(
             )
             continue
 
-        _, spec_err = _read_regular_text(root, spec_rel)
+        _, spec_err = _read_regular_text(root, spec_rel, staged_index=staged_index)
         if spec_err is not None:
             violations.append(f"formal-traceability-artifact: {spec_err}")
-        check_text, check_err = _read_regular_text(root, check_rel)
+        check_text, check_err = _read_regular_text(root, check_rel, staged_index=staged_index)
         if check_err is not None or check_text is None:
             violations.append(f"formal-traceability-artifact: {check_err}")
-        trace_text, trace_err = _read_regular_text(root, trace_rel)
+        trace_text, trace_err = _read_regular_text(root, trace_rel, staged_index=staged_index)
         if trace_err is not None or trace_text is None:
             violations.append(f"formal-traceability-artifact: {trace_err}")
         else:
@@ -944,7 +1068,7 @@ def check_formal_traceability(
                         f"formal-traceability-schema: {cfg_rel} must be a safe path under {model_prefix}"
                     )
                     continue
-                cfg_text, cfg_err = _read_regular_text(root, cfg_rel)
+                cfg_text, cfg_err = _read_regular_text(root, cfg_rel, staged_index=staged_index)
                 if cfg_err is not None or cfg_text is None:
                     violations.append(f"formal-traceability-artifact: {cfg_err}")
                     continue
@@ -1004,7 +1128,7 @@ def check_formal_traceability(
                         f"formal-non-vacuity-invalid: {slug} rule {rule!r} mutation cfg {mut_cfg} cannot be a base cfg"
                     )
                     continue
-                _, mut_err = _read_regular_text(root, mut_cfg)
+                _, mut_err = _read_regular_text(root, mut_cfg, staged_index=staged_index)
                 if mut_err is not None:
                     violations.append(f"formal-non-vacuity-missing: {mut_err}")
                     continue
@@ -1035,7 +1159,7 @@ def check_formal_traceability(
                         f"formal-traceability-schema: unsafe source module path {src!r} in {slug}"
                     )
                     continue
-                _, src_err = _read_regular_text(root, src)
+                _, src_err = _read_regular_text(root, src, staged_index=staged_index)
                 if src_err is not None:
                     violations.append(f"formal-traceability-source: {src_err}")
 
@@ -1083,7 +1207,9 @@ def check_formal_traceability(
                 seen_syms.add(key)
 
                 if sym_file not in source_cache:
-                    file_text, file_err = _read_regular_text(root, sym_file)
+                    file_text, file_err = _read_regular_text(
+                        root, sym_file, staged_index=staged_index
+                    )
                     if file_err is not None or file_text is None:
                         violations.append(f"formal-symbol-missing: {slug} {file_err}")
                         continue
@@ -1150,14 +1276,31 @@ def check_verification_manifests(
     root: Path,
     *,
     expected_feature_slugs: Sequence[str] | None = None,
+    staged: bool = False,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> list[str]:
     violations: list[str] = []
-    behavioral_doc = check_behavioral_manifest(
-        root,
-        violations,
-        expected_feature_slugs=expected_feature_slugs,
-    )
-    check_formal_traceability(root, violations, behavioral_doc=behavioral_doc)
+    if staged and staged_index is None:
+        from tools.guardrails.git_index import StagedIndexSnapshot
+
+        ctx: contextlib.AbstractContextManager[StagedIndexSnapshot | None] = (
+            StagedIndexSnapshot.from_repo(root)
+        )
+    else:
+        ctx = contextlib.nullcontext(staged_index)
+    with ctx as active_index:
+        behavioral_doc = check_behavioral_manifest(
+            root,
+            violations,
+            expected_feature_slugs=expected_feature_slugs,
+            staged_index=active_index,
+        )
+        check_formal_traceability(
+            root,
+            violations,
+            behavioral_doc=behavioral_doc,
+            staged_index=active_index,
+        )
     return violations
 
 
@@ -1783,7 +1926,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "and positive TLC/mutation/trace counters."
         ),
     )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Validate staged git index blobs instead of the working tree (valid only with --check).",
+    )
     args = parser.parse_args(argv)
+    if args.staged and args.update:
+        sys.stderr.write("verification-manifest error: --staged cannot be combined with --update\n")
+        return 2
     root = args.root.resolve()
 
     if args.update:
@@ -1797,7 +1948,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stderr.write(f"verification-manifest update error: {item}\n")
             return 1
 
-    violations = check_verification_manifests(root)
+    violations = check_verification_manifests(root, staged=bool(args.staged))
     summary = {
         "status": "PASS" if not violations else "FAIL",
         "violations": len(violations),

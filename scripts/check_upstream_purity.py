@@ -42,6 +42,7 @@ from _purity_git_objects import (
     _git_commits_by_path as _git_commits_by_path,
     _git_show_bytes as _git_show_bytes,
     _load_json_dict as _load_json_dict,
+    _load_json_dict_from_staged as _load_json_dict_from_staged,
     _read_target_bytes as _read_target_bytes,
     _run_git as _run_git,
     _sha256_bytes as _sha256_bytes,
@@ -64,7 +65,23 @@ from _purity_model_overlay import (
     _scan_tools_public_safety as _scan_tools_public_safety,
     check_model_and_overlay_purity as check_model_and_overlay_purity,
 )
+from tools.guardrails.git_index import StagedIndexSnapshot
 from tools.guardrails.win_compat import is_link_or_junction
+
+def _load_json_for_mode(
+    repo_root: Path,
+    target_path: Path,
+    label: str,
+    staged_index: StagedIndexSnapshot | None,
+) -> dict[str, Any]:
+    if staged_index is not None:
+        resolved_repo = repo_root.resolve()
+        resolved_target = target_path.resolve()
+        if resolved_target.is_relative_to(resolved_repo):
+            rel_posix = resolved_target.relative_to(resolved_repo).as_posix()
+            return _load_json_dict_from_staged(staged_index, rel_posix, label)
+    return _load_json_dict(target_path, label)
+
 
 def check_pstack_base_parity(
     *,
@@ -74,10 +91,13 @@ def check_pstack_base_parity(
     pstack_dir: Path | None = None,
     target_ref: str | None = None,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> CheckResult:
     """Check 1: Verify pstack_sha parity, 24 principle skills, and SHA-256 digests."""
     try:
-        hashes_doc = _load_json_dict(hashes_path, "pstack base hashes")
+        hashes_doc = _load_json_for_mode(
+            repo_root, hashes_path, "pstack base hashes", staged_index
+        )
     except ValueError as exc:
         return CheckResult(
             name="pstack_base_parity",
@@ -111,7 +131,9 @@ def check_pstack_base_parity(
             f"file_count mismatch in {hashes_path}: {declared_count} != {len(recorded)}"
         )
 
-    principle_files = _discover_principle_files(repo_root, target_ref)
+    principle_files = _discover_principle_files(
+        repo_root, target_ref, staged_index=staged_index
+    )
     if len(principle_files) < 24:
         violations.append(
             f"Expected at least 24 principle-*/SKILL.md files, found {len(principle_files)}"
@@ -136,7 +158,7 @@ def check_pstack_base_parity(
 
     reader_ctx: contextlib.AbstractContextManager[_GitBatchObjectReader | None] = (
         _use_object_reader(repo_root, object_reader)
-        if target_ref is not None
+        if target_ref is not None and staged_index is None
         else contextlib.nullcontext(None)
     )
     with reader_ctx as active_reader:
@@ -146,11 +168,19 @@ def check_pstack_base_parity(
                     f"Invalid SHA-256 entry for {rel_posix}: {expected_sha!r}"
                 )
                 continue
-            if target_ref is None and is_link_or_junction(repo_root / rel_posix):
+            if staged_index is not None:
+                if staged_index.is_staged_symlink(rel_posix):
+                    violations.append(f"Symlinked base file not allowed: {rel_posix}")
+                    continue
+            elif target_ref is None and is_link_or_junction(repo_root / rel_posix):
                 violations.append(f"Symlinked base file not allowed: {rel_posix}")
                 continue
             data = _read_target_bytes(
-                repo_root, rel_posix, target_ref, object_reader=active_reader
+                repo_root,
+                rel_posix,
+                target_ref,
+                object_reader=active_reader,
+                staged_index=staged_index,
             )
             if data is None:
                 violations.append(f"Missing tracked base file in repo: {rel_posix}")
@@ -199,17 +229,36 @@ def check_fork_pollution(
     base_ref: str | None = None,
     target_ref: str | None = None,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> CheckResult:
     """Check 2: Ensure pstack-origin skills have zero unapproved fork edits."""
-    resolved_base = (base_ref or str(manifest.get("agystack_sha", ""))).strip()
-    resolved_target = (target_ref or "HEAD").strip()
-    if not resolved_base:
-        msg = "Manifest missing agystack_sha and no --base-ref provided"
+    if staged_index is not None and target_ref is not None:
+        msg = "--staged cannot be combined with --target-ref"
         return CheckResult(
             name="fork_pollution_guard",
             status=CheckStatus.FAIL,
             summary=msg,
             violations=[msg],
+        )
+
+    staged_violations: list[str] = []
+    if staged_index is not None:
+        for rel_posix in sorted(staged_index.all_diff_paths):
+            if rel_posix.startswith("skills/") and not is_exempt_skill_path(rel_posix):
+                staged_violations.append(
+                    f"Staged fork edit in pstack-origin skill path: {_display_path(rel_posix)}"
+                )
+
+    resolved_base = (base_ref or str(manifest.get("agystack_sha", ""))).strip()
+    resolved_target = (target_ref or "HEAD").strip()
+    if not resolved_base:
+        msg = "Manifest missing agystack_sha and no --base-ref provided"
+        all_viols = [*staged_violations, msg]
+        return CheckResult(
+            name="fork_pollution_guard",
+            status=CheckStatus.FAIL,
+            summary=msg,
+            violations=all_viols,
         )
 
     base_probe = _run_git(
@@ -221,6 +270,13 @@ def check_fork_pollution(
         check=False,
     )
     if base_probe.returncode != 0 or target_probe.returncode != 0:
+        if staged_violations:
+            return CheckResult(
+                name="fork_pollution_guard",
+                status=CheckStatus.FAIL,
+                summary=f"{len(staged_violations)} unapproved fork modification(s) on pstack-origin skills",
+                violations=staged_violations,
+            )
         return CheckResult(
             name="fork_pollution_guard",
             status=CheckStatus.SKIP,
@@ -236,6 +292,13 @@ def check_fork_pollution(
         repo_root, ["merge-base", "--is-ancestor", base_sha, target_sha], check=False
     )
     if anc_proc.returncode != 0:
+        if staged_violations:
+            return CheckResult(
+                name="fork_pollution_guard",
+                status=CheckStatus.FAIL,
+                summary=f"{len(staged_violations)} unapproved fork modification(s) on pstack-origin skills",
+                violations=staged_violations,
+            )
         return CheckResult(
             name="fork_pollution_guard",
             status=CheckStatus.SKIP,
@@ -319,7 +382,9 @@ def check_fork_pollution(
                         f"watermark (unattributed merge edit)"
                     )
 
-    if target_ref is None:
+    if staged_index is not None:
+        violations.extend(staged_violations)
+    elif target_ref is None:
         wt_diff = _run_git(
             repo_root,
             [
@@ -403,13 +468,18 @@ def run_purity_checks(
     base_ref: str | None = None,
     target_ref: str | None = None,
     fail_on_skip: bool = False,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> PurityReport:
+    if staged_index is not None and target_ref is not None:
+        raise ValueError("--staged cannot be combined with --target-ref")
     resolved_manifest = manifest_path or (repo_root / ".agystack-sync" / "manifest.json")
     resolved_hashes = hashes_path or (
         repo_root / ".agystack-sync" / "pstack_base_hashes.json"
     )
     try:
-        manifest = _load_json_dict(resolved_manifest, "sync manifest")
+        manifest = _load_json_for_mode(
+            repo_root, resolved_manifest, "sync manifest", staged_index
+        )
     except ValueError as exc:
         return PurityReport(
             checks=[
@@ -432,6 +502,7 @@ def run_purity_checks(
                 pstack_dir=pstack_dir,
                 target_ref=target_ref,
                 object_reader=object_reader,
+                staged_index=staged_index,
             ),
             check_fork_pollution(
                 repo_root=repo_root,
@@ -439,21 +510,25 @@ def run_purity_checks(
                 base_ref=base_ref,
                 target_ref=target_ref,
                 object_reader=object_reader,
+                staged_index=staged_index,
             ),
             check_cursor_leakage(
                 repo_root=repo_root,
                 target_ref=target_ref,
                 object_reader=object_reader,
+                staged_index=staged_index,
             ),
             check_antigravity_tool_allowlist(
                 repo_root=repo_root,
                 target_ref=target_ref,
                 object_reader=object_reader,
+                staged_index=staged_index,
             ),
             check_model_and_overlay_purity(
                 repo_root=repo_root,
                 target_ref=target_ref,
                 object_reader=object_reader,
+                staged_index=staged_index,
             ),
         ]
     return PurityReport(checks=checks, fail_on_skip=fail_on_skip)
@@ -495,6 +570,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional git ref/SHA to audit instead of the working tree.",
     )
     parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Audit staged git index blobs instead of the working tree.",
+    )
+    parser.add_argument(
         "--fail-on-skip",
         action="store_true",
         help="Exit non-zero if any purity check is skipped (e.g., unavailable git history).",
@@ -506,17 +586,37 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.staged and args.target_ref is not None:
+        sys.stderr.write("check_upstream_purity error: --staged cannot be combined with --target-ref\n")
+        return 2
     repo_root = _resolve_repo_root(args.repo)
 
-    report = run_purity_checks(
-        repo_root=repo_root,
-        manifest_path=Path(args.manifest).resolve() if args.manifest else None,
-        hashes_path=Path(args.hashes).resolve() if args.hashes else None,
-        pstack_dir=Path(args.pstack_dir).resolve() if args.pstack_dir else None,
-        base_ref=args.base_ref,
-        target_ref=args.target_ref,
-        fail_on_skip=args.fail_on_skip,
-    )
+    manifest_path = Path(args.manifest).resolve() if args.manifest else None
+    hashes_path = Path(args.hashes).resolve() if args.hashes else None
+    pstack_dir = Path(args.pstack_dir).resolve() if args.pstack_dir else None
+
+    if args.staged:
+        with StagedIndexSnapshot.from_repo(repo_root) as staged_index:
+            report = run_purity_checks(
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+                hashes_path=hashes_path,
+                pstack_dir=pstack_dir,
+                base_ref=args.base_ref,
+                target_ref=args.target_ref,
+                fail_on_skip=args.fail_on_skip,
+                staged_index=staged_index,
+            )
+    else:
+        report = run_purity_checks(
+            repo_root=repo_root,
+            manifest_path=manifest_path,
+            hashes_path=hashes_path,
+            pstack_dir=pstack_dir,
+            base_ref=args.base_ref,
+            target_ref=args.target_ref,
+            fail_on_skip=args.fail_on_skip,
+        )
 
     if args.json_output:
         print(json.dumps(report.to_dict(), indent=2))

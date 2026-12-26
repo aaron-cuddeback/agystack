@@ -17,6 +17,7 @@ from _purity_git_objects import (
     _use_object_reader,
     is_exempt_skill_path,
 )
+from tools.guardrails.git_index import StagedIndexSnapshot
 
 BANNED_CURSOR_RE = re.compile(
     r"\.cursor/rules"
@@ -216,8 +217,30 @@ def _iter_markdown_docs(
     target_ref: str | None,
     *,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> list[tuple[str, str]]:
     docs: list[tuple[str, str]] = []
+    if staged_index is not None:
+        rel_paths = [
+            rel_posix
+            for rel_posix in staged_index.iter_paths(
+                prefixes=("skills", "rules", "agents"), suffixes=(".md",)
+            )
+            if not _is_excluded_doc(Path(rel_posix))
+        ]
+        for rel_posix in rel_paths:
+            if staged_index.is_staged_symlink(rel_posix):
+                raise RuntimeError(
+                    f"Unable to read markdown blob staged:{_display_path(rel_posix)}"
+                )
+            blob = staged_index.read_blob(rel_posix)
+            if blob is None:
+                raise RuntimeError(
+                    f"Unable to read markdown blob staged:{_display_path(rel_posix)}"
+                )
+            docs.append((rel_posix, blob.decode("utf-8")))
+        return docs
+
     if target_ref is None:
         for top_dir in ("skills", "rules", "agents"):
             for rel_posix in _walk_markdown_rel_paths(repo_root, top_dir):
@@ -265,9 +288,15 @@ def check_cursor_leakage(
     repo_root: Path,
     target_ref: str | None = None,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> CheckResult:
     try:
-        docs = _iter_markdown_docs(repo_root, target_ref, object_reader=object_reader)
+        docs = _iter_markdown_docs(
+            repo_root,
+            target_ref,
+            object_reader=object_reader,
+            staged_index=staged_index,
+        )
     except RuntimeError as exc:
         return CheckResult(
             name="cursor_token_leakage",
@@ -505,8 +534,32 @@ def _iter_layer2_markdown_docs(
     target_ref: str | None,
     *,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> list[tuple[str, str]]:
     docs: list[tuple[str, str]] = []
+    if staged_index is not None:
+        rel_paths = [
+            rel_posix
+            for rel_posix in staged_index.iter_paths(
+                prefixes=("README.md", "rules", "agents", "docs", "skills"),
+                suffixes=(".md",),
+            )
+            if not _is_excluded_doc(Path(rel_posix))
+            and not (rel_posix.startswith("skills/") and not is_exempt_skill_path(rel_posix))
+        ]
+        for rel_posix in rel_paths:
+            if staged_index.is_staged_symlink(rel_posix):
+                raise RuntimeError(
+                    f"Unable to read markdown blob staged:{_display_path(rel_posix)}"
+                )
+            blob = staged_index.read_blob(rel_posix)
+            if blob is None:
+                raise RuntimeError(
+                    f"Unable to read markdown blob staged:{_display_path(rel_posix)}"
+                )
+            docs.append((rel_posix, blob.decode("utf-8")))
+        return docs
+
     if target_ref is None:
         readme_path = repo_root / "README.md"
         if readme_path.is_file():
@@ -564,10 +617,14 @@ def check_antigravity_tool_allowlist(
     repo_root: Path,
     target_ref: str | None = None,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> CheckResult:
     try:
         docs = _iter_layer2_markdown_docs(
-            repo_root, target_ref, object_reader=object_reader
+            repo_root,
+            target_ref,
+            object_reader=object_reader,
+            staged_index=staged_index,
         )
     except RuntimeError as exc:
         return CheckResult(
