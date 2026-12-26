@@ -66,28 +66,28 @@
       "formal_models": []
     },
     "scripts/_purity_git_objects.py": {
-      "sha256": "487b94032f09d5da473fcd0b1a6ec1c691519870a2e3f986c0f9cc4b8ab486ba",
+      "sha256": "02c0aac358945d7b1b91349756abc3445c7323ae248a31de625b4c0d8ac05c1c",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "scripts/_purity_markdown_checks.py": {
-      "sha256": "eab63c60a5252d7ee968726faae49d9d3ec144394cc80c7389edf40804836bdd",
+      "sha256": "799973ad8e75e5a53e28eab6215805ea3de034da1578d8f486f0a309582a8ed7",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "scripts/_purity_model_overlay.py": {
-      "sha256": "8b5a4cb2fc934c8dd74b51f1b7165d7cb7b387ddb1e9404e1d3c626f3c2e730a",
+      "sha256": "cd6ce63877e447f563e60e0ab9b20378b4af52d99b579bd9670b1d72e7598ba0",
       "features": [
         "purity-gate"
       ],
       "formal_models": []
     },
     "scripts/check_upstream_purity.py": {
-      "sha256": "8acc99985cc5bc2beb3f4288759e9b2b5736ca0ab59677e0c64a88038dc20493",
+      "sha256": "628c470d2349304e412cc966add9e79de131765168f4d4802577f1c3c5671a73",
       "features": [
         "purity-gate"
       ],
@@ -117,7 +117,7 @@
       ]
     },
     "scripts/verification_manifest.py": {
-      "sha256": "9d55a6f0dcea3def9e6dc478554c04f6d48d4fdf06feef7dd36f2707f216285c",
+      "sha256": "2536ab425505adfedcf6e0e853258a659f915ca7623912bb9011d38f4eb4c0c1",
       "features": [
         "purity-gate"
       ],
@@ -357,7 +357,7 @@
       "formal_models": []
     },
     "tools/guardrails/bootstrap_guardrails.py": {
-      "sha256": "bd280fad1c0e18935b961d14adea6f5e76d23941ed71f29174167067aa66f465",
+      "sha256": "70f5d14d5eff2ae75651d9d4a7db8c441fff2761521670d160c6c9adc9f4532f",
       "features": [
         "guardrails-core"
       ],
@@ -378,7 +378,7 @@
       "formal_models": []
     },
     "tools/guardrails/formal_runner/sync_runners.py": {
-      "sha256": "00cca14b6fe24a44e1c4512ffc0334f7f19eccc8cbc02f424da2361713abe3b1",
+      "sha256": "ac91c791f4bd7b2c76bfa061d68add86e349dc8f58d7e743f1702f344fd3fe5a",
       "features": [
         "guardrails-core"
       ],
@@ -386,6 +386,13 @@
     },
     "tools/guardrails/formal_runner/tlc.sh": {
       "sha256": "3441af5fb04f5841774b14e2105ddb250883466aea0b80d9edbae5f00d2e9de3",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/git_index.py": {
+      "sha256": "de83bf1c9f06fcf2438d4d2fc654f5a5187c7a8fc05fa831ab59041ca0214cb4",
       "features": [
         "guardrails-core"
       ],
@@ -427,7 +434,14 @@
       "formal_models": []
     },
     "tools/guardrails/policy_exceptions.py": {
-      "sha256": "bfc442bca484a976d66e12626449f8b8cd6225f65ce066051a6c6e28824e6ec9",
+      "sha256": "94509a8b5c2185928274fceb32020acbb5193cbc0bf2ebbbe70467101461b7c6",
+      "features": [
+        "guardrails-core"
+      ],
+      "formal_models": []
+    },
+    "tools/guardrails/run_pre_commit.py": {
+      "sha256": "36bdf86e865048f1c71189b8954c26e4cf5cf5d7ab2f627c8ecfe5f42965622a",
       "features": [
         "guardrails-core"
       ],
@@ -455,7 +469,7 @@
       "formal_models": []
     },
     "tools/guardrails/windows_portability_ast.py": {
-      "sha256": "09e4b0ee38c65e7547925295ff71e3ffca0690540f62730068a0630ee58e80c2",
+      "sha256": "a0b73b6d6da6c89bb904d1b49f44f00bde878d31ef7c49973dcdce34eb57c43f",
       "features": [
         "guardrails-core"
       ],

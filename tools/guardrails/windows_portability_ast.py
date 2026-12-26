@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import io
 import json
 import os
 import sys
@@ -17,6 +19,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.guardrails.git_index import StagedIndexSnapshot
 from tools.guardrails.win_compat import is_link_or_junction
 
 SKIP_DIRS: frozenset[str] = frozenset(
@@ -1590,6 +1593,140 @@ def scan_paths(
     )
 
 
+def _resolve_root_rel_posix(raw_root: Path, base_root: Path) -> str | None:
+    if not raw_root.is_absolute():
+        cleaned = raw_root.as_posix().replace("\\", "/")
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        cleaned = cleaned.rstrip("/")
+        if cleaned in {"", "."}:
+            return ""
+        if ".." in Path(cleaned).parts:
+            return None
+        return cleaned
+    abs_root = Path(os.path.abspath(raw_root))
+    abs_base = Path(os.path.abspath(base_root))
+    if abs_root == abs_base:
+        return ""
+    if abs_root.is_relative_to(abs_base):
+        return abs_root.relative_to(abs_base).as_posix().rstrip("/")
+    try:
+        resolved_root = raw_root.resolve()
+    except OSError:
+        return None
+    if resolved_root == base_root:
+        return ""
+    if resolved_root.is_relative_to(base_root):
+        return resolved_root.relative_to(base_root).as_posix().rstrip("/")
+    return None
+
+
+def scan_staged(
+    roots: Sequence[Path],
+    *,
+    repo_root: Path,
+    include_tests: bool = False,
+    staged_index: StagedIndexSnapshot | None = None,
+) -> PortabilityReport:
+    started = time.perf_counter()
+    if not roots:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return PortabilityReport(
+            files_scanned=0,
+            elapsed_ms=elapsed_ms,
+            violations=(
+                PortabilityViolation(
+                    file=".",
+                    line=1,
+                    rule="W000_INVALID_ROOT",
+                    symbol="roots",
+                    message="No scan roots provided.",
+                ),
+            ),
+        )
+
+    resolved_repo = repo_root.resolve()
+    all_violations: list[PortabilityViolation] = []
+    valid_roots: list[tuple[str, bool]] = []
+    files_scanned = 0
+
+    ctx: contextlib.AbstractContextManager[StagedIndexSnapshot] = (
+        contextlib.nullcontext(staged_index)
+        if staged_index is not None
+        else StagedIndexSnapshot.from_repo(resolved_repo)
+    )
+    with ctx as active_index:
+        for raw_root in roots:
+            rel_root = _resolve_root_rel_posix(raw_root, resolved_repo)
+            if rel_root is None:
+                all_violations.append(
+                    PortabilityViolation(
+                        file=raw_root.as_posix(),
+                        line=1,
+                        rule="W000_INVALID_ROOT",
+                        symbol=raw_root.name or raw_root.as_posix(),
+                        message=f"Scan root is outside --repo-root: {raw_root}",
+                    )
+                )
+                continue
+            if rel_root and active_index.is_staged_symlink(rel_root):
+                all_violations.append(
+                    PortabilityViolation(
+                        file=rel_root,
+                        line=1,
+                        rule="W000_INVALID_ROOT",
+                        symbol=Path(rel_root).name or rel_root,
+                        message=f"Refusing symlink or junction scan root: {raw_root}",
+                    )
+                )
+                continue
+            root_include_tests = include_tests or (
+                bool(rel_root) and "tests" in Path(rel_root).parts
+            )
+            valid_roots.append((rel_root, root_include_tests))
+
+        for rel in sorted(active_index.changed_paths):
+            if not rel.endswith((".py", ".pyw")):
+                continue
+            parts = Path(rel).parts
+            if any(part in SKIP_DIRS for part in parts[:-1]):
+                continue
+            matching_inc = [
+                inc
+                for rr, inc in valid_roots
+                if rr == "" or rel == rr or rel.startswith(rr + "/")
+            ]
+            if not matching_inc:
+                continue
+            if not any(matching_inc) and _is_test_rel(rel):
+                continue
+            if active_index.is_staged_symlink(rel):
+                all_violations.append(
+                    PortabilityViolation(
+                        file=rel,
+                        line=1,
+                        rule="W000_INVALID_ROOT",
+                        symbol=Path(rel).name or rel,
+                        message=f"Refusing staged symlink: {rel}",
+                    )
+                )
+                continue
+            blob = active_index.read_blob(rel)
+            if blob is None:
+                continue
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(blob).readline)
+            source = blob.decode(encoding)
+            files_scanned += 1
+            all_violations.extend(scan_source(source, filename=rel))
+
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    return PortabilityReport(
+        files_scanned=files_scanned,
+        elapsed_ms=elapsed_ms,
+        violations=tuple(all_violations),
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="AST fitness scanner for Windows portability invariants."
@@ -1611,6 +1748,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also scan test files.",
     )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Scan staged git index blobs for changed Python files.",
+    )
     parser.add_argument("--json", action="store_true", dest="json_output")
     return parser
 
@@ -1619,21 +1761,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     repo_root = args.repo_root.resolve()
     if args.roots is None:
-        resolved_roots = [
-            repo_root / name for name in DEFAULT_ROOTS if (repo_root / name).exists()
-        ]
-        if not resolved_roots:
-            resolved_roots = [repo_root / DEFAULT_ROOTS[0]]
+        if args.staged:
+            resolved_roots = [repo_root / name for name in DEFAULT_ROOTS]
+        else:
+            resolved_roots = [
+                repo_root / name for name in DEFAULT_ROOTS if (repo_root / name).exists()
+            ]
+            if not resolved_roots:
+                resolved_roots = [repo_root / DEFAULT_ROOTS[0]]
     else:
         resolved_roots = [
             p if p.is_absolute() else (repo_root / p)
             for p in (Path(raw) for raw in args.roots)
         ]
-    report = scan_paths(
-        resolved_roots,
-        repo_root=repo_root,
-        include_tests=bool(args.include_tests),
-    )
+    if args.staged:
+        report = scan_staged(
+            resolved_roots,
+            repo_root=repo_root,
+            include_tests=bool(args.include_tests),
+        )
+    else:
+        report = scan_paths(
+            resolved_roots,
+            repo_root=repo_root,
+            include_tests=bool(args.include_tests),
+        )
     if args.json_output:
         sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
     else:

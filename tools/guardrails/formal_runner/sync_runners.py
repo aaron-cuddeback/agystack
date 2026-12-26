@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from tools.guardrails.git_index import StagedIndexSnapshot
 from tools.guardrails.win_compat import atomic_write_bytes, is_link_or_junction
 
 DEFAULT_CANONICAL_ROOT = Path(__file__).resolve().parent
@@ -85,12 +87,121 @@ def _set_exec_if_posix(path: Path) -> None:
         os.chmod(path, desired)
 
 
+def _resolve_target_lib_rel_staged(staged_index: StagedIndexSnapshot) -> str:
+    if staged_index.has_prefix("formal/lib") or any(
+        staged_index.has_path(f"formal/lib/{name}") for name in MANAGED_RUNNER_FILES
+    ):
+        return "formal/lib"
+    if staged_index.has_prefix("h2f/formal/lib") or any(
+        staged_index.has_path(f"h2f/formal/lib/{name}") for name in MANAGED_RUNNER_FILES
+    ):
+        return "h2f/formal/lib"
+    if staged_index.has_prefix("h2f") and not staged_index.has_prefix("formal"):
+        return "h2f/formal/lib"
+    return "formal/lib"
+
+
+def _read_canonical_runner_bytes_staged(
+    *,
+    canonical_root: Path,
+    target_root: Path,
+    fname: str,
+    staged_index: StagedIndexSnapshot,
+) -> bytes:
+    canon_abs = Path(os.path.abspath(canonical_root))
+    target_abs = Path(os.path.abspath(target_root))
+    canon_in_repo = canon_abs.is_relative_to(target_abs)
+    canon_rel = (
+        canon_abs.relative_to(target_abs).as_posix()
+        if canon_in_repo
+        else "tools/guardrails/formal_runner"
+    )
+    if canon_in_repo and canon_rel and staged_index.is_staged_symlink(canon_rel):
+        raise RuntimeError(f"canonical root is missing or symlinked: {canon_rel}")
+    src_rel = f"{canon_rel}/{fname}" if canon_rel else fname
+    if canon_in_repo or staged_index.has_path(src_rel):
+        if staged_index.is_staged_symlink(src_rel):
+            raise RuntimeError(f"missing or symlinked canonical runner: {src_rel}")
+        payload = staged_index.read_blob(src_rel)
+        if payload is None:
+            raise RuntimeError(f"missing or symlinked canonical runner: {src_rel}")
+        return payload
+    src = canonical_root.resolve() / fname
+    if is_link_or_junction(src) or not src.is_file():
+        raise RuntimeError(f"missing or symlinked canonical runner: {src}")
+    return src.read_bytes()
+
+
 def check_or_sync_runners(
     *,
     canonical_root: Path = DEFAULT_CANONICAL_ROOT,
     target_root: Path,
     sync: bool = False,
+    staged: bool = False,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> SyncRunnersReport:
+    if staged or staged_index is not None:
+        if sync:
+            raise RuntimeError("--staged cannot be combined with --sync")
+        resolved_target = target_root.resolve()
+        ctx: contextlib.AbstractContextManager[StagedIndexSnapshot] = (
+            contextlib.nullcontext(staged_index)
+            if staged_index is not None
+            else StagedIndexSnapshot.from_repo(resolved_target)
+        )
+        with ctx as active_index:
+            target_lib_rel = _resolve_target_lib_rel_staged(active_index)
+            if active_index.is_staged_symlink(target_lib_rel):
+                raise RuntimeError(
+                    f"target formal lib directory must not be a symlink: {target_lib_rel}"
+                )
+            statuses: list[RunnerFileStatus] = []
+            for fname in MANAGED_RUNNER_FILES:
+                src_bytes = _read_canonical_runner_bytes_staged(
+                    canonical_root=canonical_root,
+                    target_root=resolved_target,
+                    fname=fname,
+                    staged_index=active_index,
+                )
+                canon_sha = _sha256_bytes(src_bytes)
+                dst_rel = f"{target_lib_rel}/{fname}"
+                if active_index.is_staged_symlink(dst_rel):
+                    statuses.append(
+                        RunnerFileStatus(
+                            name=fname,
+                            canonical_sha256=canon_sha,
+                            target_sha256=None,
+                            status="symlink",
+                        )
+                    )
+                    continue
+                dst_bytes = active_index.read_blob(dst_rel)
+                if dst_bytes is None:
+                    statuses.append(
+                        RunnerFileStatus(
+                            name=fname,
+                            canonical_sha256=canon_sha,
+                            target_sha256=None,
+                            status="missing",
+                        )
+                    )
+                    continue
+                dst_sha = _sha256_bytes(dst_bytes)
+                statuses.append(
+                    RunnerFileStatus(
+                        name=fname,
+                        canonical_sha256=canon_sha,
+                        target_sha256=dst_sha,
+                        status="match" if dst_sha == canon_sha else "drifted",
+                    )
+                )
+        return SyncRunnersReport(
+            canonical_root=str(canonical_root.resolve()),
+            target_dir=str(resolved_target / target_lib_rel),
+            synced=False,
+            files=tuple(statuses),
+        )
+
     canon_dir = canonical_root.resolve()
     if not canon_dir.is_dir() or is_link_or_junction(canon_dir):
         raise RuntimeError(f"canonical root is missing or symlinked: {canon_dir}")
@@ -101,7 +212,7 @@ def check_or_sync_runners(
     if sync:
         target_lib.mkdir(parents=True, exist_ok=True)
 
-    statuses: list[RunnerFileStatus] = []
+    statuses = []
     for fname in MANAGED_RUNNER_FILES:
         src = canon_dir / fname
         if is_link_or_junction(src) or not src.is_file():
@@ -159,7 +270,64 @@ def check_or_sync_rts(
     canonical_rts: Path | None = None,
     target_root: Path,
     sync: bool = False,
+    staged: bool = False,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> RunnerFileStatus:
+    if staged or staged_index is not None:
+        if sync:
+            raise RuntimeError("--staged cannot be combined with --sync")
+        resolved_target = target_root.resolve()
+        src_path = canonical_rts or Path(__file__).resolve().parents[1] / "inner_loop_rts.py"
+        ctx: contextlib.AbstractContextManager[StagedIndexSnapshot] = (
+            contextlib.nullcontext(staged_index)
+            if staged_index is not None
+            else StagedIndexSnapshot.from_repo(resolved_target)
+        )
+        with ctx as active_index:
+            src_abs = Path(os.path.abspath(src_path))
+            target_abs = Path(os.path.abspath(resolved_target))
+            src_in_repo = src_abs.is_relative_to(target_abs)
+            src_rel = (
+                src_abs.relative_to(target_abs).as_posix()
+                if src_in_repo
+                else "tools/guardrails/inner_loop_rts.py"
+            )
+            if src_in_repo or active_index.has_path(src_rel):
+                if active_index.is_staged_symlink(src_rel):
+                    raise RuntimeError(f"missing or symlinked canonical inner_loop_rts.py: {src_rel}")
+                src_bytes = active_index.read_blob(src_rel)
+                if src_bytes is None:
+                    raise RuntimeError(f"missing or symlinked canonical inner_loop_rts.py: {src_rel}")
+            else:
+                src_resolved = src_path.resolve()
+                if is_link_or_junction(src_resolved) or not src_resolved.is_file():
+                    raise RuntimeError(f"missing or symlinked canonical inner_loop_rts.py: {src_resolved}")
+                src_bytes = src_resolved.read_bytes()
+            canon_sha = _sha256_bytes(src_bytes)
+            dst_rel = "scripts/inner_loop_rts.py"
+            if active_index.is_staged_symlink("scripts") or active_index.is_staged_symlink(dst_rel):
+                return RunnerFileStatus(
+                    name=dst_rel,
+                    canonical_sha256=canon_sha,
+                    target_sha256=None,
+                    status="symlink",
+                )
+            dst_bytes = active_index.read_blob(dst_rel)
+            if dst_bytes is None:
+                return RunnerFileStatus(
+                    name=dst_rel,
+                    canonical_sha256=canon_sha,
+                    target_sha256=None,
+                    status="missing",
+                )
+            dst_sha = _sha256_bytes(dst_bytes)
+            return RunnerFileStatus(
+                name=dst_rel,
+                canonical_sha256=canon_sha,
+                target_sha256=dst_sha,
+                status="match" if dst_sha == canon_sha else "drifted",
+            )
+
     src = (canonical_rts or Path(__file__).resolve().parents[1] / "inner_loop_rts.py").resolve()
     if is_link_or_junction(src) or not src.is_file():
         raise RuntimeError(f"missing or symlinked canonical inner_loop_rts.py: {src}")
@@ -217,6 +385,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also check or sync canonical inner_loop_rts.py to target scripts/inner_loop_rts.py.",
     )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Verify SHA-256 parity against staged git index blobs (valid only with --check).",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Verify SHA-256 parity (default).")
     mode.add_argument("--sync", action="store_true", help="Sync canonical runners to target.")
@@ -226,17 +399,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.staged and args.sync:
+        sys.stderr.write("sync_runners error: --staged cannot be combined with --sync\n")
+        return 2
     try:
         report = check_or_sync_runners(
             canonical_root=args.canonical_root,
             target_root=args.target_root,
             sync=bool(args.sync),
+            staged=bool(args.staged),
         )
         if args.include_rts:
             rts_status = check_or_sync_rts(
                 canonical_rts=args.canonical_root.resolve().parent / "inner_loop_rts.py",
                 target_root=args.target_root,
                 sync=bool(args.sync),
+                staged=bool(args.staged),
             )
             report = SyncRunnersReport(
                 canonical_root=report.canonical_root,

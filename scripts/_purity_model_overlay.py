@@ -24,6 +24,7 @@ from _purity_git_objects import (
     _use_object_reader,
 )
 from _purity_markdown_checks import _iter_layer2_markdown_docs
+from tools.guardrails.git_index import StagedIndexSnapshot
 from tools.guardrails.win_compat import (
     has_symlink_or_junction_component,
     is_link_or_junction,
@@ -119,17 +120,24 @@ def _load_setup_runtime(
     target_ref: str | None = None,
     *,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> Any:
     sr_rel = "skills/setup-agystack/scripts/setup_runtime.py"
-    if target_ref is not None:
+    if staged_index is not None or target_ref is not None:
+        if staged_index is not None and staged_index.is_staged_symlink(sr_rel):
+            raise RuntimeError(f"Symlinked {sr_rel} not allowed in staged index")
         sr_bytes = _read_target_bytes(
-            repo_root, sr_rel, target_ref, object_reader=object_reader
+            repo_root,
+            sr_rel,
+            target_ref,
+            object_reader=object_reader,
+            staged_index=staged_index,
         )
         if sr_bytes is None:
-            raise RuntimeError(
-                f"Missing {sr_rel} at --target-ref {target_ref!r}"
-            )
-        source_label = f"{target_ref}:{sr_rel}"
+            if staged_index is not None:
+                raise RuntimeError(f"Missing {sr_rel} in staged index")
+            raise RuntimeError(f"Missing {sr_rel} at --target-ref {target_ref!r}")
+        source_label = f"staged:{sr_rel}" if staged_index is not None else f"{target_ref}:{sr_rel}"
         with tempfile.TemporaryDirectory(prefix="purity-setup-runtime-") as tmp_dir:
             tmp_root = Path(tmp_dir)
             sr_path = tmp_root / sr_rel
@@ -139,8 +147,14 @@ def _load_setup_runtime(
                 "skills/cloud-swarm/scripts/worker/partner_engine.py",
                 "skills/cloud-swarm/scripts/worker/execution.py",
             ):
+                if staged_index is not None and staged_index.is_staged_symlink(aux_rel):
+                    continue
                 aux_bytes = _read_target_bytes(
-                    repo_root, aux_rel, target_ref, object_reader=object_reader
+                    repo_root,
+                    aux_rel,
+                    target_ref,
+                    object_reader=object_reader,
+                    staged_index=staged_index,
                 )
                 if aux_bytes is not None:
                     aux_path = tmp_root / aux_rel
@@ -256,13 +270,33 @@ def _scan_tools_public_safety(
     target_ref: str | None,
     *,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> list[str]:
     violations: list[str] = []
     files: list[tuple[str, bytes]] = []
     allowed_suffixes = (".py", ".sh", ".md", ".json", ".pem", ".yml", ".yaml", ".txt")
     scan_roots = ("tools", ".github/workflows")
 
-    if target_ref is None:
+    if staged_index is not None:
+        rel_paths = [
+            p
+            for p in staged_index.iter_paths(
+                prefixes=scan_roots,
+                suffixes=allowed_suffixes,
+                changed_only=True,
+            )
+            if "__pycache__" not in p.split("/")
+        ]
+        for rel in rel_paths:
+            if staged_index.is_staged_symlink(rel):
+                violations.append(
+                    f"{_display_path(rel)}: symlinked file not allowed in tools/ or .github/workflows/"
+                )
+                continue
+            blob = staged_index.read_blob(rel)
+            if blob is not None:
+                files.append((rel, blob))
+    elif target_ref is None:
         for scan_rel in scan_roots:
             scan_dir = repo_root / scan_rel
             if (
@@ -509,6 +543,7 @@ def _scan_structural_python_guards(
     target_ref: str | None,
     *,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> list[str]:
     violations: list[str] = []
     all_roots = tuple(dict.fromkeys((*_AGY_PATH_SCAN_ROOTS, *_BOOTSTRAP_SCAN_ROOTS, *_HTTP_SAFE_SCAN_ROOTS)))
@@ -516,9 +551,33 @@ def _scan_structural_python_guards(
     boot_set = tuple(p.rstrip("/") + "/" for p in _BOOTSTRAP_SCAN_ROOTS)
     http_set = tuple(p.rstrip("/") + "/" for p in _HTTP_SAFE_SCAN_ROOTS)
 
-    for rel, raw_bytes in _collect_py_files(
-        repo_root, all_roots, target_ref, object_reader=object_reader
-    ):
+    if staged_index is not None:
+        excluded = {"__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+        rel_paths = [
+            p
+            for p in staged_index.iter_paths(
+                prefixes=all_roots,
+                suffixes=(".py",),
+                changed_only=True,
+            )
+            if not any(part in excluded for part in p.split("/")[:-1])
+        ]
+        py_files: list[tuple[str, bytes]] = []
+        for rel in rel_paths:
+            if staged_index.is_staged_symlink(rel):
+                violations.append(
+                    f"{_display_path(rel)}: symlinked Python file not allowed in structural guard roots"
+                )
+                continue
+            blob = staged_index.read_blob(rel)
+            if blob is not None:
+                py_files.append((rel, blob))
+    else:
+        py_files = _collect_py_files(
+            repo_root, all_roots, target_ref, object_reader=object_reader
+        )
+
+    for rel, raw_bytes in py_files:
         try:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError:
@@ -537,7 +596,17 @@ def check_model_and_overlay_purity(
     repo_root: Path,
     target_ref: str | None = None,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> CheckResult:
+    if staged_index is not None and target_ref is not None:
+        msg = "--staged cannot be combined with --target-ref"
+        return CheckResult(
+            name="model_and_overlay_purity",
+            status=CheckStatus.FAIL,
+            summary=msg,
+            violations=[msg],
+        )
+
     if target_ref is not None:
         probe = _run_git(
             repo_root,
@@ -558,16 +627,22 @@ def check_model_and_overlay_purity(
 
     reader_ctx: contextlib.AbstractContextManager[_GitBatchObjectReader | None] = (
         _use_object_reader(repo_root, object_reader)
-        if target_ref is not None
+        if target_ref is not None and staged_index is None
         else contextlib.nullcontext(None)
     )
     with reader_ctx as active_reader:
         try:
             setup_runtime_mod = _load_setup_runtime(
-                repo_root, target_ref=target_ref, object_reader=active_reader
+                repo_root,
+                target_ref=target_ref,
+                object_reader=active_reader,
+                staged_index=staged_index,
             )
             docs = _iter_layer2_markdown_docs(
-                repo_root, target_ref, object_reader=active_reader
+                repo_root,
+                target_ref,
+                object_reader=active_reader,
+                staged_index=staged_index,
             )
         except RuntimeError as exc:
             return CheckResult(
@@ -577,14 +652,31 @@ def check_model_and_overlay_purity(
                 violations=[str(exc)],
             )
 
-        models_bytes = _read_target_bytes(
-            repo_root, "agystack-models.md", target_ref, object_reader=active_reader
+        models_symlink = staged_index is not None and staged_index.is_staged_symlink("agystack-models.md")
+        skill_symlink = staged_index is not None and staged_index.is_staged_symlink(
+            "skills/setup-agystack/SKILL.md"
         )
-        setup_skill_bytes = _read_target_bytes(
-            repo_root,
-            "skills/setup-agystack/SKILL.md",
-            target_ref,
-            object_reader=active_reader,
+        models_bytes = (
+            None
+            if models_symlink
+            else _read_target_bytes(
+                repo_root,
+                "agystack-models.md",
+                target_ref,
+                object_reader=active_reader,
+                staged_index=staged_index,
+            )
+        )
+        setup_skill_bytes = (
+            None
+            if skill_symlink
+            else _read_target_bytes(
+                repo_root,
+                "skills/setup-agystack/SKILL.md",
+                target_ref,
+                object_reader=active_reader,
+                staged_index=staged_index,
+            )
         )
 
     violations: list[str] = []
@@ -592,7 +684,9 @@ def check_model_and_overlay_purity(
     universal_cmd = "python3 skills/setup-agystack/scripts/setup_runtime.py --preset universal"
     cascaded_cmd = "python3 skills/setup-agystack/scripts/setup_runtime.py --preset cascaded"
 
-    if models_bytes is None:
+    if models_symlink:
+        violations.append("Symlinked agystack-models.md not allowed in staged index")
+    elif models_bytes is None:
         violations.append(
             f"Missing agystack-models.md; regenerate with: {universal_cmd}"
         )
@@ -607,7 +701,9 @@ def check_model_and_overlay_purity(
             )
         )
 
-    if setup_skill_bytes is None:
+    if skill_symlink:
+        violations.append("Symlinked skills/setup-agystack/SKILL.md not allowed in staged index")
+    elif setup_skill_bytes is None:
         violations.append("Missing skills/setup-agystack/SKILL.md")
     else:
         try:
@@ -665,12 +761,18 @@ def check_model_and_overlay_purity(
 
     violations.extend(
         _scan_tools_public_safety(
-            repo_root, target_ref, object_reader=object_reader
+            repo_root,
+            target_ref,
+            object_reader=object_reader,
+            staged_index=staged_index,
         )
     )
     violations.extend(
         _scan_structural_python_guards(
-            repo_root, target_ref, object_reader=object_reader
+            repo_root,
+            target_ref,
+            object_reader=object_reader,
+            staged_index=staged_index,
         )
     )
 

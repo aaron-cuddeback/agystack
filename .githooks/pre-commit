@@ -34,29 +34,34 @@ run_py() {
     esac
 }
 
+if [ -f "$REPO_ROOT/tools/guardrails/run_pre_commit.py" ]; then
+    run_py "$REPO_ROOT/tools/guardrails/run_pre_commit.py" --repo-root "$REPO_ROOT" --staged --roots tools scripts skills .agents formal tests
+    exit 0
+fi
+
 if [ -f "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" ]; then
-    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --roots tools scripts skills .agents formal tests
+    run_py "$REPO_ROOT/tools/guardrails/windows_portability_ast.py" --repo-root "$REPO_ROOT" --staged --roots tools scripts skills .agents formal tests
 fi
 
 if [ -f "$REPO_ROOT/tools/guardrails/policy_exceptions.py" ] && [ -f "$REPO_ROOT/policy/exceptions.json" ]; then
-    run_py "$REPO_ROOT/tools/guardrails/policy_exceptions.py" --file "$REPO_ROOT/policy/exceptions.json"
+    run_py "$REPO_ROOT/tools/guardrails/policy_exceptions.py" --repo-root "$REPO_ROOT" --file "$REPO_ROOT/policy/exceptions.json" --staged
 fi
 
 if [ -f "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" ]; then
     if [ -d "$REPO_ROOT/formal/lib" ] || [ -d "$REPO_ROOT/h2f/formal/lib" ]; then
-        run_py "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" --target-root "$REPO_ROOT" --check
+        run_py "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" --target-root "$REPO_ROOT" --check --staged
     fi
 fi
 
 if [ -f "$REPO_ROOT/scripts/check_upstream_purity.py" ]; then
-    if ! run_py "$REPO_ROOT/scripts/check_upstream_purity.py" --repo "$REPO_ROOT" --fail-on-skip; then
+    if ! run_py "$REPO_ROOT/scripts/check_upstream_purity.py" --repo "$REPO_ROOT" --staged --fail-on-skip; then
         echo "Remediation: fix reported purity violation(s) and re-run python3 scripts/check_upstream_purity.py --fail-on-skip" >&2
         exit 1
     fi
 fi
 
 if [ -f "$REPO_ROOT/scripts/verification_manifest.py" ]; then
-    if ! run_py "$REPO_ROOT/scripts/verification_manifest.py" --check; then
+    if ! run_py "$REPO_ROOT/scripts/verification_manifest.py" --root "$REPO_ROOT" --staged --check; then
         echo "Remediation: re-run affected verify_agystack.py drives, then run uv run python scripts/verification_manifest.py --update --proof <proof.json>" >&2
         exit 1
     fi

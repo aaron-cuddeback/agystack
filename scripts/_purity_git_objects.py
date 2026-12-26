@@ -18,6 +18,7 @@ from types import TracebackType
 from typing import Any, BinaryIO, IO
 
 from _git_sync_common import run_git
+from tools.guardrails.git_index import StagedIndexSnapshot
 
 AGYSTACK_ONLY_SKILLS = frozenset(
     {"agystack", "agystack-help", "cloud-swarm", "setup-agystack"}
@@ -317,7 +318,10 @@ def _read_target_bytes(
     target_ref: str | None,
     *,
     object_reader: _GitBatchObjectReader | None = None,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> bytes | None:
+    if staged_index is not None:
+        return staged_index.read_blob(rel_posix)
     if target_ref is not None:
         if object_reader is not None:
             return object_reader.read_blob(target_ref, rel_posix)
@@ -342,6 +346,23 @@ def _load_json_dict(path: Path, label: str) -> dict[str, Any]:
     return data
 
 
+def _load_json_dict_from_staged(
+    staged_index: StagedIndexSnapshot, rel_posix: str, label: str
+) -> dict[str, Any]:
+    if staged_index.is_staged_symlink(rel_posix):
+        raise ValueError(f"Symlinked {label} not allowed: {rel_posix}")
+    raw = staged_index.read_blob(rel_posix)
+    if raw is None:
+        raise ValueError(f"Missing {label}: {rel_posix}")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {label} ({rel_posix}): {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} root must be a JSON object: {rel_posix}")
+    return data
+
+
 def _extract_approved_pstack_shas(manifest: dict[str, Any]) -> list[str]:
     shas: list[str] = []
     for entry in manifest.get("ported_pstack_commits", []):
@@ -354,7 +375,18 @@ def _extract_approved_pstack_shas(manifest: dict[str, Any]) -> list[str]:
     return shas
 
 
-def _discover_principle_files(repo_root: Path, target_ref: str | None) -> list[str]:
+def _discover_principle_files(
+    repo_root: Path,
+    target_ref: str | None,
+    *,
+    staged_index: StagedIndexSnapshot | None = None,
+) -> list[str]:
+    if staged_index is not None:
+        return sorted(
+            rel_posix
+            for rel_posix in staged_index.entries
+            if re.fullmatch(r"skills/principle-[^/]+/SKILL\.md", rel_posix)
+        )
     if target_ref is None:
         skills_dir = repo_root / "skills"
         if not skills_dir.is_dir():

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
@@ -22,6 +23,7 @@ from urllib.parse import urlparse
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.guardrails.git_index import StagedIndexSnapshot
 from tools.guardrails.http_safe import urlopen_no_redirect
 from tools.guardrails.win_compat import is_link_or_junction
 
@@ -524,6 +526,17 @@ def _check_ledger_path_symlinks(path: Path) -> None:
             )
 
 
+def validate_exceptions_bytes(
+    raw_bytes: bytes,
+    *,
+    source_label: str = "policy/exceptions.json",
+) -> object:
+    try:
+        return json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid exceptions ledger JSON in {source_label}: {exc}") from exc
+
+
 def load_ledger_file(path: Path) -> object:
     _check_ledger_path_symlinks(path)
     if not path.is_file():
@@ -851,25 +864,100 @@ def evaluate_ledger(
     github_api_url: str = DEFAULT_GITHUB_API_URL,
     github_token: str | None = None,
     issue_fetcher: IssueFetcher | None = None,
+    staged: bool = False,
+    staged_index: StagedIndexSnapshot | None = None,
 ) -> LedgerEvaluation:
     current_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     violations: list[str] = []
 
+    use_staged = staged or staged_index is not None
     resolved_root: Path | None = None
     rel_posix: str | None = None
     effective_root = (
         repo_root
         if repo_root is not None
-        else (Path(__file__).resolve().parents[2] if base_ref is not None else None)
+        else (
+            Path(__file__).resolve().parents[2]
+            if (base_ref is not None or use_staged)
+            else None
+        )
     )
-    if effective_root is not None:
+    if use_staged:
+        assert effective_root is not None
         try:
-            abs_ledger = Path(os.path.abspath(ledger_path))
-            if base_ref is not None or _match_repo_root(abs_ledger, effective_root) is not None:
-                resolved_root, rel_posix = _resolve_repo_relative_ledger(
-                    ledger_path, effective_root
+            resolved_root = effective_root.resolve()
+        except (OSError, RuntimeError) as exc:
+            return LedgerEvaluation(
+                now=current_now,
+                max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                exceptions=(),
+                open_exceptions=(),
+                violations=(f"unable to resolve --repo-root {effective_root}: {exc}",),
+                diff=None,
+                operator_notices=(),
+            )
+        if ".." in ledger_path.parts:
+            return LedgerEvaluation(
+                now=current_now,
+                max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                exceptions=(),
+                open_exceptions=(),
+                violations=(f"exceptions ledger path must not contain '..': {ledger_path}",),
+                diff=None,
+                operator_notices=(),
+            )
+        if not ledger_path.is_absolute():
+            rel_posix = ledger_path.as_posix().lstrip("./")
+        else:
+            try:
+                matched = _match_repo_root(Path(os.path.abspath(ledger_path)), effective_root)
+            except ValueError as exc:
+                return LedgerEvaluation(
+                    now=current_now,
+                    max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                    exceptions=(),
+                    open_exceptions=(),
+                    violations=(str(exc),),
+                    diff=None,
+                    operator_notices=(),
                 )
-        except ValueError as exc:
+            if matched is None:
+                return LedgerEvaluation(
+                    now=current_now,
+                    max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                    exceptions=(),
+                    open_exceptions=(),
+                    violations=(f"ledger {ledger_path} must reside inside --repo-root {resolved_root}",),
+                    diff=None,
+                    operator_notices=(),
+                )
+            rel_posix = matched[2].as_posix()
+        if not rel_posix or rel_posix == ".":
+            return LedgerEvaluation(
+                now=current_now,
+                max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                exceptions=(),
+                open_exceptions=(),
+                violations=(f"ledger {ledger_path} must reside inside --repo-root {resolved_root}",),
+                diff=None,
+                operator_notices=(),
+            )
+        ctx: contextlib.AbstractContextManager[StagedIndexSnapshot] = (
+            contextlib.nullcontext(staged_index)
+            if staged_index is not None
+            else StagedIndexSnapshot.from_repo(resolved_root)
+        )
+        try:
+            with ctx as active_index:
+                if active_index.is_staged_symlink(rel_posix):
+                    raise ValueError(
+                        f"exceptions ledger must not be or traverse a staged symlink: {rel_posix}"
+                    )
+                raw_bytes = active_index.read_blob(rel_posix)
+                if raw_bytes is None:
+                    raise FileNotFoundError(f"missing staged exceptions ledger: {rel_posix}")
+                raw_doc = validate_exceptions_bytes(raw_bytes, source_label=rel_posix)
+        except (FileNotFoundError, RuntimeError, ValueError) as exc:
             return LedgerEvaluation(
                 now=current_now,
                 max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
@@ -879,19 +967,37 @@ def evaluate_ledger(
                 diff=None,
                 operator_notices=(),
             )
+    else:
+        if effective_root is not None:
+            try:
+                abs_ledger = Path(os.path.abspath(ledger_path))
+                if base_ref is not None or _match_repo_root(abs_ledger, effective_root) is not None:
+                    resolved_root, rel_posix = _resolve_repo_relative_ledger(
+                        ledger_path, effective_root
+                    )
+            except ValueError as exc:
+                return LedgerEvaluation(
+                    now=current_now,
+                    max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                    exceptions=(),
+                    open_exceptions=(),
+                    violations=(str(exc),),
+                    diff=None,
+                    operator_notices=(),
+                )
 
-    try:
-        raw_doc = load_ledger_file(ledger_path)
-    except (FileNotFoundError, ValueError) as exc:
-        return LedgerEvaluation(
-            now=current_now,
-            max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
-            exceptions=(),
-            open_exceptions=(),
-            violations=(str(exc),),
-            diff=None,
-            operator_notices=(),
-        )
+        try:
+            raw_doc = load_ledger_file(ledger_path)
+        except (FileNotFoundError, ValueError) as exc:
+            return LedgerEvaluation(
+                now=current_now,
+                max_concurrent_open=HARD_MAX_CONCURRENT_OPEN,
+                exceptions=(),
+                open_exceptions=(),
+                violations=(str(exc),),
+                diff=None,
+                operator_notices=(),
+            )
 
     cap, items, schema_violations = validate_ledger_data(
         raw_doc,
@@ -1032,7 +1138,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--repo-root",
         type=Path,
         default=Path(__file__).resolve().parents[2],
-        help="Repository root for --base-ref lookups.",
+        help="Repository root for --base-ref and --staged lookups.",
+    )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Validate staged git index blob for policy/exceptions.json.",
     )
     parser.add_argument(
         "--now",
@@ -1119,6 +1230,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         verify_github_issues=bool(args.verify_github_issues),
         required_label=args.required_label,
         github_api_url=args.github_api_url,
+        staged=bool(args.staged),
     )
     if args.json_output:
         sys.stdout.write(json.dumps(evaluation.to_dict(), indent=2) + "\n")
