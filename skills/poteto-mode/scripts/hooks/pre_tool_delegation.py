@@ -8,6 +8,7 @@ Outputs {} and exits 0 on all safe/allowed code paths. Never crashes.
 
 import json
 import os
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -212,9 +213,42 @@ def evaluate_delegation(
     if file_name == ".gitignore" or file_name in ("score.json", "results.tsv"):
         return {}
 
-    # Permitted brain store directory
-    if ".gemini/antigravity/brain" in clean_path or ".antigravity/brain" in clean_path:
-        return {}
+    normalized_path = posixpath.normpath(clean_path)
+    try:
+        repo_root = Path(__file__).resolve().parents[4]
+        if (repo_root / "tools" / "guardrails" / "antigravity_paths.py").is_file():
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            from tools.guardrails.antigravity_paths import is_brain_store_path
+
+            if is_brain_store_path(normalized_path):
+                return {}
+        else:
+            raise ImportError("standalone hook")
+    except Exception:
+        _brain_markers = (
+            ".gemini/antigravity/brain",
+            ".gemini/antigravity-ide/brain",
+            ".gemini/jetski/brain",
+            ".antigravity/brain",
+        )
+        is_rooted = (
+            normalized_path.startswith("~/")
+            or normalized_path.startswith("/")
+            or (
+                len(normalized_path) >= 3
+                and normalized_path[0].isalpha()
+                and normalized_path[1:3] == ":/"
+            )
+        )
+        if is_rooted and any(
+            normalized_path == f"~/{marker}"
+            or normalized_path.startswith(f"~/{marker}/")
+            or normalized_path.endswith(f"/{marker}")
+            or f"/{marker}/" in normalized_path
+            for marker in _brain_markers
+        ):
+            return {}
 
     # Safe scratch / slices / receipts directory resolution
     try:

@@ -133,6 +133,10 @@ def test_provider_turn_limits_and_final_response(tmp_path, provider, finish):
         assert "last_response" in summary
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX shell lifecycle for Linux Cloud Run worker",
+)
 @pytest.mark.parametrize("suffix", ["& wait", "| cat", "&"])
 def test_timeout_keeps_output_and_kills_descendants(tmp_path, suffix):
     child = "import os,time; open('child.pid','w').write(str(os.getpid())); time.sleep(2); open('survived', 'w').write('bad')"
@@ -157,6 +161,10 @@ def test_timeout_keeps_output_and_kills_descendants(tmp_path, suffix):
     assert not state.stdout.strip() or state.stdout.strip().startswith("Z")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX shell lifecycle for Linux Cloud Run worker",
+)
 def test_command_pipeline_failure_is_not_hidden(tmp_path):
     status, _ = cloud_worker.execute_task({"type": "command", "command": "false | tail -n 1"}, "", tmp_path, "", "")
     assert status == "ISSUES"
@@ -191,11 +199,30 @@ def test_worker_finalization_preserves_evidence(
     worker_repo, tmp_path, monkeypatch, status, candidate, verify, fail_status, capsys
 ):
     storage = tmp_path / "storage"
+    verify_script = tmp_path / "verify_stub.py"
+    if verify == "sleep 2":
+        py_action = "time.sleep(2)"
+    elif verify == "exit 1":
+        py_action = "sys.exit(1)"
+    else:
+        py_action = "sys.exit(0)"
+    verify_script.write_text(
+        "from pathlib import Path\n"
+        "import sys, time\n"
+        "Path('verification.txt').write_text('verifier-ran\\n', encoding='utf-8')\n"
+        f"{py_action}\n",
+        encoding="utf-8",
+    )
+    verify_command = (
+        subprocess.list2cmdline([sys.executable, str(verify_script)])
+        if os.name == "nt"
+        else shlex.join([sys.executable, str(verify_script)])
+    )
     task = {
         "brief": "work",
         "candidate_files": ["service.py"],
         "evidence_files": ["results/proof.txt", "nested/domain/oracle/checks.json"],
-        "verify_command": f"echo verifier-ran > verification.txt; {verify}",
+        "verify_command": verify_command,
         "execution_limits": {"verify_timeout_s": 1},
     }
     monkeypatch.setenv("REPO_URL", "https://example.com/repo")
@@ -457,8 +484,17 @@ def test_shell_output_is_bounded_and_credentials_scrubbed(tmp_path):
     from worker.execution import run_bounded_shell
 
     secret = "AIza" + "a" * 35
-    script = f"print('x' * 400000); print('{secret}'); print('last-line')"
-    result, output = run_bounded_shell(f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}", tmp_path, 5)
+    script_path = tmp_path / "emit_secret.py"
+    script_path.write_text(
+        f"print('x' * 400000)\nprint('{secret}')\nprint('last-line')\n",
+        encoding="utf-8",
+    )
+    command = (
+        subprocess.list2cmdline([sys.executable, str(script_path)])
+        if os.name == "nt"
+        else shlex.join([sys.executable, str(script_path)])
+    )
+    result, output = run_bounded_shell(command, tmp_path, 5)
     assert result.returncode == 0
     assert len(output) < 17000
     log = next((tmp_path / ".agystack/diagnostics").glob("*.log"))

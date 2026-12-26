@@ -587,7 +587,7 @@ class TestWave3RemoteAuthHeadersAndFailClosedMessenger(unittest.TestCase):
             CLOUDSDK_BILLING_QUOTA_PROJECT="billing-proj-9",
         )
         with patch.dict(os.environ, env, clear=True), patch(
-            "cloud_dispatch.urllib.request.urlopen", side_effect=fake_urlopen
+            "cloud_dispatch._urlopen_no_redirect", side_effect=fake_urlopen
         ), patch("cloud_dispatch.subprocess.run") as mock_subproc:
             mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
             tok = cloud_dispatch.get_gcp_access_token()
@@ -652,7 +652,7 @@ class TestWave3RemoteAuthHeadersAndFailClosedMessenger(unittest.TestCase):
         )
         with patch.dict(os.environ, env, clear=True), patch.dict(
             sys.modules, {"google.cloud": None, "google.cloud.storage": None}
-        ), patch("storage_uploader.urllib.request.urlopen", side_effect=fake_urlopen):
+        ), patch("storage_uploader._urlopen_no_redirect", side_effect=fake_urlopen):
             self.assertEqual(storage_uploader.get_oauth_token(), "ya29.uploader-token-123")
             ok = storage_uploader.upload_to_gcs("my-bkt", "swarms/s1/sample.txt", sample)
             self.assertTrue(ok)
@@ -697,7 +697,7 @@ class TestWave3RemoteAuthHeadersAndFailClosedMessenger(unittest.TestCase):
 
         with patch.dict(
             os.environ, _clean_remote_env(CLOUDSDK_BILLING_QUOTA_PROJECT="rest-proj-7"), clear=True
-        ), patch("storage_messenger.urllib.request.urlopen", side_effect=fake_urlopen):
+        ), patch("storage_messenger._urlopen_no_redirect", side_effect=fake_urlopen):
             client = storage_messenger._GcsRestClient("tok-123")
             bkt = client.bucket("bkt")
             blob = bkt.blob("swarms/s1/a.json")
@@ -1041,7 +1041,7 @@ class TestWave3ModelPolicyAndSetupRuntime(unittest.TestCase):
         try:
             os.chdir(repo_dir)
             with patch.dict(os.environ, env, clear=True), patch(
-                "cloud_dispatch.urllib.request.urlopen", side_effect=fake_urlopen
+                "cloud_dispatch._urlopen_no_redirect", side_effect=fake_urlopen
             ), patch("cloud_dispatch.subprocess.run", side_effect=fake_subproc), patch.object(
                 sys,
                 "argv",

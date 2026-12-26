@@ -26,44 +26,18 @@ FEATURES: tuple[str, ...] = (
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HEAD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_SCRIPTS_DIR_PATH = Path(__file__).resolve().parent
-_SCRIPTS_DIR = str(_SCRIPTS_DIR_PATH)
-REPO_ROOT = _SCRIPTS_DIR_PATH.parents[3]
-_REPO_ROOT_STR = str(REPO_ROOT)
-_SIBLING_MODULES = (
-    "_verify_drivers_core",
-    "_verify_drivers_swarm_pkg",
+import importlib.util as _importlib_util
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+_mb_spec = _importlib_util.spec_from_file_location(
+    "_agystack_module_bootstrap",
+    REPO_ROOT / "tools" / "guardrails" / "module_bootstrap.py",
 )
-for _mod_name in _SIBLING_MODULES:
-    _loaded = sys.modules.get(_mod_name)
-    if _loaded is not None:
-        _loaded_file = getattr(_loaded, "__file__", None)
-        _same_dir = False
-        if isinstance(_loaded_file, str) and bool(_loaded_file):
-            try:
-                _same_dir = Path(_loaded_file).resolve().parent == _SCRIPTS_DIR_PATH
-            except (OSError, ValueError):
-                _same_dir = False
-        if not _same_dir:
-            sys.modules.pop(_mod_name, None)
-if _SCRIPTS_DIR in sys.path:
-    sys.path.remove(_SCRIPTS_DIR)
-sys.path.insert(0, _SCRIPTS_DIR)
-if _REPO_ROOT_STR in sys.path:
-    sys.path.remove(_REPO_ROOT_STR)
-sys.path.insert(1, _REPO_ROOT_STR)
-_wc_loaded = sys.modules.get("tools.guardrails.win_compat")
-if _wc_loaded is not None:
-    _wc_file = getattr(_wc_loaded, "__file__", None)
-    _wc_same_root = False
-    if isinstance(_wc_file, str) and bool(_wc_file):
-        try:
-            _wc_same_root = Path(_wc_file).resolve().is_relative_to(REPO_ROOT)
-        except (OSError, ValueError):
-            _wc_same_root = False
-    if not _wc_same_root:
-        for _mod_name in ("tools.guardrails.win_compat", "tools.guardrails", "tools"):
-            sys.modules.pop(_mod_name, None)
+if _mb_spec is None or _mb_spec.loader is None:
+    raise RuntimeError("unable to load tools/guardrails/module_bootstrap.py")
+_mb_mod = _importlib_util.module_from_spec(_mb_spec)
+_mb_spec.loader.exec_module(_mb_mod)
+_mb_mod.evict_foreign_siblings(Path(__file__), repo_root=REPO_ROOT)
 
 from _verify_drivers_core import (
     PY_NET_GUARD_CODE as PY_NET_GUARD_CODE,

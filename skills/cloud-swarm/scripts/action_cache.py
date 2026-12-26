@@ -29,6 +29,30 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if (_REPO_ROOT / "tools" / "guardrails" / "http_safe.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+try:
+    from tools.guardrails.http_safe import urlopen_no_redirect as _urlopen_no_redirect
+except ImportError:
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {newurl}", headers, fp)
+
+        def _reject_redirect(self, req, fp, code, msg, headers):
+            loc = headers.get("Location", "") if hasattr(headers, "get") else ""
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {loc}", headers, fp)
+
+        http_error_301 = _reject_redirect
+        http_error_302 = _reject_redirect
+        http_error_303 = _reject_redirect
+        http_error_307 = _reject_redirect
+        http_error_308 = _reject_redirect
+
+    def _urlopen_no_redirect(req, *, timeout: float = 30.0):
+        return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[2] if len(SCRIPT_DIR.parents) > 2 else SCRIPT_DIR
 if str(REPO_ROOT) not in sys.path:
@@ -294,7 +318,7 @@ def resolve_gcp_access_token(
         "no",
     )
     if check_metadata:
-        opener = urlopen_fn or urllib.request.urlopen
+        opener = urlopen_fn or _urlopen_no_redirect
         try:
             req = urllib.request.Request(
                 "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
@@ -370,7 +394,7 @@ class GCSActionCache:
         ).strip()
         self.prefix = prefix.strip("/")
         self._token_fn = token_fn or resolve_gcp_access_token
-        self._urlopen = urlopen_fn or urllib.request.urlopen
+        self._urlopen = urlopen_fn or _urlopen_no_redirect
         self.timeout_s = timeout_s
 
     def object_name(self, key: str) -> str:

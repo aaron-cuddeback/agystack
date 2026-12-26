@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -27,13 +28,26 @@ def resolve_app_data_dir(custom_path: Optional[Union[str, Path]] = None) -> Path
     env_app_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or os.environ.get("APP_DATA_DIR")
     if env_app_dir:
         return Path(env_app_dir).expanduser().resolve()
-    for cand in [
-        Path(os.path.expanduser("~/.gemini/antigravity")),
-        Path(os.path.expanduser("~/.gemini/antigravity-ide")),
-    ]:
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        if (repo_root / "tools" / "guardrails" / "antigravity_paths.py").is_file():
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            from tools.guardrails.antigravity_paths import iter_app_data_dirs
+
+            candidates = iter_app_data_dirs()
+        else:
+            raise ImportError("standalone")
+    except Exception:
+        candidates = [
+            Path(os.path.expanduser("~/.gemini/antigravity")),
+            Path(os.path.expanduser("~/.gemini/antigravity-ide")),
+            Path(os.path.expanduser("~/.gemini/jetski")),
+        ]
+    for cand in candidates:
         if cand.exists():
             return cand.resolve()
-    return Path(os.path.expanduser("~/.gemini/antigravity")).resolve()
+    return candidates[0].resolve()
 
 
 def format_conversation_url(session_id: str, task_index: int) -> str:

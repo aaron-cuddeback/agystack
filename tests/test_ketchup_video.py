@@ -21,6 +21,35 @@ sys.path.insert(0, str(SCRIPT_PATH.parent))
 import render_ketchup
 
 
+def _has_upstream_system_font() -> bool:
+    return any(Path(cand).is_file() for cand in render_ketchup.SYSTEM_FONT_CANDIDATES)
+
+
+def _isolation_font_candidates() -> tuple[str, ...] | None:
+    if sys.platform != "win32" or _has_upstream_system_font():
+        return None
+    win_dir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or os.path.join("C:", os.sep, "Windows")
+    fonts_dir = Path(win_dir) / "Fonts"
+    return (
+        *render_ketchup.SYSTEM_FONT_CANDIDATES,
+        *(
+            str(fonts_dir / name)
+            for name in (
+                "cour.ttf",
+                "consola.ttf",
+                "lucon.ttf",
+                "arial.ttf",
+                "verdana.ttf",
+                "tahoma.ttf",
+                "DejaVuSans.ttf",
+                "segoeui.ttf",
+                "calibri.ttf",
+            )
+        ),
+        *(sorted(str(p) for p in fonts_dir.glob("*.ttf")) if fonts_dir.is_dir() else ()),
+    )
+
+
 def _make_sample_png(path: Path, width: int = 160, height: int = 90, rgba: tuple[int, int, int, int] = (240, 80, 40, 255)) -> None:
     raw = bytearray((b"\x00" + bytes(rgba[:3]) * width) * height)
     path.write_bytes(render_ketchup.encode_png_rgb(width, height, raw, compress_level=1))
@@ -102,9 +131,13 @@ def test_check_env_uv_run_truetype() -> None:
     )
     assert "Traceback" not in proc.stdout and "Traceback" not in proc.stderr
     data = json.loads(proc.stdout)
-    assert data["text_backend"] == "pillow-truetype"
-    assert data["font_path"] is not None
-    assert Path(data["font_path"]).is_file()
+    if sys.platform == "win32" and not _has_upstream_system_font():
+        assert data["text_backend"] == "bitmap-5x7"
+        assert data["font_path"] is None
+    else:
+        assert data["text_backend"] == "pillow-truetype"
+        assert data["font_path"] is not None
+        assert Path(data["font_path"]).is_file()
 
     if HAS_FFMPEG:
         assert proc.returncode == 0, proc.stderr
@@ -420,35 +453,41 @@ def test_uv_run_truetype_render_isolation_and_clamping(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    font_candidates = _isolation_font_candidates()
+    resolve_call = (
+        "rk.resolve_text_backend()"
+        if font_candidates is None
+        else f"rk.resolve_text_backend({font_candidates!r})"
+    )
     isolation_check = (
         "import json, sys; from pathlib import Path; "
         f"sys.path.insert(0, {str(SCRIPT_PATH.parent)!r}); "
         "import render_ketchup as rk; "
-        "backend = rk.resolve_text_backend(); "
-        "assert backend.name == 'pillow-truetype' and backend.font_path; "
+        f"backend = {resolve_call}; "
+        "assert backend.name == 'pillow-truetype' and backend.font_path, f'unexpected backend: {backend!r}'; "
         f"spec_raw = json.loads(Path({str(spec_path)!r}).read_text(encoding='utf-8')); "
         f"spec_full = rk.parse_spec(spec_raw, Path({str(tmp_path)!r})); "
         "timings, _ = rk.compute_timings(spec_full); "
-        "assert timings[0].added_words == 15 and timings[0].hold_seconds == 5.0; "
+        "assert timings[0].added_words == 15 and timings[0].hold_seconds == 5.0, f'unexpected timings[0]: {timings[0]!r}'; "
         "c_full, lines_full = rk.render_slide_canvas(spec_full, spec_full.slides[0], {}, text_backend=backend); "
         f"png_out = Path({str(tmp_path / 'truetype_slide0.png')!r}); "
         "png_out.write_bytes(c_full.to_png_bytes(compress_level=1)); "
         "pw, ph, prgba = rk.decode_png_rgba(png_out); "
-        "assert (pw, ph) == (1280, 720) and len(prgba) == pw * ph * 4 and lines_full; "
+        "assert (pw, ph) == (1280, 720) and len(prgba) == pw * ph * 4 and lines_full, f'unexpected png/lines: {(pw, ph, len(prgba), lines_full)!r}'; "
         "base = {'title': 'Isolation', 'nodes': [{'id': 'n1', 'label': 'Worker', 'status': 'done'}], 'subtitle': ''}; "
         f"spec = rk.parse_spec({{'width': 1280, 'height': 720, 'strip_height': 96, 'slides': [base, {{**base, 'subtitle': {long_sub!r}}}, {{**base, 'subtitle': {overflow_sub!r}}}]}}, Path({str(tmp_path)!r})); "
         "strip_y = spec.height - spec.strip_height; "
         "row_bytes = 1 + spec.width * 3; "
         "rendered = [rk.render_slide_canvas(spec, s, {}, text_backend=backend) for s in spec.slides]; "
         "base_top = bytes(rendered[0][0].raw[:strip_y * row_bytes]); "
-        "assert bytes(rendered[1][0].raw[:strip_y * row_bytes]) == base_top; "
-        "assert bytes(rendered[2][0].raw[:strip_y * row_bytes]) == base_top; "
-        "assert len(rendered[1][1]) >= 2; "
-        "assert rendered[2][1][-1].endswith('...'); "
+        "assert bytes(rendered[1][0].raw[:strip_y * row_bytes]) == base_top, f'slide 1 leaked above strip_y={strip_y}'; "
+        "assert bytes(rendered[2][0].raw[:strip_y * row_bytes]) == base_top, f'slide 2 leaked above strip_y={strip_y}'; "
+        "assert len(rendered[1][1]) >= 2, f'expected >=2 subtitle lines for {backend.font_path!r}, got {rendered[1][1]!r}'; "
+        "assert rendered[2][1][-1].endswith('...'), f'expected ellipsis clamp for {backend.font_path!r}, got {rendered[2][1]!r}'; "
         "print(json.dumps({'ok': True, 'backend': backend.name, 'font_path': backend.font_path}))"
     )
     iso_proc = subprocess.run(
-        [UV_BIN, "run", "--with", "pillow>=10.0.0", "python3", "-c", isolation_check],
+        [UV_BIN, "run", "--with", "pillow>=10.0.0", "python" if sys.platform == "win32" else "python3", "-c", isolation_check],
         capture_output=True,
         text=True,
         check=False,
@@ -478,8 +517,12 @@ def test_uv_run_truetype_render_isolation_and_clamping(tmp_path: Path) -> None:
         assert proc.returncode == 0, proc.stderr
         summary = json.loads(proc.stdout)
         assert summary["ok"] is True
-        assert summary["text_backend"] == "pillow-truetype"
-        assert summary["font_path"] and Path(summary["font_path"]).is_file()
+        if sys.platform == "win32" and not _has_upstream_system_font():
+            assert summary["text_backend"] == "bitmap-5x7"
+            assert summary["font_path"] is None
+        else:
+            assert summary["text_backend"] == "pillow-truetype"
+            assert summary["font_path"] and Path(summary["font_path"]).is_file()
         assert summary["slides"][0]["added_words"] == 15
         assert summary["slides"][0]["hold_seconds"] == 5.0
         assert len(summary["slides"][1]["subtitle_lines"]) >= 2

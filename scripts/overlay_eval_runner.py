@@ -15,47 +15,18 @@ import threading
 from typing import Any, Callable, Literal, Mapping, Sequence
 import uuid
 
-_SCRIPTS_DIR_PATH = Path(__file__).resolve().parent
-_SCRIPTS_DIR = str(_SCRIPTS_DIR_PATH)
-_REPO_ROOT_PATH = _SCRIPTS_DIR_PATH.parent
-_REPO_ROOT = str(_REPO_ROOT_PATH)
-_SIBLING_MODULES = (
-    "_overlay_trace_schema",
-    "_overlay_sdk_hooks",
-    "_overlay_telemetry_ingest",
-    "_overlay_transcript_ingest",
-    "_overlay_routing_verify",
+import importlib.util as _importlib_util
+
+_REPO_ROOT_PATH = Path(__file__).resolve().parent.parent
+_mb_spec = _importlib_util.spec_from_file_location(
+    "_agystack_module_bootstrap",
+    _REPO_ROOT_PATH / "tools" / "guardrails" / "module_bootstrap.py",
 )
-for _mod_name in _SIBLING_MODULES:
-    _loaded = sys.modules.get(_mod_name)
-    if _loaded is not None:
-        _loaded_file = getattr(_loaded, "__file__", None)
-        _same_dir = False
-        if isinstance(_loaded_file, str) and bool(_loaded_file):
-            try:
-                _same_dir = Path(_loaded_file).resolve().parent == _SCRIPTS_DIR_PATH
-            except (OSError, ValueError):
-                _same_dir = False
-        if not _same_dir:
-            sys.modules.pop(_mod_name, None)
-if _SCRIPTS_DIR in sys.path:
-    sys.path.remove(_SCRIPTS_DIR)
-sys.path.insert(0, _SCRIPTS_DIR)
-if _REPO_ROOT in sys.path:
-    sys.path.remove(_REPO_ROOT)
-sys.path.insert(1, _REPO_ROOT)
-_wc_loaded = sys.modules.get("tools.guardrails.win_compat")
-if _wc_loaded is not None:
-    _wc_file = getattr(_wc_loaded, "__file__", None)
-    _wc_same_root = False
-    if isinstance(_wc_file, str) and bool(_wc_file):
-        try:
-            _wc_same_root = Path(_wc_file).resolve().is_relative_to(_REPO_ROOT_PATH)
-        except (OSError, ValueError):
-            _wc_same_root = False
-    if not _wc_same_root:
-        for _mod_name in ("tools.guardrails.win_compat", "tools.guardrails", "tools"):
-            sys.modules.pop(_mod_name, None)
+if _mb_spec is None or _mb_spec.loader is None:
+    raise RuntimeError("unable to load tools/guardrails/module_bootstrap.py")
+_mb_mod = _importlib_util.module_from_spec(_mb_spec)
+_mb_spec.loader.exec_module(_mb_mod)
+_mb_mod.evict_foreign_siblings(Path(__file__), repo_root=_REPO_ROOT_PATH)
 
 from _overlay_routing_verify import (
     CellContext as CellContext,

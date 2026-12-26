@@ -19,6 +19,7 @@ from pathlib import Path
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools.guardrails.http_safe import urlopen_no_redirect
 from tools.guardrails.kms_verify import DEFAULT_PUBKEY_PATH, verify_files
 from tools.guardrails.win_compat import atomic_write_bytes, is_link_or_junction
 
@@ -43,7 +44,7 @@ def _http_json(
 
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_no_redirect(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         err_detail = exc.read().decode("utf-8", errors="replace")[:500]

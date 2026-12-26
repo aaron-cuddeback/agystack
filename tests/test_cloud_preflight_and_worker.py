@@ -525,7 +525,7 @@ class TestTaskExecutionAndValidation(unittest.TestCase):
 
 
 class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_vertex_global_url_and_headers(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -565,7 +565,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         req_body = json.loads(req.data.decode("utf-8"))
         self.assertEqual(req_body.get("generationConfig", {}).get("maxOutputTokens"), 1)
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_vertex_regional_url_and_headers(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -602,7 +602,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         )
         self.assertEqual(req.get_header("X-goog-user-project"), "my-gcp-project")
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_vertex_partner_model_url_and_guidance(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -676,7 +676,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         self.assertIn("Model Garden", err_msg)
         self.assertIn("Enable", err_msg)
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_vertex_deepseek_model_url(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -716,7 +716,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         req_body = json.loads(req.data.decode("utf-8"))
         self.assertEqual(req_body.get("generationConfig", {}).get("maxOutputTokens"), 1)
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_deepseek_auto_vertex_and_canonical_alias(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -755,7 +755,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
         req_body = json.loads(req.data.decode("utf-8"))
         self.assertEqual(req_body.get("generationConfig", {}).get("maxOutputTokens"), 1)
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_vertex_gemini_generation_config_max_output_tokens(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -824,7 +824,7 @@ class TestPreflightGlobalAndRegionalURL(unittest.TestCase):
             self.assertIn("gemini-4-hydrogen", out)
             self.assertIn("deepseek-v4.1-flash", out)
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_free_tier_indicator_rejection(self, mock_subproc, mock_urlopen):
         mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
@@ -1564,7 +1564,7 @@ class TestSecureSwarmAndManifestStaging(unittest.TestCase):
         self.assertIn("--branch", exact_clone_cmds[0])
         self.assertEqual(exact_clone_cmds[0][exact_clone_cmds[0].index("--branch") + 1], "main")
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_run_preflight_with_base_branch_probe_and_missing_rejection(self, mock_subproc, mock_urlopen):
         mock_res = MagicMock()
@@ -2303,7 +2303,7 @@ class TestNoVertexMode(unittest.TestCase):
 
 class TestPreflightBackoff(unittest.TestCase):
     @patch("cloud_dispatch.time.sleep")
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_vertex_429_retries_and_succeeds_on_attempt_3(self, mock_subproc, mock_urlopen, mock_sleep):
         def fake_run(cmd, *args, **kwargs):
@@ -2337,7 +2337,7 @@ class TestPreflightBackoff(unittest.TestCase):
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
 
     @patch("cloud_dispatch.time.sleep")
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_ai_studio_429_honors_retry_after_capped(self, mock_subproc, mock_urlopen, mock_sleep):
         mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
@@ -2378,7 +2378,7 @@ class TestPreflightBackoff(unittest.TestCase):
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [3.0, 8.0])
 
     @patch("cloud_dispatch.time.sleep")
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_transient_timeout_and_urlerror_retry_then_succeed(self, mock_subproc, mock_urlopen, mock_sleep):
         mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
@@ -2409,7 +2409,7 @@ class TestPreflightBackoff(unittest.TestCase):
         self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
 
     @patch("cloud_dispatch.time.sleep")
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_exhausts_max_attempts_and_includes_attempt_count(self, mock_subproc, mock_urlopen, mock_sleep):
         def fake_run(cmd, *args, **kwargs):
@@ -2462,7 +2462,7 @@ class TestPreflightBackoff(unittest.TestCase):
         self.assertIn("4 attempt(s)", str(ctx_timeout.exception))
 
     @patch("cloud_dispatch.time.sleep")
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_ai_studio_free_tier_429_fails_fast_without_retry(self, mock_subproc, mock_urlopen, mock_sleep):
         mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
@@ -2502,7 +2502,7 @@ class TestPreflightBackoff(unittest.TestCase):
                 self.assertIn("HTTP 429", str(ctx.exception))
 
     @patch("cloud_dispatch.time.sleep")
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_ai_studio_higher_rpm_429_retries_and_succeeds(self, mock_subproc, mock_urlopen, mock_sleep):
         mock_subproc.return_value = MagicMock(returncode=0, stdout="HEAD\n")
@@ -2552,7 +2552,7 @@ class TestPreflightBackoff(unittest.TestCase):
                 self.assertEqual(mock_urlopen.call_count, 3)
                 self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 2.0])
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     def test_urlopen_with_backoff_direct_fail_fast_pred_and_non_transient_urlerror(self, mock_urlopen):
         sleeps = []
         req = urllib.request.Request("https://example.com", method="POST")
@@ -2767,7 +2767,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         self.assertEqual(payload_cfg["env_vars"].get("VERTEXAI_LOCATION"), "asia-southeast1")
         self.assertEqual(payload_cfg["env_vars"].get("VERTEXAI_LOCATION_EXPLICIT"), "1")
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_probes_distinct_per_task_partner_and_deepseek_models(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -2896,7 +2896,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             ],
         )
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_preflight_deduplicates_single_model_manifest_to_one_probe(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -3153,7 +3153,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         try:
             os.chdir(self.temp_dir)
             with patch("cloud_dispatch.subprocess.run", side_effect=fake_run), patch(
-                "cloud_dispatch.urllib.request.urlopen", return_value=ok_resp
+                "cloud_dispatch._urlopen_no_redirect", return_value=ok_resp
             ) as mock_urlopen, patch.dict(
                 os.environ, {"GH_TOKEN": "gh-token", "GEMINI_API_KEY": "AIzaPaidKey"}, clear=False
             ), patch.object(
@@ -3420,7 +3420,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
 
         # D. Explicit regional vertex_location on gemini-3.8-flash preserves 404 regional probe & worker parity
         with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="token-xyz\n")), patch(
-            "urllib.request.urlopen",
+            "cloud_dispatch._urlopen_no_redirect",
             side_effect=urllib.error.HTTPError(
                 url="https://us-central1-aiplatform.googleapis.com",
                 code=404,
@@ -3561,7 +3561,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
             return resp
 
         with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")), patch(
-            "urllib.request.urlopen", side_effect=fake_urlopen
+            "cloud_dispatch._urlopen_no_redirect", side_effect=fake_urlopen
         ):
             run_preflight(
                 repo_url="https://github.com/test/repo.git",
@@ -3600,7 +3600,7 @@ class TestPerTaskVertexLocationAndPreflight(unittest.TestCase):
         with patch.dict(os.environ, env_clean, clear=True), patch("sys.argv", argv), patch(
             "os.getcwd", return_value=str(self.temp_dir)
         ), patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="HEAD\n")), patch(
-            "urllib.request.urlopen", side_effect=AssertionError("should not ping local key")
+            "cloud_dispatch._urlopen_no_redirect", side_effect=AssertionError("should not ping local key")
         ), patch("sys.stdout", out):
             cloud_dispatch.main()
         self.assertIn("GEMINI_API_KEY configured via Secret Manager; skipping local key ping.", out.getvalue())

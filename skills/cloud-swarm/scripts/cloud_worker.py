@@ -26,6 +26,29 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+_REPO_ROOT = SCRIPT_DIR.parents[2]
+if (_REPO_ROOT / "tools" / "guardrails" / "http_safe.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+try:
+    from tools.guardrails.http_safe import urlopen_no_redirect as _urlopen_no_redirect
+except ImportError:
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {newurl}", headers, fp)
+
+        def _reject_redirect(self, req, fp, code, msg, headers):
+            loc = headers.get("Location", "") if hasattr(headers, "get") else ""
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {loc}", headers, fp)
+
+        http_error_301 = _reject_redirect
+        http_error_302 = _reject_redirect
+        http_error_303 = _reject_redirect
+        http_error_307 = _reject_redirect
+        http_error_308 = _reject_redirect
+
+    def _urlopen_no_redirect(req, *, timeout: float = 30.0):
+        return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
 
 try:
     from storage_messenger import StorageMessenger
@@ -371,7 +394,7 @@ def _download_gcs_bytes(uri_str: str, *, allow_text_messenger: bool = False) -> 
             headers["X-Goog-User-Project"] = user_project
         req = urllib.request.Request(url, headers=headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _urlopen_no_redirect(req, timeout=30) as resp:
                 if 200 <= resp.status < 300:
                     return resp.read()
                 errors.append(f"rest-http: status={resp.status}")

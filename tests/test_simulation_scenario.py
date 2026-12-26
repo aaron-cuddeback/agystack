@@ -24,7 +24,7 @@ from simulate_cloud_swarm import (
 
 
 class TestCloudDispatchGemini25Preflight(unittest.TestCase):
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_gemini_25_flash_routes_to_vertex_global(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -61,7 +61,7 @@ class TestCloudDispatchGemini25Preflight(unittest.TestCase):
         )
         self.assertEqual(req.get_header("X-goog-user-project"), "test-proj-25")
 
-    @patch("urllib.request.urlopen")
+    @patch("cloud_dispatch._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_gemini_25_pro_routes_to_vertex_global(self, mock_subproc, mock_urlopen):
         def fake_run(cmd, *args, **kwargs):
@@ -177,7 +177,7 @@ class TestSimulationScenarioWorkflow(unittest.TestCase):
             self.assertFalse(is_candidate_file(".agystack/setup.sh", explicit_candidates=task["candidate_files"], explicit_excludes=task["exclude_files"]))
             self.assertFalse(is_candidate_file(".git/HEAD", explicit_candidates=task["candidate_files"], explicit_excludes=task["exclude_files"]))
 
-    @patch("urllib.request.urlopen")
+    @patch("simulate_cloud_swarm._urlopen_no_redirect")
     @patch("subprocess.run")
     def test_probe_vertex_ai_success(self, mock_subproc, mock_urlopen):
         mock_subproc.return_value = MagicMock(returncode=0, stdout="test-access-token\n")

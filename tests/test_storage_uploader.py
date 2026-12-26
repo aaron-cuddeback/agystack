@@ -121,7 +121,7 @@ class TestGCSUploadFallback(unittest.TestCase):
         missing = Path(self.temp_dir.name) / "does_not_exist.txt"
         self.assertFalse(storage_uploader.upload_to_gcs("bkt", "obj", missing))
 
-    @patch("urllib.request.urlopen")
+    @patch("storage_uploader._urlopen_no_redirect")
     @patch("storage_uploader.get_oauth_token")
     def test_upload_to_gcs_rest_api_fallback(self, mock_token, mock_urlopen):
         mock_token.return_value = "mock_bearer_token"
@@ -138,7 +138,7 @@ class TestGCSUploadFallback(unittest.TestCase):
             self.assertIn("https://storage.googleapis.com/upload/storage/v1/b/my-bucket/o", req.full_url)
             self.assertEqual(req.headers.get("Authorization"), "Bearer mock_bearer_token")
 
-    @patch("urllib.request.urlopen")
+    @patch("storage_uploader._urlopen_no_redirect")
     def test_get_oauth_token_from_metadata(self, mock_urlopen):
         mock_resp = MagicMock()
         mock_resp.status = 200

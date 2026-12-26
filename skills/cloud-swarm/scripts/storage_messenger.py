@@ -18,6 +18,30 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if (_REPO_ROOT / "tools" / "guardrails" / "http_safe.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+try:
+    from tools.guardrails.http_safe import urlopen_no_redirect as _urlopen_no_redirect
+except ImportError:
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {newurl}", headers, fp)
+
+        def _reject_redirect(self, req, fp, code, msg, headers):
+            loc = headers.get("Location", "") if hasattr(headers, "get") else ""
+            raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP {code} redirect to {loc}", headers, fp)
+
+        http_error_301 = _reject_redirect
+        http_error_302 = _reject_redirect
+        http_error_303 = _reject_redirect
+        http_error_307 = _reject_redirect
+        http_error_308 = _reject_redirect
+
+    def _urlopen_no_redirect(req, *, timeout: float = 30.0):
+        return urllib.request.build_opener(_NoRedirectHandler()).open(req, timeout=timeout)
+
 
 
 try:
@@ -197,7 +221,7 @@ class _GcsRestBlob:
         url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o/{encoded_name}"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with _urlopen_no_redirect(req, timeout=10) as resp:
                 if resp.status == 200:
                     try:
                         meta = json.loads(resp.read().decode("utf-8"))
@@ -235,7 +259,7 @@ class _GcsRestBlob:
             headers=self._headers(extra_headers),
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _urlopen_no_redirect(req, timeout=15) as resp:
             if resp.status not in (200, 201):
                 raise RuntimeError(f"GCS upload failed with status {resp.status}")
 
@@ -244,7 +268,7 @@ class _GcsRestBlob:
         encoded_name = urllib.parse.quote(self.name, safe="")
         url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o/{encoded_name}?alt=media"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _urlopen_no_redirect(req, timeout=15) as resp:
             return resp.read().decode("utf-8")
 
     def delete(self) -> None:
@@ -253,7 +277,7 @@ class _GcsRestBlob:
         url = f"https://storage.googleapis.com/storage/v1/b/{encoded_bkt}/o/{encoded_name}"
         req = urllib.request.Request(url, headers=self._headers(), method="DELETE")
         try:
-            with urllib.request.urlopen(req, timeout=15):
+            with _urlopen_no_redirect(req, timeout=15):
                 pass
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -291,7 +315,7 @@ class _GcsRestBucket:
                 query_parts.append(f"pageToken={urllib.parse.quote(page_token, safe='')}")
             url = f"{base_url}?{'&'.join(query_parts)}" if query_parts else base_url
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _urlopen_no_redirect(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             for it in data.get("items", []):
                 name = it.get("name", "")

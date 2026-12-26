@@ -72,6 +72,20 @@ if [ -f "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" ]; then
         run_py "$REPO_ROOT/tools/guardrails/formal_runner/sync_runners.py" --target-root "$REPO_ROOT" --check
     fi
 fi
+
+if [ -f "$REPO_ROOT/scripts/check_upstream_purity.py" ]; then
+    if ! run_py "$REPO_ROOT/scripts/check_upstream_purity.py" --repo "$REPO_ROOT" --fail-on-skip; then
+        echo "Remediation: fix reported purity violation(s) and re-run python3 scripts/check_upstream_purity.py --fail-on-skip" >&2
+        exit 1
+    fi
+fi
+
+if [ -f "$REPO_ROOT/scripts/verification_manifest.py" ]; then
+    if ! run_py "$REPO_ROOT/scripts/verification_manifest.py" --check; then
+        echo "Remediation: re-run affected verify_agystack.py drives, then run uv run python scripts/verification_manifest.py --update --proof <proof.json>" >&2
+        exit 1
+    fi
+fi
 """
 
 
@@ -110,7 +124,7 @@ def _detect_formal_dir(repo_root: Path) -> str:
 
 
 def _detect_portability_roots(repo_root: Path) -> list[str]:
-    candidates = ("tools", "scripts", "skills", ".agents", "src", "h2f")
+    candidates = ("tools", "scripts", "skills", ".agents", "formal", "tests", "src", "h2f")
     existing = [name for name in candidates if (repo_root / name).is_dir()]
     return existing or ["tools", "scripts"]
 

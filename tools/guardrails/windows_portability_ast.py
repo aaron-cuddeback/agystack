@@ -34,7 +34,7 @@ SKIP_DIRS: frozenset[str] = frozenset(
         ".slices",
     }
 )
-DEFAULT_ROOTS: tuple[str, ...] = ("tools", "scripts", "skills", ".agents")
+DEFAULT_ROOTS: tuple[str, ...] = ("tools", "scripts", "skills", ".agents", "formal", "tests")
 
 _PATHLIB_CLASS_NAMES: frozenset[str] = frozenset(
     {"Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath"}
@@ -1308,6 +1308,92 @@ def _scan_scope(
     visit_block(stmts, in_loop=False, in_perm_try=False, posix_guarded=inherited_posix_guard)
 
 
+def _is_os_path_isjunction_ref(node: ast.AST, aliases: _ImportAliases) -> bool:
+    if isinstance(node, ast.Call):
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id in {"getattr", "hasattr"}
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "isjunction"
+        ):
+            target = node.args[0]
+            if (
+                isinstance(target, ast.Attribute)
+                and target.attr == "path"
+                and isinstance(target.value, ast.Name)
+                and target.value.id in aliases.os_modules
+            ):
+                return True
+            if isinstance(target, ast.Name) and target.id in aliases.os_path_modules:
+                return True
+    if isinstance(node, ast.Attribute) and node.attr == "isjunction":
+        target = node.value
+        if (
+            isinstance(target, ast.Attribute)
+            and target.attr == "path"
+            and isinstance(target.value, ast.Name)
+            and target.value.id in aliases.os_modules
+        ):
+            return True
+        if isinstance(target, ast.Name) and target.id in aliases.os_path_modules:
+            return True
+    return False
+
+
+def _scope_mentions_reparse_tag(stmts: Sequence[ast.stmt]) -> bool:
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(cur, ast.Constant) and cur.value == "st_reparse_tag":
+            return True
+        if isinstance(cur, ast.Attribute) and cur.attr == "st_reparse_tag":
+            return True
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def _check_adhoc_isjunction(
+    filename: str,
+    tree: ast.Module,
+    aliases: _ImportAliases,
+    violations: list[PortabilityViolation],
+) -> None:
+    def _walk_scope(stmts: Sequence[ast.stmt], *, scope_has_reparse: bool) -> None:
+        stack: list[ast.AST] = list(stmts)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_has_reparse = _scope_mentions_reparse_tag(cur.body)
+                _walk_scope(cur.body, scope_has_reparse=fn_has_reparse)
+                continue
+            if isinstance(cur, ast.ClassDef):
+                cls_has_reparse = _scope_mentions_reparse_tag(cur.body)
+                _walk_scope(cur.body, scope_has_reparse=cls_has_reparse)
+                continue
+            if not scope_has_reparse and _is_os_path_isjunction_ref(cur, aliases):
+                lineno = getattr(cur, "lineno", 1)
+                violations.append(
+                    PortabilityViolation(
+                        file=filename,
+                        line=lineno,
+                        rule="adhoc_isjunction",
+                        symbol="os.path.isjunction",
+                        message=(
+                            "Use tools.guardrails.win_compat.is_link_or_junction(path) instead of "
+                            "ad-hoc os.path.isjunction (missing on Python 3.11 without a "
+                            "st_reparse_tag == 0xA0000003 fallback)"
+                        ),
+                    )
+                )
+                continue
+            stack.extend(ast.iter_child_nodes(cur))
+
+    _walk_scope(tree.body, scope_has_reparse=_scope_mentions_reparse_tag(tree.body))
+
+
 def scan_source(source: str, filename: str = "<string>") -> list[PortabilityViolation]:
     tree = ast.parse(source, filename=filename)
     base_aliases = _ImportAliases(
@@ -1330,6 +1416,7 @@ def scan_source(source: str, filename: str = "<string>") -> list[PortabilityViol
     mod_aliases = base_aliases.extend_from_stmts(tree.body)
     mod_pvars, mod_svars = _collect_scope_vars(tree.body, mod_aliases)
     violations: list[PortabilityViolation] = []
+    is_win_compat = Path(filename).name == "win_compat.py"
     _scan_scope(
         filename,
         tree.body,
@@ -1337,8 +1424,10 @@ def scan_source(source: str, filename: str = "<string>") -> list[PortabilityViol
         mod_pvars,
         mod_svars,
         violations,
-        is_win_compat=Path(filename).name == "win_compat.py",
+        is_win_compat=is_win_compat,
     )
+    if not is_win_compat:
+        _check_adhoc_isjunction(filename, tree, mod_aliases, violations)
     return violations
 
 
@@ -1415,6 +1504,12 @@ def _collect_python_files_checked(
             )
             continue
         root_resolved = raw_root.resolve()
+        rel_root_parts = (
+            root_resolved.relative_to(base_root).parts
+            if base_root is not None and root_resolved.is_relative_to(base_root)
+            else (raw_root.name,)
+        )
+        root_include_tests = include_tests or ("tests" in rel_root_parts)
         for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
             cur = Path(dirpath)
             dirnames[:] = sorted(
@@ -1435,7 +1530,7 @@ def _collect_python_files_checked(
                     if base_root is not None and resolved.is_relative_to(base_root)
                     else resolved.relative_to(root_resolved).as_posix()
                 )
-                if include_tests or not _is_test_rel(rel):
+                if root_include_tests or not _is_test_rel(rel):
                     found.append((resolved, rel))
     found.sort(key=lambda item: item[1])
     return found, invalid

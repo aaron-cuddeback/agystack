@@ -1146,15 +1146,27 @@ def check_artifact_dir(brain_dir=None):
     if brain_dir:
         candidates = [Path(brain_dir)]
     else:
-        candidates = []
-        if os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
-            candidates.append(Path(os.environ["ANTIGRAVITY_APP_DATA_DIR"]) / "brain")
-        candidates.extend([
-            Path.home() / ".gemini" / "antigravity" / "brain",
-            Path.home() / ".gemini" / "antigravity-ide" / "brain",
-        ])
-        if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") and os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
-            candidates.append(Path(os.environ["ANTIGRAVITY_APP_DATA_DIR"]) / "brain" / os.environ["ANTIGRAVITY_CONVERSATION_ID"])
+        try:
+            repo_root = Path(__file__).resolve().parents[3]
+            if (repo_root / "tools" / "guardrails" / "antigravity_paths.py").is_file():
+                if str(repo_root) not in sys.path:
+                    sys.path.insert(0, str(repo_root))
+                from tools.guardrails.antigravity_paths import iter_brain_dirs
+
+                candidates = iter_brain_dirs()
+            else:
+                raise ImportError("standalone")
+        except Exception:
+            candidates = []
+            if os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
+                candidates.append(Path(os.environ["ANTIGRAVITY_APP_DATA_DIR"]) / "brain")
+            candidates.extend([
+                Path.home() / ".gemini" / "antigravity" / "brain",
+                Path.home() / ".gemini" / "antigravity-ide" / "brain",
+                Path.home() / ".gemini" / "jetski" / "brain",
+            ])
+            if os.environ.get("ANTIGRAVITY_CONVERSATION_ID") and os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
+                candidates.append(Path(os.environ["ANTIGRAVITY_APP_DATA_DIR"]) / "brain" / os.environ["ANTIGRAVITY_CONVERSATION_ID"])
 
     target = None
     for cand in candidates:
@@ -2041,11 +2053,27 @@ def check_hooks_registration(hooks_json_paths=None, cwd=None):
     if hooks_json_paths is not None:
         candidates = [Path(p).expanduser() for p in hooks_json_paths]
     else:
+        try:
+            repo_root = Path(__file__).resolve().parents[3]
+            if (repo_root / "tools" / "guardrails" / "antigravity_paths.py").is_file():
+                if str(repo_root) not in sys.path:
+                    sys.path.insert(0, str(repo_root))
+                from tools.guardrails.antigravity_paths import ANTIGRAVITY_APP_DATA_SUBDIRS
+
+                app_subdirs = ANTIGRAVITY_APP_DATA_SUBDIRS
+            else:
+                raise ImportError("standalone")
+        except Exception:
+            app_subdirs = (
+                ".gemini/antigravity",
+                ".gemini/antigravity-ide",
+                ".gemini/jetski",
+            )
         candidates = [
             base_cwd / ".agents" / "hooks.json",
             Path.home() / ".gemini" / "config" / "hooks.json",
             Path.home() / ".gemini" / "hooks.json",
-            Path.home() / ".gemini" / "antigravity" / "hooks.json",
+            *(Path.home() / subdir / "hooks.json" for subdir in app_subdirs),
         ]
 
     required_hooks = ("pre_tool_safety.py", "pre_tool_model_policy.py")
@@ -2059,7 +2087,7 @@ def check_hooks_registration(hooks_json_paths=None, cwd=None):
             "registered_files": [],
             "registered_hooks": [],
             "missing_hooks": list(required_hooks),
-            "warning": "No Antigravity hooks.json found at ~/.gemini/config/hooks.json, ~/.gemini/hooks.json, ~/.gemini/antigravity/hooks.json, or .agents/hooks.json",
+            "warning": "No Antigravity hooks.json found at ~/.gemini/config/hooks.json, ~/.gemini/hooks.json, ~/.gemini/antigravity/hooks.json, ~/.gemini/antigravity-ide/hooks.json, ~/.gemini/jetski/hooks.json, or .agents/hooks.json",
             "remediation": "Copy hooks.json.example to ~/.gemini/config/hooks.json or .agents/hooks.json to enforce PreToolUse safety and model policy.",
             "required": False,
         }
@@ -2183,8 +2211,7 @@ def check_installed_skills_parity(
         ".tla",
     }
 
-    def _is_link(path: Path) -> bool:
-        return path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+    _is_link = _is_link_or_junction
 
     def _read_norm(path: Path) -> bytes:
         raw = path.read_bytes()
@@ -2617,16 +2644,6 @@ def build_and_deploy_worker(project_id, region, image_tag, scripts_dir, job_name
         ".venv",
         "venv",
     }
-    def _is_junction(p: Path) -> bool:
-        if os.name == "nt":
-            is_junc = getattr(os.path, "isjunction", None)
-            if callable(is_junc):
-                return bool(is_junc(p))
-        return False
-
-    def _is_link_or_junction(p: Path) -> bool:
-        return p.is_symlink() or _is_junction(p)
-
     def _on_rm_err(func, path_str, _exc):
         import stat as _stat
 

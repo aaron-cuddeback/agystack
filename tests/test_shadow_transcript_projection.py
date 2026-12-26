@@ -98,7 +98,8 @@ class TestShadowTranscriptProjection(unittest.TestCase):
         )
         projector.init_task(0, task_brief="Initial user prompt")
 
-        thought_line = f'[TELEMETRY] [TASK 0] {{"timestamp": {time.time()}, "event": "thought", "thought": "Analyzing system constraints"}}'
+        base_ts = time.time()
+        thought_line = f'[TELEMETRY] [TASK 0] {{"timestamp": {base_ts}, "event": "thought", "thought": "Analyzing system constraints"}}'
         projector.process_log_line(thought_line)
 
         primary, system = projector.get_transcript_files(0)
@@ -113,7 +114,7 @@ class TestShadowTranscriptProjection(unittest.TestCase):
         self.assertEqual(planner_entry["thinking"], "Analyzing system constraints")
         self.assertEqual(planner_entry["tool_calls"], [])
 
-        second_thought_line = f'[TELEMETRY] [TASK 0] {{"timestamp": {time.time()}, "event": "thought", "thought": "Selecting architecture"}}'
+        second_thought_line = f'[TELEMETRY] [TASK 0] {{"timestamp": {base_ts + 0.001}, "event": "thought", "thought": "Selecting architecture"}}'
         projector.process_log_line(second_thought_line)
 
         updated_lines = [json.loads(line) for line in primary.read_text(encoding="utf-8").splitlines() if line.strip()]
